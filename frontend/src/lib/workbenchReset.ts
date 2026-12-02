@@ -9,6 +9,7 @@ const preferenceKeys = new Set([
   'api-agent.theme',
   'api-agent.sidebar-collapsed',
   'api-agent.palette',
+  'api-agent.motion',
 ])
 
 export async function resetWorkbench(storage: Storage, caches?: CacheStorage): Promise<void> {

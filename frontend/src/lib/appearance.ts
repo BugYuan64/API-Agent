@@ -1,5 +1,6 @@
 /** 持久化控制台外观偏好，并在挂载 Vue 前同步根节点属性；禁用存储时仍允许切换。 */
 import { applyPalette, getPalette } from './palette'
+import { initializeMotionSettings } from './motionSettings'
 
 export type AppearanceTheme = 'light' | 'dark'
 
@@ -89,4 +90,5 @@ export function transitionTheme(theme: AppearanceTheme): void {
 /** 入口页在创建 Vue 应用前执行，与 HTML 预加载逻辑保持相同默认值。 */
 export function initializeAppearance(): void {
   applyTheme(readTheme())
+  initializeMotionSettings()
 }

@@ -7,6 +7,7 @@ import { engineStatus, getHealth } from '@/api/endpoints'
 import type { EngineStatus } from '@/api/types'
 import { engineMeta } from '@/lib/engines'
 import { useEngineSelection } from '@/lib/engines'
+import { vMagnetic } from '@/directives/pointerEffects'
 
 /** 顶栏展示两个真实状态：管理后端是否存活、执行引擎是否可用。
  *  两者都失败时界面仍可用（页面会各自提示），但用户能立刻知道问题出在哪一层。 */
@@ -113,10 +114,21 @@ onMounted(refresh)
         <ServerCog :size="12" />
         <span>{{ engineLabel }}</span>
       </div>
-      <button class="btn btn-ghost btn-icon" title="刷新状态" :disabled="loading" @click="refresh">
+      <button
+        v-magnetic="{ strength: 0.2, maxOffset: 4 }"
+        class="btn btn-ghost btn-icon"
+        title="刷新状态"
+        :disabled="loading"
+        @click="refresh"
+      >
         <RefreshCw :size="14" :class="{ spinning: loading }" />
       </button>
-      <RouterLink to="/settings" class="btn btn-ghost btn-icon" title="系统设置与大模型配置">
+      <RouterLink
+        v-magnetic="{ strength: 0.2, maxOffset: 4 }"
+        to="/settings"
+        class="btn btn-ghost btn-icon"
+        title="系统设置与大模型配置"
+      >
         <SettingsIcon :size="14" />
       </RouterLink>
     </div>
@@ -132,7 +144,7 @@ onMounted(refresh)
   height: var(--topbar-height);
   flex: none;
   padding: 0 18px;
-  background: var(--bg-surface);
+  background: var(--surface-gradient, var(--bg-surface));
   border-bottom: 1px solid var(--border-subtle);
 }
 

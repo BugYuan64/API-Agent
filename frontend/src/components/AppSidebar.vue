@@ -3,7 +3,7 @@
  * 侧边导航统一承载路由入口、主题与折叠偏好。
  * 点击项目信号动画 Logo 即可切换侧栏收起/展开，悬停时以气泡显示项目名称。
  */
-import { ref, watch } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import {
   Braces,
@@ -20,6 +20,7 @@ import {
   readSidebarCollapsed, readTheme, transitionTheme, writeSidebarCollapsed, writeTheme,
 } from '@/lib/appearance'
 import { COPY } from '@/lib/copy'
+import { vMagnetic } from '@/directives/pointerEffects'
 
 /** 页面分组同时用于展开标签和折叠后的可访问导航。 */
 const groups = [
@@ -73,6 +74,28 @@ watch(theme, (value) => {
   writeTheme(value)
 })
 watch(collapsed, writeSidebarCollapsed)
+
+let themeObserver: MutationObserver | null = null
+
+/** 当设置页的「切换到此主题实时查看」直接更新 html[data-theme] 时，侧栏主题按钮同步更新。 */
+function syncDocumentTheme(): void {
+  const active = document.documentElement.dataset.theme
+  if ((active === 'light' || active === 'dark') && active !== theme.value) {
+    theme.value = active
+  }
+}
+
+onMounted(() => {
+  if (typeof MutationObserver !== 'undefined') {
+    themeObserver = new MutationObserver(syncDocumentTheme)
+    themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
+  }
+})
+
+onBeforeUnmount(() => {
+  themeObserver?.disconnect()
+  themeObserver = null
+})
 </script>
 
 <template>
@@ -116,6 +139,7 @@ watch(collapsed, writeSidebarCollapsed)
 
     <div class="sidebar-foot">
       <button
+        v-magnetic="{ strength: 0.14, maxOffset: 4 }"
         class="sidebar-control"
         type="button"
         :title="theme === 'dark' ? '切换亮色主题' : '切换暗色主题'"
@@ -279,11 +303,34 @@ watch(collapsed, writeSidebarCollapsed)
 .nav { flex: 1; padding: 0 9px 12px; overflow-x: hidden; scrollbar-gutter: auto; }
 .nav-group + .nav-group { margin-top: 16px; }
 .nav-label { height: 23px; padding: 2px 10px 0; color: var(--text-tertiary); font-size: 11px; font-weight: 550; }
-.nav-item { color: var(--text-secondary); font-size: 12.5px; font-weight: 500; transition: color var(--motion-fast, 140ms) ease, background var(--motion-fast, 140ms) ease; }
+.nav-item {
+  position: relative;
+  color: var(--text-secondary);
+  font-size: 12.5px;
+  font-weight: 500;
+  transition: color var(--motion-fast, 150ms) var(--ease-out, ease),
+    background var(--motion-fast, 150ms) var(--ease-out, ease);
+}
 .nav-item:hover { color: var(--text-primary); background: var(--bg-hover); }
 .nav-item + .nav-item { margin-top: 2px; }
 .nav-item-active,
-.nav-item-active:hover { color: var(--text-primary); font-weight: 600; background: var(--bg-active); }
+.nav-item-active:hover {
+  color: var(--text-primary);
+  font-weight: 600;
+  background: var(--nav-active-gradient, var(--bg-active));
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-border) 50%, transparent);
+}
+.nav-item-active::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 7px;
+  bottom: 7px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: var(--accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 55%, transparent);
+}
 .nav-item-active .sidebar-icon { color: var(--accent); }
 
 .sidebar-foot {

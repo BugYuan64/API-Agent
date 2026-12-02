@@ -1,0 +1,78 @@
+/* 系统设置页多张卡片共用的容器与头尾样式。 */
+.card {
+  position: relative;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  background: var(--surface-gradient);
+  box-shadow: var(--shadow-sm);
+  overflow: hidden;
+  transition: border-color var(--motion-normal) var(--ease-out),
+    box-shadow var(--motion-normal) var(--ease-out);
+}
+
+.card:hover {
+  border-color: color-mix(in srgb, var(--accent-border) 55%, var(--border-default));
+  box-shadow: var(--shadow-md);
+}
+
+.card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--panel-header-gradient);
+}
+
+.card-title-group {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.accent-icon {
+  color: var(--accent);
+  margin-top: 2px;
+  flex: none;
+}
+
+.danger-icon {
+  color: var(--danger);
+  margin-top: 2px;
+  flex: none;
+}
+
+.card-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text-primary);
+}
+
+.card-sub {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  color: var(--text-tertiary);
+  line-height: 1.6;
+}
+
+.card-body {
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.card-footer {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 20px;
+  background: var(--bg-subtle);
+  border-top: 1px solid var(--border-subtle);
+}
+
+.flex-fill {
+  flex: 1;
+}

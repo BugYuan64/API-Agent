@@ -1,11 +1,15 @@
-/** 浏览器应用入口：创建 Vue 实例，注册 Pinia 与路由并加载全局样式，挂载到 #app。依赖宿主页提供挂载节点；页面请求和失败反馈由各模块负责。 */
+/** 浏览器应用入口：创建 Vue 实例，注册 Pinia、路由与全局指针微动效指令，加载样式并挂载到 #app。 */
 import { createApp } from 'vue'
 import { createPinia } from 'pinia'
 import App from './App.vue'
 import { router } from './router'
 import { initializeAppearance } from './lib/appearance'
+import { installPointerDirectives } from './directives/pointerEffects'
 import './styles/tokens.css'
 import './styles/base.css'
+import './styles/motion.css'
 
 initializeAppearance()
-createApp(App).use(createPinia()).use(router).mount('#app')
+const app = createApp(App)
+installPointerDirectives(app)
+app.use(createPinia()).use(router).mount('#app')

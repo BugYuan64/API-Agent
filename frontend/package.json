@@ -4,7 +4,8 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "test": "node --test tests/*.test.cjs",
+    "test": "vitest run",
+    "test:watch": "vitest",
     "dev": "vite",
     "build": "vue-tsc --noEmit && vite build",
     "typecheck": "vue-tsc --noEmit",
@@ -21,8 +22,11 @@
   "devDependencies": {
     "@types/node": "^26.6.6",
     "@vitejs/plugin-vue": "^6.0.10",
+    "@vue/test-utils": "^2.6.0",
+    "happy-dom": "^21.0.4",
     "typescript": "~5.9.3",
     "vite": "^7.3.7",
+    "vitest": "^4.1.12",
     "vue-tsc": "^2.2.12"
   }
 }

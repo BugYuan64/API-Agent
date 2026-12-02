@@ -1,0 +1,144 @@
+/* ==========================================================================
+   motion.css — 全局自定义阻尼光标、点击涟漪与卡片指针微光
+   参考 Introduce 的阻尼追赶光标美学，并保留分栏拖动与原生控件的完整可用性。
+   ========================================================================== */
+
+/* ---------- 自定义光标层（中心圆点 + 阻尼追赶外圈 + 点击涟漪） ---------- */
+.cursor-dot,
+.cursor-ring,
+.cursor-ripple {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 9999;
+  border-radius: 50%;
+  pointer-events: none;
+  opacity: 0;
+  will-change: transform, opacity;
+}
+
+.cursor-dot {
+  width: 6px;
+  height: 6px;
+  background: var(--cursor-dot, var(--text-primary));
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bg-surface) 40%, transparent);
+  transition: opacity 180ms ease, width 160ms var(--ease-out), height 160ms var(--ease-out),
+    border-radius 160ms var(--ease-out), background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.cursor-dot.is-hover {
+  background: var(--accent);
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--bg-surface) 35%, transparent),
+    0 0 10px color-mix(in srgb, var(--accent) 55%, transparent);
+}
+
+.cursor-dot.is-text {
+  width: 2px;
+  height: 18px;
+  border-radius: 2px;
+  background: var(--accent);
+  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 40%, transparent);
+}
+
+.cursor-ring {
+  width: 26px;
+  height: 26px;
+  border: 1.5px solid color-mix(in srgb, var(--cursor-ring, var(--accent)) 84%, transparent);
+  background: transparent;
+  transition: opacity 200ms ease, background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+}
+
+.cursor-dot.is-visible,
+.cursor-ring.is-visible {
+  opacity: 1;
+}
+
+.cursor-ring.is-hover {
+  border-color: var(--cursor-ring, var(--accent));
+  background: color-mix(in srgb, var(--cursor-ring, var(--accent)) 11%, transparent);
+  box-shadow: 0 0 14px color-mix(in srgb, var(--cursor-ring, var(--accent)) 22%, transparent);
+}
+
+.cursor-ring.is-text {
+  border-color: color-mix(in srgb, var(--cursor-ring, var(--accent)) 32%, transparent);
+  background: transparent;
+}
+
+.cursor-ring.is-down {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--cursor-ring, var(--accent)) 22%, transparent);
+}
+
+/* 点击光环涟漪：复用单一固定节点，点击时原地扩散淡出。 */
+.cursor-ripple {
+  width: 28px;
+  height: 28px;
+  border: 1.5px solid color-mix(in srgb, var(--cursor-ring, var(--accent)) 78%, transparent);
+  transform: translate3d(var(--ripple-x, -100px), var(--ripple-y, -100px), 0) translate(-50%, -50%) scale(0.35);
+}
+
+.cursor-ripple.is-burst {
+  animation: cursor-ripple-burst 440ms var(--ease-out) forwards;
+}
+
+@keyframes cursor-ripple-burst {
+  0% {
+    opacity: 0.72;
+    transform: translate3d(var(--ripple-x, -100px), var(--ripple-y, -100px), 0) translate(-50%, -50%) scale(0.35);
+  }
+  100% {
+    opacity: 0;
+    transform: translate3d(var(--ripple-x, -100px), var(--ripple-y, -100px), 0) translate(-50%, -50%) scale(2.35);
+  }
+}
+
+/* 仅在精确指针设备上隐藏系统光标，同时明确保留分栏手柄与原生系统弹窗控件的光标。 */
+@media (any-hover: hover) and (any-pointer: fine) {
+  body.has-cursor:not(.split-dragging),
+  body.has-cursor:not(.split-dragging)
+    *:not(.split-handle):not(.split-handle *):not(input[type='color']):not(input[type='range']):not(select) {
+    cursor: none !important;
+  }
+}
+
+/* ---------- 卡片与交互面板指针径向柔光（v-spotlight） ---------- */
+.fx-spotlight {
+  position: relative;
+}
+
+.fx-spotlight::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0;
+  background: radial-gradient(
+    260px circle at var(--spot-x, 50%) var(--spot-y, 50%),
+    color-mix(in srgb, var(--accent) 13%, transparent),
+    transparent 68%
+  );
+  transition: opacity 280ms var(--ease-out);
+}
+
+.fx-spotlight.is-spot-active::after {
+  opacity: 1;
+}
+
+:root[data-pointer-effects='off'] .fx-spotlight::after {
+  display: none;
+}
+
+/* 减弱动效模式下停用装饰性涟漪与光晕，保留主动自定义光标的可见反馈（与 Introduce 一致）。 */
+@media (prefers-reduced-motion: reduce) {
+  .cursor-dot,
+  .cursor-ring {
+    transition-duration: 160ms !important;
+  }
+
+  .cursor-ripple,
+  .fx-spotlight::after {
+    display: none !important;
+  }
+}
