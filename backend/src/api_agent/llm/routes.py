@@ -254,7 +254,7 @@ async def _resolve_testing_credentials(
 async def discover_provider_models(
     payload: ModelDiscoverRequest, session: Session, request: Request
 ) -> ModelDiscoverResponse:
-    """拉取指定 Base URL 与 API Key 下的模型列表并返回初始类型与模态画像。"""
+    """拉取指定 Base URL 与 API Key 下的模型列表并返回初始类型与模态画像（边界脱敏）。"""
     target_url, api_key = await _resolve_testing_credentials(
         session,
         request,
@@ -262,13 +262,17 @@ async def discover_provider_models(
         raw_api_key=payload.api_key,
         use_saved_key=payload.use_saved_key,
     )
-    return await discover_models(
+    result = await discover_models(
         target_url,
         api_key,
         protocol=payload.protocol,
         timeout_seconds=payload.timeout_seconds,
         trust_env=request.app.state.settings.trust_system_proxy,
     )
+    from api_agent.infrastructure.privacy import Context
+
+    scrub_ctx = Context(secrets=(api_key.strip(),) if api_key and api_key.strip() else ())
+    return ModelDiscoverResponse.model_validate(scrub_ctx.clean(result.model_dump(mode="json")))
 
 
 @router.post("/model-testing/probe", response_model=ModelProbeResponse)
@@ -403,7 +407,7 @@ async def get_model_test_sub_case(
 async def stream_model_test_run_live(run_id: str, request: Request) -> StreamingResponse:
     """以可重连 NDJSON 实时订阅后台模型探测进度；客户端断开绝不取消后台任务。"""
     manager = _get_model_tests(request)
-    if run_id not in manager.live and await manager.repo.get_run(run_id) is None:
+    if run_id not in manager.live and not await manager.repo.run_exists(run_id):
         raise not_found("Model test run")
 
     async def stream_lines() -> AsyncIterator[str]:
@@ -463,6 +467,5 @@ async def clear_model_test_runs(request: Request) -> None:
     if threads is not None:
         if not manager.active:
             await threads.clear_scope("model_testing")
-        else:
-            for run_id in deleted_ids:
-                await threads.delete_thread("model_testing", run_id)
+        elif deleted_ids:
+            await threads.delete_threads("model_testing", deleted_ids)

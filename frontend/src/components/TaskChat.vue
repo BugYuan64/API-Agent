@@ -49,12 +49,20 @@ const props = defineProps<{
   scope: PageScope | string
   executionId?: string | null
   draftVersion?: number
-  currentTest?: AnyAssistantTestContext | AssistantCurrentTestContext | null
+  currentTest?:
+    | AnyAssistantTestContext
+    | AssistantCurrentTestContext
+    | (() => AnyAssistantTestContext | AssistantCurrentTestContext | null)
+    | null
   settings?: Record<string, unknown> | null
   baseCatalog?: Catalog | null
   ephemeralApiKey?: string | null
   activeCaseId?: string | null
 }>()
+
+function resolveCurrentTest(): AnyAssistantTestContext | AssistantCurrentTestContext | null {
+  return typeof props.currentTest === 'function' ? props.currentTest() : (props.currentTest ?? null)
+}
 
 const emit = defineEmits<{
   busy: [value: boolean]
@@ -127,13 +135,23 @@ let modelRevision = 0
 let lastScrollTop = 0
 let dotTimer: number | undefined
 let observerAbort: AbortController | null = null
+let legacyAbort: AbortController | null = null
 let threadLoadAbort: AbortController | null = null
 let threadLoadGeneration = 0
+let sessionGeneration = 0
 let unmounted = false
 
 function hasMultipleRounds(blocks: CaseLinkBlock[] | undefined): boolean {
   return Boolean(blocks && blocks.some(block => block.round > 1))
 }
+
+const displayTurns = computed(() =>
+  turns.value.map(turn => ({
+    turn,
+    multiRound: hasMultipleRounds(turn.blocks),
+  })),
+)
+const liveHasMultipleRounds = computed(() => hasMultipleRounds(liveBlocks.value))
 
 /** 启动「. → .. → ...」循环动画计时器，仅在等待回复或执行测试/冷却阶段运行。 */
 function startDotAnimation() {
@@ -306,9 +324,14 @@ function isApiStatus(failure: unknown, statuses: number[]): boolean {
 
 /** 仅中止当前本地流观察器并复位本组件流状态，绝不取消后台任务或清除跨页运行句柄。 */
 function detachLocalObserver() {
+  sessionGeneration++
   if (observerAbort) {
     observerAbort.abort()
     observerAbort = null
+  }
+  if (legacyAbort) {
+    legacyAbort.abort()
+    legacyAbort = null
   }
   currentRunId.value = null
   cancelling.value = false
@@ -343,6 +366,8 @@ function syncConversation() {
     } else {
       return
     }
+  } else {
+    sessionGeneration++
   }
   activeExecutionId = nextExecutionId
   activeDraftVersion = props.draftVersion
@@ -357,7 +382,7 @@ async function readModel() {
   const revision = modelRevision
   try {
     const config = await getLLMConfig()
-    if (revision === modelRevision && !savingModel.value) model.value = config.model
+    if (!unmounted && revision === modelRevision && !savingModel.value) model.value = config.model
   } catch {
     // The server still resolves the effective model when sending.
   }
@@ -366,6 +391,7 @@ async function readModel() {
 /** 跨页切回或刷新后自动重连后台仍在运行的 AI 助手任务，不打断后端执行。 */
 async function reconnectActiveRun() {
   if (!hasServerAssistantApi || sending.value || unmounted) return
+  const generation = sessionGeneration
   const scope = normalizedScope.value
   const storedRunId = workbenchRuns?.activeAssistantRunId[scope] ?? null
   let activeItems: Array<{ run_id: string; history_id: string | null }> = []
@@ -377,7 +403,7 @@ async function reconnectActiveRun() {
       activeItems = []
     }
   }
-  if (unmounted || sending.value) return
+  if (unmounted || sending.value || generation !== sessionGeneration) return
 
   if (storedRunId) {
     const matched = activeItems.find(item => item.run_id === storedRunId)
@@ -389,7 +415,7 @@ async function reconnectActiveRun() {
           await loadServerThread(targetHistory, readLocalTurns(props.scope, targetHistory), ++threadLoadGeneration)
         }
       }
-      if (!sending.value && !unmounted) {
+      if (!sending.value && !unmounted && generation === sessionGeneration) {
         void attachToRun(matched.run_id, targetHistory)
       }
       return
@@ -421,7 +447,7 @@ async function reconnectActiveRun() {
         await loadServerThread(targetHistory, readLocalTurns(props.scope, targetHistory), ++threadLoadGeneration)
       }
     }
-    if (!sending.value && !unmounted) {
+    if (!sending.value && !unmounted && generation === sessionGeneration) {
       void attachToRun(candidate.run_id, targetHistory)
     }
   }
@@ -435,6 +461,7 @@ onMounted(() => {
 /** 切页卸载时仅中止本地流观察器，绝不取消后台正在执行的 AI 助手任务。 */
 onBeforeUnmount(() => {
   unmounted = true
+  sessionGeneration++
   stopDotAnimation()
   if (threadLoadAbort) {
     threadLoadAbort.abort()
@@ -443,6 +470,10 @@ onBeforeUnmount(() => {
   if (observerAbort) {
     observerAbort.abort()
     observerAbort = null
+  }
+  if (legacyAbort) {
+    legacyAbort.abort()
+    legacyAbort = null
   }
 })
 
@@ -453,10 +484,11 @@ async function loadModels() {
   loadingModels.value = true
   try {
     const [, list] = await Promise.allSettled([readModel(), getLLMModels()])
+    if (unmounted) return
     models.value = list.status === 'fulfilled' && list.value.ok
       ? list.value.models.filter(name => name.length > 0 && name.length <= 120) : []
   } finally {
-    loadingModels.value = false
+    if (!unmounted) loadingModels.value = false
   }
 }
 
@@ -473,18 +505,20 @@ async function selectModel(value: string) {
   savingModel.value = true
   error.value = ''
   pendingModel = selectLLMModel(name).then(config => {
-    model.value = config.model
-    modelMenu.value?.hidePopover()
+    if (!unmounted) {
+      model.value = config.model
+      modelMenu.value?.hidePopover()
+    }
     return true
   }).catch(failure => {
-    error.value = `模型切换失败：${describeError(failure)}`
+    if (!unmounted) error.value = `模型切换失败：${describeError(failure)}`
     return false
   })
   try {
-    if (await pendingModel && !sending.value) trigger.value?.focus()
+    if (await pendingModel && !unmounted && !sending.value) trigger.value?.focus()
   } finally {
     pendingModel = undefined
-    savingModel.value = false
+    if (!unmounted) savingModel.value = false
   }
 }
 
@@ -586,13 +620,15 @@ async function observeAssistantRun(
       turns.value = [...baseTurns.slice(-38), options.triggeringUserMessage, assistantTurn]
     } else if (finalHistoryId && typeof getAssistantThread === 'function') {
       try {
-        const refreshed = await getAssistantThread(options.scope, finalHistoryId)
-        if (!unmounted && activeExecutionId === finalHistoryId) {
+        const refreshed = await getAssistantThread(options.scope, finalHistoryId, controller.signal)
+        if (!controller.signal.aborted && !unmounted && activeExecutionId === finalHistoryId) {
           const serverMessages = normalizeServerMessages(refreshed.messages ?? [])
           turns.value = serverMessages.length > 0 ? serverMessages : [...turns.value.slice(-39), assistantTurn]
         }
       } catch {
-        turns.value = [...turns.value.slice(-39), assistantTurn]
+        if (!controller.signal.aborted && !unmounted && activeExecutionId === finalHistoryId) {
+          turns.value = [...turns.value.slice(-39), assistantTurn]
+        }
       }
     } else {
       turns.value = [...turns.value.slice(-39), assistantTurn]
@@ -658,8 +694,10 @@ async function cancelRun() {
   try {
     await cancelAssistantRun(runId)
   } catch (failure) {
-    error.value = `停止失败：${describeError(failure)}`
-    cancelling.value = false
+    if (!unmounted) {
+      error.value = `停止失败：${describeError(failure)}`
+      cancelling.value = false
+    }
   }
 }
 
@@ -670,23 +708,28 @@ async function runLegacyChat(params: {
   previous: TaskChatMessage[]
   message: TaskChatMessage
   context: TaskChatMessage[]
+  generation: number
 }) {
   const key = params.executionId ? chatTranscriptKey(props.scope, params.executionId) : undefined
   const updated = [...params.previous.slice(-39), params.message]
   persistConversation(key, updated)
+  legacyAbort?.abort()
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  legacyAbort = controller
   try {
     const response = await chatWithAssistant(
       params.taskId,
       params.context,
       text => {
-        if (unmounted) return
+        if (unmounted || controller?.signal.aborted || params.generation !== sessionGeneration) return
         if (text) stopDotAnimation()
         partial.value = text
       },
       {
-        currentTest: props.currentTest ?? null,
+        currentTest: resolveCurrentTest(),
+        signal: controller?.signal,
         onStatus: status => {
-          if (unmounted) return
+          if (unmounted || controller?.signal.aborted || params.generation !== sessionGeneration) return
           statusPhase.value = status.phase
           if (!partial.value && dotTimer === undefined) startDotAnimation()
         },
@@ -698,18 +741,25 @@ async function runLegacyChat(params: {
       { role: 'assistant', content: response },
     ]
     persistConversation(key, completed, true)
-    if (unmounted) return
+    if (unmounted || controller?.signal.aborted || params.generation !== sessionGeneration) return
     turns.value = completed
   } catch (failure) {
-    if (!unmounted) error.value = describeError(failure)
+    if (!unmounted && !controller?.signal.aborted && params.generation === sessionGeneration) {
+      error.value = describeError(failure)
+    }
   } finally {
-    stopDotAnimation()
-    statusPhase.value = null
-    partial.value = ''
-    liveBlocks.value = []
-    sending.value = false
-    emit('busy', false)
-    if (!unmounted) syncConversation()
+    if (legacyAbort === controller) {
+      legacyAbort = null
+      if (params.generation === sessionGeneration) {
+        stopDotAnimation()
+        statusPhase.value = null
+        partial.value = ''
+        liveBlocks.value = []
+        sending.value = false
+        emit('busy', false)
+        if (!unmounted) syncConversation()
+      }
+    }
   }
 }
 
@@ -717,6 +767,7 @@ async function runLegacyChat(params: {
 async function send() {
   const question = input.value.trim()
   if (!question || sending.value) return
+  const generation = sessionGeneration
   const hasOutput = turns.value.length > 0 || Boolean(error.value)
   pinnedToBottom.value = !hasOutput || isAtBottom()
   lastScrollTop = output.value?.scrollTop ?? 0
@@ -750,16 +801,18 @@ async function send() {
   error.value = ''
 
   if (pendingModel && !(await pendingModel)) {
-    stopDotAnimation()
-    statusPhase.value = null
-    sending.value = false
-    emit('busy', false)
+    if (generation === sessionGeneration) {
+      stopDotAnimation()
+      statusPhase.value = null
+      sending.value = false
+      emit('busy', false)
+    }
     return
   }
-  if (unmounted) return
+  if (unmounted || generation !== sessionGeneration) return
 
   if (!hasServerAssistantApi) {
-    await runLegacyChat({ executionId, taskId, previous, message, context })
+    await runLegacyChat({ executionId, taskId, previous, message, context, generation })
     return
   }
 
@@ -770,7 +823,7 @@ async function send() {
       history_id: executionId,
       task_id: taskId ?? null,
       messages: context.map(item => ({ role: item.role, content: item.content })),
-      current_test: (props.currentTest as Record<string, unknown> | null) ?? null,
+      current_test: (resolveCurrentTest() as Record<string, unknown> | null) ?? null,
       settings: props.settings ?? null,
       model: model.value || null,
       base_catalog: props.baseCatalog ?? null,
@@ -781,6 +834,10 @@ async function send() {
       workbenchRuns?.setActiveAssistantRun(scope, started.run_id)
       return
     }
+    if (generation !== sessionGeneration) {
+      // 发送期间用户已切换历史或重置草稿：不污染当前新线程，后台运行仍由服务端持久化。
+      return
+    }
     await observeAssistantRun(started.run_id, {
       scope,
       initialHistoryId: started.history_id ?? executionId,
@@ -789,9 +846,9 @@ async function send() {
       isReconnect: false,
     })
   } catch (failure) {
-    if (unmounted) return
+    if (unmounted || generation !== sessionGeneration) return
     if (isApiStatus(failure, [404, 405])) {
-      await runLegacyChat({ executionId, taskId, previous, message, context })
+      await runLegacyChat({ executionId, taskId, previous, message, context, generation })
       return
     }
     error.value = describeError(failure)
@@ -825,7 +882,7 @@ function onInputKeydown(event: KeyboardEvent) {
     </header>
     <div ref="output" class="ai-output scroll-y" role="region" aria-label="AI 对话输出" tabindex="0" @scroll="onOutputScroll">
       <div class="chat-transcript">
-        <article v-for="(turn, index) in turns" :key="turn.id || index" class="chat-turn">
+        <article v-for="({ turn, multiRound }, index) in displayTurns" :key="turn.id || index" class="chat-turn">
           <strong>{{ turn.role === 'user' ? '你' : COPY.assistant.replyName }}</strong>
           <AiMarkdown v-if="turn.role === 'assistant'" :text="turn.content" />
           <p v-else>{{ turn.content }}</p>
@@ -841,7 +898,7 @@ function onInputKeydown(event: KeyboardEvent) {
               :title="`查看用例回放：${block.label}`"
               @click="emit('select-case', block)"
             >
-              <span v-if="block.round > 1 || hasMultipleRounds(turn.blocks)" class="case-link-round">R{{ block.round }}</span>
+              <span v-if="block.round > 1 || multiRound" class="case-link-round">R{{ block.round }}</span>
               <span class="case-link-label truncate">{{ block.label }}</span>
               <span class="case-link-status">{{ block.status }}</span>
             </button>
@@ -866,7 +923,7 @@ function onInputKeydown(event: KeyboardEvent) {
               :title="`查看用例回放：${block.label}`"
               @click="emit('select-case', block)"
             >
-              <span v-if="block.round > 1 || hasMultipleRounds(liveBlocks)" class="case-link-round">R{{ block.round }}</span>
+              <span v-if="block.round > 1 || liveHasMultipleRounds" class="case-link-round">R{{ block.round }}</span>
               <span class="case-link-label truncate">{{ block.label }}</span>
               <span class="case-link-status">{{ block.status }}</span>
             </button>

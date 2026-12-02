@@ -2,6 +2,8 @@
 
 import asyncio
 import base64
+import itertools
+import time
 from typing import Any
 
 import anyio
@@ -9,6 +11,7 @@ import httpx
 
 from api_agent.infrastructure.orm import as_utc, new_id, utc_now
 from api_agent.infrastructure.outcomes import outcome_for, transport_error_kind
+from api_agent.infrastructure.privacy import Context
 from api_agent.streams.repository import StreamRepository
 from api_agent.streams.schemas import StreamStart
 from api_agent.streams.state import (
@@ -22,6 +25,9 @@ from api_agent.streams.transport import (
     NoRedirectConnect,
     StreamLimitExceeded,
 )
+
+_WS_FLUSH_BATCH_SIZE = 20
+_WS_FLUSH_INTERVAL_SECONDS = 0.25
 
 
 class StreamManager:
@@ -189,7 +195,8 @@ class StreamManager:
             *(
                 self.stop(stream.id, reason="service_shutdown")
                 for stream in list(self.active.values())
-            )
+            ),
+            return_exceptions=True,
         )
         # stop() bounds an HTTP caller's wait. Application shutdown must also
         # join tasks still finalizing after that grace period, before DB disposal.
@@ -245,7 +252,7 @@ class StreamManager:
                     "id": stream.id,
                     "kind": "manual",
                     "source": meta.get("source", "manual"),
-                    "url": stream.url,
+                    "url": Context().text(stream.url),
                     "title": meta.get("title"),
                     "badge": meta.get("badge"),
                     "status": stream.status,
@@ -331,6 +338,20 @@ class StreamManager:
             # 发起断开；真正的收尾与落库由读循环的 finally 完成。
             self._close_connection_soon(stream, connection)
 
+    @staticmethod
+    def _slice_events_after(stream: ActiveStream, after: int) -> list:
+        """利用严格单调连续序号实现 O(k) 增量切片，避免每次轮询线性扫描全部历史帧。"""
+        events = stream.events
+        if not events or events[-1].sequence <= after:
+            return []
+        first_seq = events[0].sequence
+        if after < first_seq:
+            return list(events)
+        expected_offset = after - first_seq + 1
+        if 0 <= expected_offset < len(events) and events[expected_offset].sequence == after + 1:
+            return list(itertools.islice(events, expected_offset, None))
+        return [event for event in events if event.sequence > after]
+
     async def read(
         self, session_id: str, after: int, wait_ms: int = 0
     ) -> tuple[ActiveStream | None, list, bool]:
@@ -346,13 +367,13 @@ class StreamManager:
         if stream is None:
             return None, [], False
         wait_event = stream.notifier.snapshot()
-        events = [event for event in stream.events if event.sequence > after]
+        events = self._slice_events_after(stream, after)
         if not events and not stream.finished and wait_ms > 0:
             try:
                 await asyncio.wait_for(wait_event.wait(), timeout=wait_ms / 1000)
             except TimeoutError:
                 pass
-            events = [event for event in stream.events if event.sequence > after]
+            events = self._slice_events_after(stream, after)
         return stream, events, stream.finished
 
     async def _run(self, stream: ActiveStream, payload: StreamStart, url: str) -> None:
@@ -399,17 +420,31 @@ class StreamManager:
             stream.websocket = None
             stream.signal_change()
             with anyio.CancelScope(shield=True):
+                if limit is not None:
+                    await asyncio.gather(limit, return_exceptions=True)
                 if stream.close_task is not None and not stream.close_task.done():
                     await asyncio.gather(stream.close_task, return_exceptions=True)
                 await self._flush(stream, final=True)
             self._retire_stream(stream)
 
     def _retire_stream(self, stream: ActiveStream) -> None:
-        """把已完成会话从活跃表移出；非持久化探针与子用例不占用顶层内存历史槽位。"""
+        """把已完成会话从活跃表移出；移入近期内存历史前脱敏 URL、关闭原因与非二进制事件。"""
         is_ephemeral = stream.id in self._ephemeral_ids
         is_child = bool((self._session_meta.get(stream.id) or {}).get("parent_session_id"))
         self.active.pop(stream.id, None)
         if not is_ephemeral and not is_child:
+            ctx = Context()
+            stream.url = ctx.text(stream.url)
+            if stream.close_reason:
+                stream.close_reason = ctx.text(stream.close_reason)
+            if stream.error_message:
+                stream.error_message = ctx.text(stream.error_message)
+            for event in stream.events:
+                if event.event_name:
+                    event.event_name = ctx.text(event.event_name)
+                if event.kind != "binary" and event.data:
+                    scrubbed = ctx.body(event.data, "json")
+                    event.data = scrubbed if scrubbed is not None else ""
             self.history[stream.id] = stream
             self._trim_history()
         else:
@@ -486,6 +521,7 @@ class StreamManager:
                 self._send_scheduled(stream, payload),
                 name=f"stream-send-{stream.id[:8]}",
             )
+        last_flush = time.monotonic()
         try:
             while True:
                 # Do not cancel a partially consumed message and then resume recv.
@@ -522,7 +558,13 @@ class StreamManager:
                     if self._limits_hit(stream, payload):
                         stream.finish("closed", "limits_exceeded")
                         return
-                await self._flush(stream)
+                    should_flush = (
+                        len(stream.pending) >= _WS_FLUSH_BATCH_SIZE
+                        or time.monotonic() - last_flush >= _WS_FLUSH_INTERVAL_SECONDS
+                    )
+                if should_flush:
+                    await self._flush(stream)
+                    last_flush = time.monotonic()
                 connection.protocol.max_size = self.settings.stream_max_bytes - stream.byte_count
         except ConnectionClosed as error:
             if isinstance(connection.protocol.parser_exc, PayloadTooBig):

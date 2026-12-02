@@ -6,9 +6,13 @@ from urllib.parse import parse_qsl, urlencode
 
 from api_agent.infrastructure.json_pointer import is_sensitive
 from api_agent.infrastructure.logging import (
+    API_KEY_TOKEN,
     ASSIGNED_CREDENTIAL,
+    JWT_TOKEN,
     REDACTED,
     RedactingJsonFormatter,
+    _reject_non_finite_json,
+    _should_skip_assigned_match,
     is_sensitive_field,
 )
 
@@ -17,8 +21,8 @@ SCHEMA_SAMPLES = {"default", "example", "examples", "enum", "const"}
 SCHEMA_METADATA = {"type", "$ref", "$schema", "$id", "required", "format", "pattern"}
 ASSERTION_VALUES = {"expected", "actual", "value"}
 PHONE = re.compile(r"(?<![\d])1[3-9]\d{9}(?![\d])")
-KEY = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")
-JWT = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}\b")
+KEY = API_KEY_TOKEN
+JWT = JWT_TOKEN
 EMAIL = re.compile(
     r"(?<![A-Za-z0-9_.+-])[A-Za-z0-9_.+-]{1,64}@(?:[A-Za-z0-9-]{1,63}\.)+[A-Za-z]{2,24}(?![A-Za-z0-9-])"
 )
@@ -34,10 +38,10 @@ def is_sensitive_pointer(pointer) -> bool:
 
 
 def _parse_json(value):
-    """尝试解码对象或数组文本；非法或过深 JSON 保留原值供文本清洗兜底。"""
+    """尝试解码对象或数组文本；非法、非有限或过深 JSON 保留原值供文本清洗兜底。"""
     if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
         try:
-            return json.loads(value)
+            return json.loads(value, parse_constant=_reject_non_finite_json)
         except (ValueError, RecursionError):
             pass
     return value
@@ -103,7 +107,9 @@ class Context:
                     visit(item, sensitive_schema)
             elif isinstance(node, str):
                 for match in ASSIGNED_CREDENTIAL.finditer(node):
-                    assigned = re.split(r"[:=]\s*", match[0], maxsplit=1)[1]
+                    if _should_skip_assigned_match(match, node):
+                        continue
+                    assigned = match.group("val")
                     if assigned.startswith('"'):
                         try:
                             assigned = json.loads(assigned)

@@ -14,6 +14,7 @@ import ThemePaletteSettings from '@/components/ThemePaletteSettings.vue'
 import BounceText from '@/components/BounceText.vue'
 import EngineSettingsCard from '@/components/settings/EngineSettingsCard.vue'
 import LlmSettingsCard from '@/components/settings/LlmSettingsCard.vue'
+import '@/components/settings/settingsCard.css'
 import { describeError } from '@/api/client'
 import { COPY } from '@/lib/copy'
 import { resetWorkbench } from '@/lib/workbenchReset'
@@ -148,8 +149,6 @@ async function resetLocalPreferences() {
 </template>
 
 <style scoped>
-@import '../components/settings/settingsCard.css';
-
 /* 设置页是长表单，必须能纵向滚动。
    此前用 `display:flex` + `height:100%`，内部内容会超出容器却不让外层滚动
    （scrollHeight 恒等于 clientHeight），导致下半部分内容不可见、按钮点不到。 */

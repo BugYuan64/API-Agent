@@ -257,8 +257,6 @@ const emit = defineEmits<{
 </template>
 
 <style scoped>
-@import './modelTestingShared.css';
-
 .input-pane {
   height: 100%;
   min-height: 0;

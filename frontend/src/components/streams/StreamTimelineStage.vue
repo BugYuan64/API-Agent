@@ -42,7 +42,7 @@ const props = defineProps<{
   autoScroll: boolean
   collapsedSet: Set<number>
   allFilteredCollapsed: boolean
-  timelineExportText: string
+  timelineExportText: string | (() => string)
   statusTone: StreamStatusTone
   statusLabel: string
   isLive: boolean

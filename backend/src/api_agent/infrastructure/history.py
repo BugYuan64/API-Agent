@@ -24,7 +24,11 @@ from api_agent.infrastructure.logging import (
     is_sensitive_field,
     is_sensitive_key,
 )
-from api_agent.infrastructure.privacy import Context, is_sensitive_pointer
+from api_agent.infrastructure.privacy import (
+    TEMPLATE_ONLY_SECRET,
+    Context,
+    is_sensitive_pointer,
+)
 from api_agent.infrastructure.targets import redact_headers
 from api_agent.llm.models import ModelTestRunRecord
 from api_agent.streams.models import StreamEventRecord, StreamSessionRecord
@@ -156,21 +160,47 @@ def _learn_labelled_pairs(text: str | None, context: Context) -> None:
     _merge_secrets(context, discovered)
 
 
-def _learn_nested_headers(node, context: Context) -> None:
-    """递归收集嵌套 JSON 中敏感头原值与 Bearer 令牌，供随后清除同记录内兄弟回显。"""
+def _collect_nested_headers(node, discovered: set[str]) -> None:
+    """递归收集嵌套 JSON 中敏感头原值、带标签键值与 Bearer 令牌，批量登记避免 O(k^2 log k) 重排。"""
     if isinstance(node, dict):
         for key, value in node.items():
             if str(key).lower() in _HEADER_DICT_KEYS and isinstance(value, dict):
                 for header_name, header_value in value.items():
                     if is_sensitive_key(header_name):
-                        _learn_header_secret(context, header_value)
+                        for item in (
+                            header_value if isinstance(header_value, list) else [header_value]
+                        ):
+                            text = str(item)
+                            if len(text) >= 4 and text not in _PLACEHOLDERS:
+                                discovered.add(text)
+                            if "bearer" in text.lower():
+                                for match in _BEARER_SECRET.finditer(text):
+                                    token = match.group(1)
+                                    if len(token) >= 4 and token not in _PLACEHOLDERS:
+                                        discovered.add(token)
             else:
-                _learn_nested_headers(value, context)
+                _collect_nested_headers(value, discovered)
     elif isinstance(node, (list, tuple)):
         for item in node:
-            _learn_nested_headers(item, context)
+            _collect_nested_headers(item, discovered)
     elif isinstance(node, str):
-        _learn_labelled_pairs(node, context)
+        if '"' in node and ":" in node:
+            for match in _LABELLED_PAIR.finditer(node):
+                key, value = match.group(1), match.group(2)
+                if is_sensitive_key(key) and len(value) >= 4 and value not in _PLACEHOLDERS:
+                    discovered.add(value)
+        if "bearer" in node.lower():
+            for match in _BEARER_SECRET.finditer(node):
+                token = match.group(1)
+                if len(token) >= 4 and token not in _PLACEHOLDERS:
+                    discovered.add(token)
+
+
+def _learn_nested_headers(node, context: Context) -> None:
+    """递归收集嵌套 JSON 中敏感头原值与 Bearer 令牌，并一次性合并排序写入上下文。"""
+    discovered: set[str] = set()
+    _collect_nested_headers(node, discovered)
+    _merge_secrets(context, discovered)
 
 
 def _sanitize_json_payload(node, context: Context):
@@ -185,13 +215,17 @@ def _sanitize_json_payload(node, context: Context):
                 output[key_str] = context.contract(value)
             elif key_str.lower() in _HEADER_DICT_KEYS and isinstance(value, dict):
                 output[key_str] = _safe_headers(value, context=context)
-            elif isinstance(value, (dict, list, tuple)):
-                if is_sensitive_field(key_str, value):
-                    output[key_str] = REDACTED
+            elif is_sensitive_field(key_str, value):
+                if isinstance(value, str) and TEMPLATE_ONLY_SECRET.fullmatch(value):
+                    output[key_str] = value
                 else:
-                    output[key_str] = _sanitize_json_payload(value, context)
+                    output[key_str] = REDACTED
+            elif isinstance(value, (dict, list, tuple)):
+                output[key_str] = _sanitize_json_payload(value, context)
+            elif isinstance(value, str):
+                output[key_str] = context.text(value)
             else:
-                output[key_str] = context.clean({key_str: value})[key_str]
+                output[key_str] = value
         return output
     if isinstance(node, (list, tuple)):
         return [_sanitize_json_payload(item, context) for item in node]
@@ -455,29 +489,43 @@ def sanitize_stream_event(record: StreamEventRecord, *, context: Context | None 
     return changed
 
 
-def sanitize_model_test_run(record: ModelTestRunRecord) -> bool:
-    """就地清洗模型测试任务记录中的地址、错误消息、快照与总结字段。"""
+def sanitize_model_test_run(record: ModelTestRunRecord, *, summary_only: bool = False) -> bool:
+    """就地清洗模型测试任务记录中的地址、错误消息、快照与总结字段。
+
+    ``summary_only=True`` 供列表接口配合 ``defer(...)`` 跳过未加载的四个大 JSON 列
+    （``discover_meta``/``models_snapshot``/``rounds_json``/``sub_cases_json``），
+    避免触发异步懒加载与 O(N) 级无谓扫描。
+    """
     context = Context()
-    context.learn(
-        {
-            "title": record.title,
-            "base_url": record.base_url,
-            "error_message": record.error_message,
-            "summary_text": record.summary_text,
-            "discover_meta": record.discover_meta,
-            "models_snapshot": record.models_snapshot,
-            "rounds_json": record.rounds_json,
-            "sub_cases_json": record.sub_cases_json,
-            "summary_json": record.summary_json,
-        }
+    learn_payload = {
+        "title": record.title,
+        "base_url": record.base_url,
+        "error_message": record.error_message,
+        "summary_text": record.summary_text,
+        "summary_json": record.summary_json,
+    }
+    if not summary_only:
+        learn_payload.update(
+            {
+                "discover_meta": record.discover_meta,
+                "models_snapshot": record.models_snapshot,
+                "rounds_json": record.rounds_json,
+                "sub_cases_json": record.sub_cases_json,
+            }
+        )
+    context.learn(learn_payload)
+    nested_payloads = (
+        (record.summary_json,)
+        if summary_only
+        else (
+            record.discover_meta,
+            record.models_snapshot,
+            record.rounds_json,
+            record.sub_cases_json,
+            record.summary_json,
+        )
     )
-    for payload in (
-        record.discover_meta,
-        record.models_snapshot,
-        record.rounds_json,
-        record.sub_cases_json,
-        record.summary_json,
-    ):
+    for payload in nested_payloads:
         _learn_nested_headers(payload, context)
     for text_field in (record.title, record.error_message, record.summary_text):
         _learn_labelled_pairs(text_field, context)
@@ -486,44 +534,51 @@ def sanitize_model_test_run(record: ModelTestRunRecord) -> bool:
     base_url = context.text(record.base_url) if record.base_url else record.base_url
     error_message = context.text(record.error_message) if record.error_message else None
     summary_text = context.text(record.summary_text) if record.summary_text else record.summary_text
-    discover_meta = (
-        _sanitize_json_payload(record.discover_meta, context)
-        if record.discover_meta is not None
-        else None
-    )
-    models_snapshot = (
-        _sanitize_json_payload(record.models_snapshot, context)
-        if record.models_snapshot is not None
-        else []
-    )
-    rounds_json = (
-        _sanitize_json_payload(record.rounds_json, context)
-        if record.rounds_json is not None
-        else []
-    )
-    sub_cases_json = (
-        _sanitize_json_payload(record.sub_cases_json, context)
-        if record.sub_cases_json is not None
-        else []
-    )
     summary_json = (
         _sanitize_json_payload(record.summary_json, context)
         if record.summary_json is not None
         else None
     )
 
-    changed = False
-    for field, value in (
+    updates: list[tuple[str, object]] = [
         ("title", title),
         ("base_url", base_url),
         ("error_message", error_message),
         ("summary_text", summary_text),
-        ("discover_meta", discover_meta),
-        ("models_snapshot", models_snapshot),
-        ("rounds_json", rounds_json),
-        ("sub_cases_json", sub_cases_json),
         ("summary_json", summary_json),
-    ):
+    ]
+    if not summary_only:
+        updates.extend(
+            (
+                (
+                    "discover_meta",
+                    _sanitize_json_payload(record.discover_meta, context)
+                    if record.discover_meta is not None
+                    else None,
+                ),
+                (
+                    "models_snapshot",
+                    _sanitize_json_payload(record.models_snapshot, context)
+                    if record.models_snapshot is not None
+                    else [],
+                ),
+                (
+                    "rounds_json",
+                    _sanitize_json_payload(record.rounds_json, context)
+                    if record.rounds_json is not None
+                    else [],
+                ),
+                (
+                    "sub_cases_json",
+                    _sanitize_json_payload(record.sub_cases_json, context)
+                    if record.sub_cases_json is not None
+                    else [],
+                ),
+            )
+        )
+
+    changed = False
+    for field, value in updates:
         if getattr(record, field) != value:
             setattr(record, field, value)
             changed = True

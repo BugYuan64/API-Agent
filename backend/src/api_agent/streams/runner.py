@@ -738,7 +738,11 @@ class StreamSuiteRunner:
             final_status = "error"
             stop_reason = "stream_failed"
             error_kind = "stream_failed"
-            error_message = str(error)[:300] or "WebSocket AI suite execution failed"
+            from api_agent.infrastructure.privacy import Context
+
+            error_message = (
+                Context().text(str(error))[:300] or "WebSocket AI suite execution failed"
+            )
             live.status = "error"
             live.stage = "finished"
             live.error_kind = error_kind
@@ -763,14 +767,23 @@ class StreamSuiteRunner:
                         total_rounds=spec.rounds,
                         closed_at=utc_now(),
                     )
-                    if updated is not None and updated.summary is not None:
-                        live.summary = updated.summary
+                    if updated is not None:
+                        if updated.summary is not None:
+                            live.summary = updated.summary
+                        if updated.error_message is not None:
+                            live.error_message = updated.error_message
             except Exception:  # noqa: BLE001
                 logger.warning("Failed to persist final parent suite %s", suite_id, exc_info=True)
             live.finished = True
             self._cache_completed(suite_id, live.status_snapshot())
             live.notify()
             self.active.pop(suite_id, None)
+            self.live.pop(suite_id, None)
+
+    def forget(self, suite_id: str) -> None:
+        """从近期终态缓存与索引中移除已删除的套件，防止删除后 cancel/wait 仍读到幽灵记录。"""
+        self._completed.pop(suite_id, None)
+        if suite_id not in self.active:
             self.live.pop(suite_id, None)
 
     @staticmethod

@@ -56,7 +56,9 @@ def normalize_base_url(base_url: str | None) -> str | None:
     if not base_url or not base_url.strip():
         return None
     cleaned = base_url.strip().rstrip("/")
-    if any(char.isspace() or ord(char) < 32 for char in cleaned):
+    if len(cleaned) > 2000 or any(
+        char.isspace() or ord(char) < 32 or ord(char) == 127 for char in cleaned
+    ):
         return None
     if "://" not in cleaned:
         if "@" in cleaned or cleaned.startswith("/"):
@@ -92,6 +94,8 @@ def normalize_base_url(base_url: str | None) -> str | None:
             or not parsed.hostname
             or parsed.username is not None
             or parsed.password is not None
+            or parsed.query
+            or parsed.fragment
             or parsed.port == 0
         ):
             return None

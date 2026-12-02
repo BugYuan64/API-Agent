@@ -62,7 +62,9 @@ class AgentManager:
         return record
 
     async def shutdown(self):
-        """停止接收新运行，依次取消并等待当前全部后台任务退出。"""
+        """停止接收新运行，并发取消并等待当前全部后台任务退出，单任务异常不阻断其余回收。"""
         self.closing = True
-        for run_id in list(self.tasks):
-            await self.cancel(run_id)
+        await asyncio.gather(
+            *(self.cancel(run_id) for run_id in list(self.tasks)),
+            return_exceptions=True,
+        )

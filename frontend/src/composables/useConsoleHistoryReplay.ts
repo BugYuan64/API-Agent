@@ -98,6 +98,8 @@ export function useConsoleHistoryReplay(
 
   let historyRead: AbortController | undefined
   let subCaseRead: AbortController | undefined
+  let historyLoadSeq = 0
+  let storeRestored = false
   let unmounted = false
 
   const isReadOnlyReplay = computed(() => Boolean(readonlyReplay.value))
@@ -149,6 +151,7 @@ export function useConsoleHistoryReplay(
   /** 从 Pinia 内存仓库恢复上次离开本页时的表单、响应与只读回放上下文。 */
   function restoreFromStore(): boolean {
     if (!consoleStore?.hydrated) return false
+    storeRestored = true
     form.method = consoleStore.form.method
     urlPrefix.value = consoleStore.form.prefix
     form.url = consoleStore.form.url
@@ -247,18 +250,21 @@ export function useConsoleHistoryReplay(
     applySubCaseSnapshot(subCase, activeHistoryId.value ?? undefined)
   }
 
-  /** 读取最近 HTTP 历史并更新加载态；失败清空列表但不影响主请求流程。 */
+  /** 读取最近 HTTP 历史并更新加载态；按请求序号丢弃过期响应，失败时保留现有列表避免误清空。 */
   async function loadHistory(): Promise<void> {
     if (typeof listConsoleHistory !== 'function') return
+    const seq = ++historyLoadSeq
     historyLoading.value = true
     try {
       const page = await listConsoleHistory(30)
+      if (unmounted || seq !== historyLoadSeq) return
       history.value = page.items
     } catch {
-      // 历史加载失败不影响主流程，界面在历史区显示空态即可。
-      history.value = []
+      // 历史加载失败不影响主流程，保留现有已展示列表。
     } finally {
-      historyLoading.value = false
+      if (seq === historyLoadSeq && !unmounted) {
+        historyLoading.value = false
+      }
     }
   }
 
@@ -430,9 +436,9 @@ export function useConsoleHistoryReplay(
 
       // 后台补齐所属父历史详情（用于展示完整子用例列表），绝不覆盖已锁定的子用例回放。
       if (activeDetail.value?.id !== block.history_id && typeof readConsoleHistory === 'function') {
-        void readConsoleHistory(block.history_id)
+        void readConsoleHistory(block.history_id, controller.signal)
           .then((detail) => {
-            if (!unmounted && activeHistoryId.value === block.history_id) {
+            if (!unmounted && !controller.signal.aborted && activeHistoryId.value === block.history_id) {
               activeDetail.value = detail
               if (detail.sub_cases?.length) execution.liveSubCases.value = detail.sub_cases.slice()
               syncStoreState()
@@ -547,7 +553,7 @@ export function useConsoleHistoryReplay(
 
   /** 挂载时补全跨页恢复与冷启动只读子用例拉取。 */
   function restoreOnMount(): void {
-    restoreFromStore()
+    if (!storeRestored) restoreFromStore()
     if (!readonlyReplay.value && workbenchRuns?.readonlyReplay.console) {
       readonlyReplay.value = { ...workbenchRuns.readonlyReplay.console }
     }

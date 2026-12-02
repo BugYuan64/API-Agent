@@ -95,7 +95,7 @@ class AgentRuntime:
         """
         safe = self.agent.context.clean({k: v for k, v in record.items() if k != "snapshot"})
         safe["snapshot"] = record["snapshot"]
-        self.store.save(safe)
+        self.store.save(safe, pre_cleaned=True)
 
     def event(self, record, node, status, reason=""):
         """追加带顺序号、UTC 时间与脱敏原因的事件，并立即持久化整条记录。"""

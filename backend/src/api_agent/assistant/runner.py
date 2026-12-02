@@ -605,6 +605,8 @@ class AssistantRunManager:
                             tc.function.arguments if isinstance(tc.function.arguments, dict) else {}
                         )
                         tool_output = await self.registry.dispatch(scope, tool_name, raw_args, ctx)
+                        if self.registry.starts_new_run(tool_name):
+                            live.child_run_id = None
 
                         if isinstance(tool_output, dict):
                             for link in tool_output.get("case_links") or []:
@@ -688,6 +690,7 @@ class AssistantRunManager:
             child_id = (ctx.active_child_run_id if ctx is not None else None) or live.child_run_id
             child_scope = (ctx.active_child_scope if ctx is not None else None) or scope
             if child_id:
+                live.child_run_id = None
                 await self.registry.cancel_child_run(child_scope, child_id)
             live.append_frame(
                 {
@@ -703,6 +706,7 @@ class AssistantRunManager:
             child_id = (ctx.active_child_run_id if ctx is not None else None) or live.child_run_id
             child_scope = (ctx.active_child_scope if ctx is not None else None) or scope
             if child_id:
+                live.child_run_id = None
                 await self.registry.cancel_child_run(child_scope, child_id)
             live.append_frame(
                 {
@@ -773,13 +777,20 @@ class AssistantRunManager:
         heartbeat_seconds: float = 10.0,
     ) -> AsyncIterator[str]:
         """以无损重连 NDJSON 流订阅助手后台运行；客户端断开绝不取消后台任务。"""
+        from bisect import bisect_right
+
         live = self.live.get(run_id)
         if live is None:
             raise LookupError("assistant_run_not_found")
         cursor = 0
         while True:
             changed = live.changed
-            batch = [(seq, frame) for seq, frame in live.frames if seq > cursor]
+            frames = live.frames
+            if frames and frames[-1][0] > cursor:
+                start_idx = bisect_right(frames, cursor, key=lambda item: item[0])
+                batch = frames[start_idx:]
+            else:
+                batch = []
             for seq, frame in batch:
                 cursor = seq
                 yield json.dumps(frame, ensure_ascii=False, default=_json_default) + "\n"
@@ -821,9 +832,10 @@ class AssistantRunManager:
                 entry.task.cancel()
                 await asyncio.gather(entry.task, return_exceptions=True)
 
-            child_run_id = entry.live.child_run_id or child_run_id
-            if child_run_id:
-                await self.registry.cancel_child_run(entry.scope, child_run_id)
+            remaining_child_id = entry.live.child_run_id
+            if remaining_child_id:
+                entry.live.child_run_id = None
+                await self.registry.cancel_child_run(entry.scope, remaining_child_id)
 
             # 若任务在首条协程指令前即被取消，补做终态帧与索引回收。
             if run_id in self.active:

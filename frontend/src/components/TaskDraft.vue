@@ -45,7 +45,17 @@ const groups = computed(() => {
     ...group,
     cases: group.cases.map(entry => {
       const caseIndex = entry.location.kind === 'history' ? entry.location.index : flatIndex++
-      return { ...entry, caseIndex }
+      const { input } = entry
+      return {
+        ...entry,
+        caseIndex,
+        headersText: Object.keys(input.headers ?? {}).length ? JSON.stringify(input.headers, null, 2) : '',
+        bodyText: caseBodyText(input),
+        messagesText: input.messages?.length ? input.messages.join('\n') : '',
+        assertionsText: input.assertions?.length ? JSON.stringify(input.assertions, null, 2) : '',
+        extractText: input.extract?.length ? JSON.stringify(input.extract, null, 2) : '',
+        extractNames: input.extract?.length ? input.extract.map(item => item.name).join(', ') : '',
+      }
     }),
   }))
 })
@@ -66,18 +76,6 @@ function isCaseFocused(caseIndex: number): boolean {
 
 function isGroupFocused(cases: readonly { caseIndex: number }[]): boolean {
   return resolvedFocusedCaseIndex.value !== null && cases.some(item => item.caseIndex === resolvedFocusedCaseIndex.value)
-}
-
-function headersText(input: TestCase): string {
-  return Object.keys(input.headers ?? {}).length ? JSON.stringify(input.headers, null, 2) : ''
-}
-
-function assertionsText(input: TestCase): string {
-  return input.assertions?.length ? JSON.stringify(input.assertions, null, 2) : ''
-}
-
-function extractText(input: TestCase): string {
-  return input.extract?.length ? JSON.stringify(input.extract, null, 2) : ''
 }
 
 /** Use separate fields so changing a body never requires editing the whole API schema. */
@@ -187,8 +185,8 @@ function acceptsBody(input: TestCase) {
       <summary><span v-if="group.method" class="tag tag-accent">{{ group.method }}</span> <code>{{ group.path }}</code><small>{{ group.cases.length }} 条<span v-if="group.method"> · {{ group.testCount }} test</span></small></summary>
       <ol>
         <li
-          v-for="({ input, location, label, caseIndex }, casePos) in group.cases"
-          :key="casePos"
+          v-for="({ input, location, label, caseIndex, headersText, bodyText, messagesText, assertionsText, extractText, extractNames }, casePos) in group.cases"
+          :key="`${group.key}-${caseIndex}`"
           class="draft-case"
           :class="{ 'draft-case-focused': isCaseFocused(caseIndex) }"
           :data-case-index="caseIndex"
@@ -218,18 +216,18 @@ function acceptsBody(input: TestCase) {
                 <div class="readonly-fields">
                   <label>请求方法 <input class="input mono" :value="input.method" readonly disabled /></label>
                   <label>请求路径 <input class="input mono" :value="input.path" readonly disabled /></label>
-                  <label v-if="headersText(input)">请求头 <textarea class="textarea mono" :value="headersText(input)" rows="2" readonly disabled /></label>
-                  <label v-if="caseBodyText(input)">请求体（JSON） <textarea class="textarea mono" :value="caseBodyText(input)" rows="3" readonly disabled /></label>
-                  <label v-if="input.messages?.length">发送消息 <textarea class="textarea mono" :value="input.messages.join('\n')" rows="2" readonly disabled /></label>
-                  <label v-if="assertionsText(input)">断言 <textarea class="textarea mono" :value="assertionsText(input)" rows="2" readonly disabled /></label>
-                  <label v-if="extractText(input)">变量提取 <textarea class="textarea mono" :value="extractText(input)" rows="2" readonly disabled /></label>
+                  <label v-if="headersText">请求头 <textarea class="textarea mono" :value="headersText" rows="2" readonly disabled /></label>
+                  <label v-if="bodyText">请求体（JSON） <textarea class="textarea mono" :value="bodyText" rows="3" readonly disabled /></label>
+                  <label v-if="messagesText">发送消息 <textarea class="textarea mono" :value="messagesText" rows="2" readonly disabled /></label>
+                  <label v-if="assertionsText">断言 <textarea class="textarea mono" :value="assertionsText" rows="2" readonly disabled /></label>
+                  <label v-if="extractText">变量提取 <textarea class="textarea mono" :value="extractText" rows="2" readonly disabled /></label>
                 </div>
               </template>
               <template v-else>
                 <code>{{ input.path }}</code>
-                <small v-if="input.extract?.length">提取变量：{{ input.extract.map(item => item.name).join(', ') }}</small>
-                <pre v-if="caseBodyText(input)">{{ caseBodyText(input) }}</pre>
-                <pre v-if="input.messages?.length">{{ input.messages.join('\n') }}</pre>
+                <small v-if="extractNames">提取变量：{{ extractNames }}</small>
+                <pre v-if="bodyText">{{ bodyText }}</pre>
+                <pre v-if="messagesText">{{ messagesText }}</pre>
               </template>
               <button class="btn btn-sm" type="button" :disabled="isLocked || editing || selecting" :title="readonly ? '只读回放模式，点击「再次测试」后可修改' : undefined" @click="beginEdit(group.key, casePos, group.method ? group.path : input.path.split('?')[0], location, input)">{{ label === '契约示例' ? '修改请求' : label === 'test' ? '修改 test' : '修改用例' }}</button>
             </div>

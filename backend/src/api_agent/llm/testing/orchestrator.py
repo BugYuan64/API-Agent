@@ -1,11 +1,13 @@
 """单模型探测编排、并发消费流式推送与批量汇总响应构造。"""
 
 import asyncio
+import logging
 from collections.abc import AsyncIterator
 from typing import Any
 
 import httpx
 
+from api_agent.infrastructure.privacy import Context
 from api_agent.llm.testing.probes.dispatch import (
     _probe_availability,
     _probe_streaming,
@@ -116,7 +118,10 @@ async def probe_single_model(
                 client, base_url, headers, model_id, profile, resolved_protocol
             )
     except Exception as exc:
-        detail = f"模型探测异常：{type(exc).__name__}: {exc}"
+        logging.getLogger("api_agent.llm").warning(
+            "Single model probe failed for model=%s: %s", model_id, type(exc).__name__
+        )
+        detail = f"模型探测异常：{type(exc).__name__}"
         if "availability" in check_set or "output_modalities" in check_set:
             profile.availability = CapabilityResult(status="error", source="probed", detail=detail)
         elif "tool_calling" in check_set:
@@ -188,6 +193,7 @@ async def probe_models_stream(
     resolved_protocol = detect_protocol(base_url, protocol)
     check_set = set(checks)
     headers = build_protocol_headers(resolved_protocol, api_key)
+    scrub_context = Context(secrets=(api_key.strip(),) if api_key and api_key.strip() else ())
     cleaned_ids = list(dict.fromkeys(mid.strip() for mid in model_ids if mid and mid.strip()))
     profile_map = initial_profiles or {}
     total = len(cleaned_ids)
@@ -196,7 +202,7 @@ async def probe_models_stream(
     yield {
         "type": "start",
         "protocol": resolved_protocol,
-        "base_url": base_url,
+        "base_url": scrub_context.text(base_url),
         "models": cleaned_ids,
         "total": total,
         "concurrency": worker_count,
@@ -204,7 +210,7 @@ async def probe_models_stream(
 
     if not cleaned_ids:
         empty_summary = _build_probe_response(base_url, resolved_protocol, [], check_set)
-        yield {"type": "done", "result": empty_summary.model_dump(mode="json")}
+        yield {"type": "done", "result": scrub_context.clean(empty_summary.model_dump(mode="json"))}
         return
 
     task_queue: asyncio.Queue[str | None] = asyncio.Queue()
@@ -237,13 +243,15 @@ async def probe_models_stream(
                         resolved_protocol,
                         initial_profile=profile_map.get(model_id),
                     )
-                    results_by_id[model_id] = profile
+                    scrubbed_model_dict = scrub_context.clean(profile.model_dump(mode="json"))
+                    scrubbed_profile = ModelProfile.model_validate(scrubbed_model_dict)
+                    results_by_id[model_id] = scrubbed_profile
                     completed += 1
                     await event_queue.put(
                         {
                             "type": "model_result",
                             "model_id": model_id,
-                            "model": profile.model_dump(mode="json"),
+                            "model": scrubbed_model_dict,
                             "completed": completed,
                             "total": total,
                         }
@@ -281,7 +289,7 @@ async def probe_models_stream(
 
     ordered_results = [results_by_id[mid] for mid in cleaned_ids if mid in results_by_id]
     summary = _build_probe_response(base_url, resolved_protocol, ordered_results, check_set)
-    yield {"type": "done", "result": summary.model_dump(mode="json")}
+    yield {"type": "done", "result": scrub_context.clean(summary.model_dump(mode="json"))}
 
 
 async def probe_models(

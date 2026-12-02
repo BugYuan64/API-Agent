@@ -3,7 +3,7 @@
  * AI 助手小Y 向量知识库设置与一键构建面板：
  * 展示已预置的项目全功能语料、配置 Embedding 模型，并在接入向量模型后一键触发向量构建。
  */
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import {
   AlertCircle,
   BookOpen,
@@ -37,6 +37,9 @@ const saving = ref(false)
 const building = ref(false)
 const showKey = ref(false)
 const status = ref<KnowledgeStatus | null>(null)
+let unmounted = false
+let statusAbort: AbortController | null = null
+let buildAbort: AbortController | null = null
 
 const form = reactive({
   enabled: true,
@@ -86,13 +89,22 @@ function applyStatus(data: KnowledgeStatus): void {
 }
 
 async function loadStatus(): Promise<void> {
+  statusAbort?.abort()
+  const controller = new AbortController()
+  statusAbort = controller
   loading.value = true
   try {
-    applyStatus(await getKnowledgeStatus())
+    const next = await getKnowledgeStatus(controller.signal)
+    if (unmounted || statusAbort !== controller) return
+    applyStatus(next)
   } catch (error) {
+    if (unmounted || controller.signal.aborted || statusAbort !== controller) return
     useToastStore().push('danger', '读取知识库状态失败', describeError(error))
   } finally {
-    loading.value = false
+    if (statusAbort === controller) {
+      statusAbort = null
+      if (!unmounted) loading.value = false
+    }
   }
 }
 
@@ -116,16 +128,19 @@ async function saveConfig(silent = false): Promise<boolean> {
   saving.value = true
   try {
     const updated = await updateKnowledgeConfig(buildUpdatePayload())
+    if (unmounted) return false
     applyStatus(updated)
     if (!silent) {
       useToastStore().push('success', '向量知识库配置已保存', updated.configured ? '可直接点击「构建向量知识库」' : '配置好向量模型后即可一键构建')
     }
     return true
   } catch (error) {
-    useToastStore().push('danger', '保存向量配置失败', describeError(error))
+    if (!unmounted) {
+      useToastStore().push('danger', '保存向量配置失败', describeError(error))
+    }
     return false
   } finally {
-    saving.value = false
+    if (!unmounted) saving.value = false
   }
 }
 
@@ -135,21 +150,40 @@ async function buildVectors(): Promise<void> {
     return
   }
   const saved = await saveConfig(true)
-  if (!saved) return
+  if (!saved || unmounted) return
+  buildAbort?.abort()
+  const controller = new AbortController()
+  buildAbort = controller
   building.value = true
   try {
-    const result = await buildKnowledgeIndex()
+    const result = await buildKnowledgeIndex(controller.signal)
+    if (unmounted || buildAbort !== controller) return
     await loadStatus()
+    if (unmounted) return
     useToastStore().push('success', '向量知识库构建完成', `${result.message}（耗时 ${result.duration_ms}ms）`)
   } catch (error) {
+    if (unmounted || controller.signal.aborted || buildAbort !== controller) return
     await loadStatus()
-    useToastStore().push('danger', '构建向量失败', describeError(error))
+    if (!unmounted) {
+      useToastStore().push('danger', '构建向量失败', describeError(error))
+    }
   } finally {
-    building.value = false
+    if (buildAbort === controller) {
+      buildAbort = null
+      if (!unmounted) building.value = false
+    }
   }
 }
 
 onMounted(() => { void loadStatus() })
+
+onBeforeUnmount(() => {
+  unmounted = true
+  statusAbort?.abort()
+  statusAbort = null
+  buildAbort?.abort()
+  buildAbort = null
+})
 </script>
 
 <template>

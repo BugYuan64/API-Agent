@@ -1,5 +1,7 @@
 # API-Agent：API 自动测试与异常分析智能体
 
+> 更新于 2026-12-03（三期全栈深度优化与分栏拖拽卡死修复）：① 修复「长按拖动分隔条卡死」缺陷（[useCursor.ts](frontend/src/composables/useCursor.ts) 改为幂等 `hide()` 与激活态守卫，避免 `MutationObserver` 在 Chromium `DOMTokenList` 规范下形成微任务死循环；[ResizableSplit.vue](frontend/src/components/ResizableSplit.vue) 补齐 `blur` 与窗外松键 `buttons === 0` 兜底）；② 后端安全与脱敏加固——`/api/*` 全局本地同源与 DNS 重绑定中间件守卫（`403 cross_site_request_forbidden` / `invalid_host_header`），扩展 `logging.py`/`privacy.py`/`thread_store.py` 覆盖驼峰/下划线/连字符前缀敏感键、`Basic`、多类数据库 URL 凭据、`sk-` 与紧凑 JWT（豁免冒号分隔证据 ID 与 `has_*_api_key` 布尔标志），`AssistantToolRegistry` 为 `ephemeral_api_key` 补齐同源绑定与首次使用锁源，`KnowledgeBaseService` 持久化 `key_origin` 隔离主 LLM 切源后的嵌入密钥，`native.py` 清洗响应回显秘密池，`llm/` 与 `targets.py` 统一拒绝查询串/片段/控制符/`\x7f`/超长 URL、缓存默认 `SSLContext` 并限制 JSON/SSE 体积与非有限数值；③ 后端数据库、I/O 与并发优化——`ModelTestRepository` 延迟加载列表 4 个大 JSON 列并改用 SQL `json_array_length`、`run_exists`、`pre_scrubbed` 直写与批量线程清理、消除 $O(N^2)$ `deepcopy`；`AgentStore` 增加按 `run_id` 分段 `RLock` 与 Windows NTFS `PermissionError` 重试原子替换并下沉同步磁盘路由至 `asyncio.to_thread`（附 `nosniff`/`no-store`）；补齐流式逐行 $O(L)$ 脱敏、WebSocket 批量刷盘、`StreamSuiteRunner.forget` 防删除后幽灵回放、任务列表 `(mtime_ns, size)` 缓存与 `bisect_right` 帧切片；④ 前端体积、样式与异步竞态治理——彻底移除 `@iconify/vue` 与 `@iconify-json/lucide`（统一使用 `lucide-vue-next` 并同步 `package-lock.json`），拆分 [palettePresets.ts](frontend/src/lib/palettePresets.ts)，以 `:where(.model-testing)` / `:where(.settings-page)` 消除跨 7 个子组件重复样式，按需懒加载 `EngineConfigModal.vue`，优化 `engines.ts` 单飞去重、`pointerEffects.ts` 媒体查询缓存与 rAF 节流、`CopyButton` 懒生成与树/草稿/历史行预计算，并为 `TaskChat`、`TestCasesView`、`RequestConsole`、`ModelTestingView`、`LongConnection`、`HistoryView` 全面补齐代际令牌、`AbortController`、有界退避重连与双删锁（`vendor-icons` `35.53→17.13 kB` / `-51.8%`、`index.js` `48.16→40.71 kB` / `-15.5%`、`ModelTestingView.css` `27.04→16.39 kB` / `-39.4%`、`SettingsView.css` `31.76→25.92 kB` / `-18.4%`）。后端全量 **593 passed, 1 skipped**、Ruff（186 文件）、`uv lock`（109 包）、前端 `vue-tsc` + Vitest（**17 文件 / 173 passed**）+ `vite build` 及真实 Chromium 六页冒烟与三处分栏拖拽实测全部通过。
+
 > 更新于 2026-12-03：完成二期架构重构、界面配色与物理动效升级及本地 Docker CRM 全功能实测——① 前端测试全量迁入 **Vitest + `@vue/test-utils` + `happy-dom`**（`frontend/vitest.config.ts`、`frontend/tests/setup.ts`，15 个活跃套件改为真实 ES 模块导入与组件挂载，并新增 `url-prefix.test.ts` 与 `motion-and-palette.test.ts`，共 **17 文件 / 169 passed**）；② 拆分 4 个超大单文件视图为内聚子组件、组合式函数与纯函数模块——`SettingsView.vue`（1,893→199 行）、`RequestConsole.vue`（2,635→284 行）、`LongConnection.vue`（2,728→328 行）、`ModelTestingView.vue`（3,704→675 行），并抽离跨页共享 `composables/useUrlPrefix.ts`；③ 整体退场未挂载的历史项目快照前端子树（`ProjectsView.vue`、`ProjectDocuments.vue`、`api/projectDocuments.ts` 与 `project-documents.test.cjs`，保留 `/projects → /testcases` 重定向）；④ 后端将 `llm/testing.py`、`llm/testing_probes.py` 与 `llm/testing_manager.py` 按协议探针（`openai_chat`/`openai_specialized`/`anthropic`/`gemini`）与运行编排拆分为向后兼容子包 `llm/testing/`（13 模块）与 `llm/testing_manager/`（6 模块）；⑤ 升级亮/暗默认配色（「深空星靛」与「晨雾薰衣草」）、内置 8 套 WCAG AA ≥ 4.5 一键主题预设与实时微缩预览，新增全站统一的轻阻尼追赶光标（`composables/useCursor.ts`，固定尺寸不因悬浮放大/闪烁双向箭头，仅在长按进入分栏拖拽或触控时退让）、磁力微吸附与卡片指针径向柔光（`directives/pointerEffects.ts`）、点击光环涟漪、设置页独立动效开关/体验区、侧栏与设置页主题切换同步，以及全站顶部标题栏与页头逐字跳跃入场动画（`BounceText.vue`）。后端全量 **585 passed, 1 skipped**、Ruff（196 文件）、`uv lock`（109 包）、前端 `vue-tsc` + Vitest（17 文件 / 169 passed）+ `vite build` 及本机 Docker CRM 全功能含真实 AI 与浏览器实测全部通过。
 
 > 更新于 2026-12-02：完成前后端系统性优化与加固——① 后端抽取共享原语 `infrastructure/live.py`（`ClosingStreamingResponse`、`EventNotifier`、非取消 `await_task_done`、`merge_headers_ci`、边界收敛与非有限 JSON 拒收），释放跨外部 HTTP/LLM/阻塞 I/O 的 SQLite 事务，修复 SSE 外层超时夹紧、空正文 204+gzip 误判、原生/任务断言语义一致性、Postman `decode_stream` 明文误解码、并发名额原子预占、`EventNotifier` 长轮询防丢唤醒、知识库跨源密钥隔离与非有限向量校验及 YAML 未加引号日期本地识别；② 隐私脱敏层新增 `is_sensitive_field`（脱敏敏感词尾键并保留 `has_*_api_key` 布尔元数据）、扩展 `ws://`/`wss://` URL 凭据脱敏、修复跨 8 KiB 截断边界的秘密残留、将 WebSocket `StreamEventRecord` 纳入写入/读取/分批迁移脱敏闭环；③ SQLite 启用 WAL + `synchronous=NORMAL` 并新增迁移 `20261202_0009`（9 组高频查询复合/状态索引），延迟加载控制台列表大列、消除环境列表全量版本扫描并异步卸载启动磁盘恢复；④ 前端修复 `AppModal` 多弹窗滚动锁引用计数、`HistoryList` Vue 3 回调双发、`ToastHost` 弹窗层级、`TaskChat`/`RequestConsole`/`ModelTestingView`/`CopyButton`/`ResponseDetails` 卸载与竞态清理、`HistoryView` 响应头引号保留与多轮总数计算，统一 6 处 NDJSON 流读取并补齐路径参数 `encodeURIComponent`；⑤ 优化长连接/大模型/接口测试/Markdown/取色器/头像热路径渲染，合并全局 `.switch`/`.spinning`/主题令牌并清理 7 个零引用冗余组件，通过 Vite `manualChunks` 与 `experimentalMinChunkSize` 将生产构建资源由 40 个收敛至 34 个（入口包 `index.js` 由 151.67 kB 降至 30.67 kB）。后端全量 **585 passed, 1 skipped**、前端 **168 passed**、`vue-tsc` + `vite build`、Ruff（180 文件）与 `uv lock`（109 包）全部通过。
@@ -100,7 +102,7 @@
 
 既有 AI 闭环通过 `/api/agent/runs`，确定性计划仍通过 `/api/executions` 或独立 CLI/MCP 执行。文档任务复用 HTTP/SSE 与 WebSocket 执行引擎，通过 `GET /api/tasks/{id}/live` 逐步把执行进度、SSE 事件和 AI 总结传给工作台。对应接口和总统计显示等待响应或等待流结束，断言完成后更新结果计数。AI 总结通过已配置模型的 Chat Completions SSE 逐段生成，在工作台下方独立分区展示，可拖动分隔线调整高度。
 
-**前端控制台**：Vue 3 + TypeScript + Vite；「单点测试」包含接口测试和长连接测试，「智能群测」是独立分组。SSE 在接口测试或智能群测中执行，长连接页仅调试 WebSocket。Iconify 图标数据本地打包，不请求远端图标服务。
+**前端控制台**：Vue 3 + TypeScript + Vite；「单点测试」包含接口测试和长连接测试，「智能群测」是独立分组。SSE 在接口测试或智能群测中执行，长连接页仅调试 WebSocket。前端图标已统一使用本地打包的 `lucide-vue-next`（已移除 `@iconify/*` 冗余依赖），不请求远端图标服务。
 
 控制台默认采用「深空星靛」暗色与「晨雾薰衣草」亮色主题，首次打开为暗色，可在「系统设置 → 外观、配色与鼠标动效」中一键切换 8 套精选预设（暗/亮各 4 套，均通过 WCAG AA ≥ 4.5 对比度校验）、查看实时微缩界面预览、精细自定义各语义色与光标令牌（含恢复默认），并自由开关全站统一阻尼追赶光标、磁力微吸附与卡片指针径向柔光、点击光环涟漪等交互动效。顶部标题栏与独立页头内置逐字跳跃入场动画，侧边栏底部与设置页支持双向同步切换主题和折叠导航，所有偏好均保存在当前浏览器（纳入工作台偏好重置），刷新后自动恢复。窄屏的 HTTP 工作台优先保留请求编辑器，仍可从侧栏进入执行结果历史。
 
@@ -359,11 +361,11 @@ frontend/
     components/                  # TestWorkspace、HistoryList、TaskChat、TaskDraft、TaskResultTree、ThemePaletteSettings、BounceText、ResizableSplit 及 console/streams/model-testing/settings/ 领域子组件
     composables/                 # 共享轮询（usePolling）、请求头（useHeaderRows）、URL 前缀（useUrlPrefix）、全局阻尼光标（useCursor）与各工作台组合式逻辑
     directives/                  # 全局指针微动效指令（v-magnetic 磁力微吸附、v-spotlight 卡片指针柔光）
-    lib/                         # 外观主题、配色令牌与 8 套预设（palette.ts）、动效偏好（motionSettings.ts）、测试设置、工作台布局与重置、助手上下文、结果分类、领域纯函数辅助
+    lib/                         # 外观主题、配色令牌与拆分的 8 套预设（palette.ts / palettePresets.ts）、动效偏好（motionSettings.ts）、测试设置、工作台布局与重置、助手上下文、结果分类、领域纯函数辅助
     views/                       # 接口测试 / 长连接测试 / 智能群测 / 大模型测试 / 执行结果 / 系统设置 / 404（含旧入口兼容重定向）
     styles/                      # 暗/亮双主题设计令牌（tokens.css）、基础样式（base.css）与动效光标样式（motion.css）
     stores/                      # Pinia（consoleWorkbench / streamWorkbench / tasksWorkbench / modelTestingWorkbench / workbenchRuns / toasts）
-  tests/                         # Vitest + @vue/test-utils 行为与组件测试（17 文件 / 169 项）
+  tests/                         # Vitest + @vue/test-utils 行为与组件测试（17 文件 / 173 项）
   dist/                          # 生产构建产物（由 FastAPI 同源挂载，不入库）
 examples/crm/                    # 源码映射的非秘密测试计划与说明（含 docker-stateful-crud.json）
 examples/agent/                  # AI 闭环请求样例（register-run.json）
@@ -378,10 +380,10 @@ examples/stream_target.py        # 本地 SSE/WebSocket 测试目标（9100）
 
 ## 验证与限制
 
-最近复核基线（2026-12-03）：
-- 前端 `frontend/`：Vitest `npm test`（`vitest run`）**17 文件 / 169 项全部通过**，`npm run typecheck`（`vue-tsc --noEmit`）0 错误，`npm run build`（`vite build`）构建成功（16 个代码分块）；
-- 后端 `backend/`：`pytest -q` **585 passed, 1 skipped**（1 项 `tests/projects/test_source.py:97` 因 Windows 符号链接 OS 权限跳过），`ruff check src tests migrations` 全部通过、`ruff format --check src tests migrations` **196 个文件**全部格式化就绪，`uv lock --check --offline`（109 个锁定包）通过；
-- 本机 Docker CRM 全功能实测与浏览器验收：覆盖管理后端/SPA/404 门禁、双引擎（`native` + `postman`）有状态变量链、单点 HTTP/SSE + 小Y 工具、向量知识库检索、WebSocket 双向/401 + 小Y 套件、智能群测 OpenAPI AI 生成/执行/重测/AI 总结、独立 AI 诊断与闭环 Markdown 报告、大模型发现/持久化探测 + 小Y 工具、项目与环境版本回滚以及 6 页面真实浏览器 UI 验收（0 控制台报错），详见[阶段步骤实现](阶段步骤实现.md)第 25–26 节。
+最近复核基线（2026-12-03，含分栏拖拽卡死修复与三期全栈深度优化）：
+- 前端 `frontend/`：Vitest `npm test`（`vitest run`）**17 文件 / 173 项全部通过**，`npm run typecheck`（`vue-tsc --noEmit`）0 错误，`npm run build`（`vite build`）构建成功（17 个代码分块，`vendor-icons` 17.13 kB、`index.js` 40.71 kB、`ModelTestingView.css` 16.39 kB、`SettingsView.css` 25.92 kB，另按需拆出 `EngineConfigModal` 6.93 kB JS + 3.22 kB CSS）；
+- 后端 `backend/`：`pytest -q` **593 passed, 1 skipped**（1 项 `tests/projects/test_source.py:97` 因 Windows 符号链接 OS 权限跳过），`ruff check src tests` 与 `ruff format --check src tests`（**186 个文件**）全部通过，`uv lock --check --offline`（109 个锁定包）通过；
+- 实机浏览器与本机 Docker CRM 验收：真实 Chromium（`1440×900`）验证全部 6 个核心页（`/request`、`/long-connection`、`/testcases`、`/model-testing`、`/history`、`/settings`）0 控制台报错、0 未捕获异常、0 失败请求，含三处分栏拖拽流畅验证、去重样式、`lucide-vue-next` 图标与按需懒加载 `EngineConfigModal` 弹窗开关；同期在本机 Docker CRM 栈完成管理后端/SPA/404 门禁、双引擎（`native` + `postman`）有状态变量链、单点 HTTP/SSE + 小Y 工具、向量知识库检索、WebSocket 双向/401 + 小Y 套件、智能群测 OpenAPI AI 生成/执行/重测/AI 总结、独立 AI 诊断与闭环 Markdown 报告、大模型发现/持久化探测 + 小Y 工具与项目环境版本回滚全链路实测，详见[阶段步骤实现](阶段步骤实现.md)第 25–27 节。
 
 历史端到端实测基线（2026-11-22）：本地 `examples/stream_target.py` + 独立临时服务 + CLI/MCP 覆盖 `/health`、`/docs`、SPA 与 `/api` 404 JSON、HTTP/SSE、WebSocket、项目环境乐观锁、双引擎（`native` + `postman`）、大模型切换与智能群测，**20/20 项全部通过**。
 

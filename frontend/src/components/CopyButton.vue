@@ -6,7 +6,7 @@ import { Check, Copy } from 'lucide-vue-next'
 
 const props = withDefaults(
   defineProps<{
-    text: string
+    text: string | (() => string)
     label?: string
     /** 触发复制后显示的文案，便于在不同语境下改措辞。 */
     copiedLabel?: string
@@ -20,11 +20,12 @@ let timer: number | undefined
 
 /** 优先用 Clipboard API；它需要安全上下文，失败时回退到临时 textarea。 */
 async function copy() {
+  const value = typeof props.text === 'function' ? props.text() : props.text
   try {
-    await navigator.clipboard.writeText(props.text)
+    await navigator.clipboard.writeText(value)
   } catch {
     const area = document.createElement('textarea')
-    area.value = props.text
+    area.value = value
     area.style.position = 'fixed'
     area.style.opacity = '0'
     document.body.append(area)

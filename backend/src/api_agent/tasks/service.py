@@ -7,6 +7,8 @@ import logging
 import uuid
 from copy import deepcopy
 from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
 
 from api_agent.agent.service import AgentError, CallBudget
 from api_agent.agent.store import AgentStore
@@ -72,6 +74,12 @@ def public_task(record):
     }
 
 
+def _md_inline(value: Any) -> str:
+    """将动态字段清洗为单行安全 Markdown 文本，防止换行注入伪造章节或原始 HTML 标签。"""
+    text = str(value).replace("\r", " ").replace("\n", " ")
+    return text.replace("<", "&lt;").replace(">", "&gt;")
+
+
 def report(record):
     """Render factual totals and model commentary as an exportable Markdown document."""
     results = record["results"]
@@ -91,7 +99,7 @@ def report(record):
     ]
     if source == "ai" or badge:
         source_label = f"{badge}（{source}）" if badge and source else (badge or source)
-        lines.append(f"来源：{source_label}")
+        lines.append(f"来源：{_md_inline(source_label)}")
     if total_rounds > 1:
         cooldown_suffix = f"；每轮冷却 {cooldown_ms} ms" if cooldown_ms is not None else ""
         lines.append(f"轮次：共 {total_rounds} 轮{cooldown_suffix}")
@@ -104,21 +112,24 @@ def report(record):
         round_prefix = (
             f"[第 {result['round']} 轮] " if total_rounds > 1 and result.get("round") else ""
         )
-        lines.append(
-            f"- {result['index'] + 1}. {round_prefix}{result['name']} — {result['status']}"
-        )
+        case_name = _md_inline(result["name"])
+        lines.append(f"- {result['index'] + 1}. {round_prefix}{case_name} — {result['status']}")
         if result.get("reason"):
-            lines.append(f"  - {result['reason']}")
+            lines.append(f"  - {_md_inline(result['reason'])}")
         for assertion in result.get("assertions", []):
+            expected_text = _md_inline(repr(assertion["expected"]))
+            actual_text = _md_inline(repr(assertion["actual"]))
             lines.append(
                 f"  - {assertion['kind']}：{assertion['passed']}；"
-                f"期望 {assertion['expected']!r}；实际 {assertion['actual']!r}"
+                f"期望 {expected_text}；实际 {actual_text}"
             )
     lines += [
         "",
         "## AI 总结",
         "",
-        record.get("summary") or "未生成 AI 总结，已有确定性结果已保留。",
+        (record.get("summary") or "未生成 AI 总结，已有确定性结果已保留。")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;"),
     ]
     lines += [
         "",
@@ -126,9 +137,9 @@ def report(record):
         "",
         "生成器为内置契约/示例引擎；无断言为 unknown。模型解释需结合证据核实。",
     ]
-    lines += [f"- {warning}" for warning in record["snapshot"].get("warnings", [])]
+    lines += [f"- {_md_inline(warning)}" for warning in record["snapshot"].get("warnings", [])]
     if record.get("error_kind"):
-        lines.append(f"- {record['error_kind']}")
+        lines.append(f"- {_md_inline(record['error_kind'])}")
     return "\n".join(lines) + "\n"
 
 
@@ -256,6 +267,21 @@ class TaskManager:
         # 仅在当前进程内存缓存脱敏前的静态请求头（最多 32 条任务，绝不落盘，退出即清空），
         # 使含静态 token 的智能群测历史可直接 rerun 而不发出字面量 [REDACTED]。
         self._ephemeral_headers: dict[str, dict[int, dict[str, str]]] = {}
+        # 任务列表摘要缓存：按 (mtime_ns, size) 命中，避免重复同步解析多 MB 历史 JSON。
+        self._list_cache: dict[str, tuple[int, int, dict]] = {}
+        # 每个运行中任务的串行写盘锁，保证 off-thread save 严格按状态推进顺序覆盖。
+        self._save_locks: dict[str, asyncio.Lock] = {}
+
+    async def _save_async(self, record: dict, *, pre_cleaned: bool = True) -> None:
+        """在后台线程异步落盘并串行化同任务写入，避免 Windows os.fsync 阻塞事件循环。"""
+        task_id = record["id"]
+        lock = self._save_locks.setdefault(task_id, asyncio.Lock())
+        async with lock:
+            payload = {
+                **record,
+                "results": list(record["results"]),
+            }
+            await asyncio.to_thread(self.store.save, payload, pre_cleaned=pre_cleaned)
 
     def recover(self):
         """Mark interrupted tasks without replaying requests after a process restart."""
@@ -275,21 +301,41 @@ class TaskManager:
                 self.store.save(record)
 
     def list_tasks(self, limit: int = 50) -> list[dict]:
-        """Return bounded persisted task summaries ordered by latest modification time."""
+        """Return bounded persisted task summaries ordered by latest modification time.
+
+        使用 (mtime_ns, size) 元数据缓存避免反复全量 JSON 解析多 MB 历史文件。
+        """
         if not self.store.root.exists():
+            self._list_cache.clear()
             return []
         bounded = max(1, min(200, int(limit)))
-        paths = sorted(
-            self.store.root.glob("*.json"),
-            key=lambda path: path.stat().st_mtime,
-            reverse=True,
-        )
+        entries: list[tuple[int, int, Path]] = []
+        present_ids: set[str] = set()
+        for path in self.store.root.glob("*.json"):
+            try:
+                stat = path.stat()
+            except OSError:
+                continue
+            entries.append((stat.st_mtime_ns, stat.st_size, path))
+            present_ids.add(path.stem)
+        # 回收已从磁盘删除的缓存项。
+        if len(self._list_cache) > len(present_ids):
+            for stale_id in set(self._list_cache) - present_ids:
+                self._list_cache.pop(stale_id, None)
+        entries.sort(key=lambda item: item[0], reverse=True)
         items = []
-        for path in paths:
+        for mtime_ns, size, path in entries:
             if len(items) >= bounded:
                 break
+            task_id = path.stem
+            cached = self._list_cache.get(task_id)
+            if cached is not None and cached[0] == mtime_ns and cached[1] == size:
+                items.append(deepcopy(cached[2]))
+                continue
             try:
-                items.append(task_list_item(self.store.read(path.stem)))
+                summary = task_list_item(self.store.read(task_id))
+                self._list_cache[task_id] = (mtime_ns, size, deepcopy(summary))
+                items.append(summary)
             except (ValueError, OSError):
                 logger.warning("Skipping corrupt task artifact during list: %s", path.name)
         return items
@@ -305,6 +351,7 @@ class TaskManager:
             raise TaskActiveError("task_active")
         self.store.delete(task_id)
         self._ephemeral_headers.pop(task_id, None)
+        self._list_cache.pop(task_id, None)
 
     async def wait_for_completion(self, task_id: str, on_progress=None) -> dict:
         """Await a task's terminal record without polling loops or cancelling the worker."""
@@ -467,10 +514,19 @@ class TaskManager:
         }
         if variables:
             raw_snapshot["variables"] = dict(variables)
+        if document is not None and isinstance(document.get("text"), str):
+            # 写入 snapshot 前先学习并脱敏上传文档凭据（非秘密 JSON 经 redact_text 原样保留）。
+            agent.context.learn({"document": document["text"]})
         agent.context.learn(raw_snapshot)
         snapshot = agent.context.clean(raw_snapshot)
         if document is not None:
-            snapshot["document"] = document
+            raw_doc_text = document.get("text")
+            scrubbed_doc_text = (
+                agent.context.redactor.redact_text(raw_doc_text)
+                if isinstance(raw_doc_text, str)
+                else raw_doc_text
+            )
+            snapshot["document"] = {**document, "text": scrubbed_doc_text}
         record = {
             "id": str(uuid.uuid4()),
             "title": agent.context.clean(title) if title else None,
@@ -563,7 +619,7 @@ class TaskManager:
         record["current_index"] = None
         remaining = int(cooldown_ms)
         record["cooldown_remaining_ms"] = remaining
-        self.store.save(record)
+        await self._save_async(record, pre_cleaned=True)
         live.notify()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + (remaining / 1000.0)
@@ -583,7 +639,7 @@ class TaskManager:
                 last_notify = now
         record["stage"] = "executing"
         record["cooldown_remaining_ms"] = None
-        self.store.save(record)
+        await self._save_async(record, pre_cleaned=True)
         live.notify()
 
     async def _run(self, record, request, cases, agent, live):
@@ -602,7 +658,7 @@ class TaskManager:
             """Mark confirmed SSE responses and forward complete, redacted event previews."""
             if event is None:
                 record["active_stream"] = "sse"
-                self.store.save(record)
+                await self._save_async(record, pre_cleaned=True)
                 live.notify()
                 return
             live.events_seen += 1
@@ -636,7 +692,7 @@ class TaskManager:
                         record["current_index"] = index
                         live.events = []
                         live.events_seen = 0
-                        self.store.save(record)
+                        await self._save_async(record, pre_cleaned=True)
                         live.notify()
                         if not request.allow_writes and (
                             case.method not in {"GET", "HEAD", "OPTIONS"} or case.messages
@@ -650,7 +706,7 @@ class TaskManager:
                             try:
                                 if case.protocol == "websocket":
                                     record["active_stream"] = case.protocol
-                                    self.store.save(record)
+                                    await self._save_async(record, pre_cleaned=True)
                                     live.notify()
                                 result = await self.executor.execute(
                                     case,
@@ -701,14 +757,14 @@ class TaskManager:
                         record.pop("active_stream", None)
                         live.events = []
                         live.events_seen = 0
-                        self.store.save(record)
+                        await self._save_async(record, pre_cleaned=True)
                         live.notify()
                     if round_num < total_rounds and cooldown_ms > 0:
                         await self._cooldown(record, live, cooldown_ms)
                 record["current_index"] = None
                 if agent.client is not None:
                     record["stage"] = "summarizing"
-                    self.store.save(record)
+                    await self._save_async(record, pre_cleaned=True)
                     live.notify()
                     record["summary"] = await summarize_results(
                         agent, record["results"], record["snapshot"]["warnings"], publish_summary
@@ -730,7 +786,8 @@ class TaskManager:
             if not record["summary"] and live.live_summary:
                 record["summary"] = live.live_summary
             self._mark_incomplete(record)
-            self.store.save(record)
+            await self._save_async(record, pre_cleaned=True)
+            self._save_locks.pop(record["id"], None)
             self.active.pop(record["id"], None)
             self.live.pop(record["id"], None)
             live.notify()
@@ -782,7 +839,7 @@ class TaskManager:
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-            record = self.store.read(task_id)
+            record = await asyncio.to_thread(self.store.read, task_id)
             if record["status"] == "queued":
                 record.update(
                     status="cancelled",
@@ -790,10 +847,17 @@ class TaskManager:
                     error_kind="cancelled",
                     cooldown_remaining_ms=None,
                 )
-                self.store.save(record)
-        return self.store.read(task_id)
+                await self._save_async(record, pre_cleaned=True)
+        return await asyncio.to_thread(self.store.read, task_id)
 
     async def shutdown(self):
         """Stop task workers before the shared stream manager and database close."""
-        await asyncio.gather(*(self.cancel(task_id) for task_id in list(self.active)))
-        self._ephemeral_headers.clear()
+        try:
+            await asyncio.gather(
+                *(self.cancel(task_id) for task_id in list(self.active)),
+                return_exceptions=True,
+            )
+        finally:
+            self._ephemeral_headers.clear()
+            self._list_cache.clear()
+            self._save_locks.clear()

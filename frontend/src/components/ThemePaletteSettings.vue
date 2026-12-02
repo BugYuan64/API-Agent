@@ -17,17 +17,19 @@ import AssistantAvatar from './AssistantAvatar.vue'
 import { transitionTheme, writeTheme } from '@/lib/appearance'
 import { useMotionSettings } from '@/lib/motionSettings'
 import {
-  COLOR_GROUPS,
-  COLOR_LABELS,
   DEFAULT_PALETTES,
-  PALETTE_PRESETS,
   getPalette,
-  matchPalettePreset,
   resetPalette,
   savePalette,
-  type PalettePreset,
   type PaletteTheme,
 } from '@/lib/palette'
+import {
+  COLOR_GROUPS,
+  COLOR_LABELS,
+  PALETTE_PRESETS,
+  matchPalettePreset,
+  type PalettePreset,
+} from '@/lib/palettePresets'
 import { vMagnetic, vSpotlight } from '@/directives/pointerEffects'
 
 const theme = ref<PaletteTheme>('dark')

@@ -17,12 +17,12 @@ import {
   writeTheme,
 } from '@/lib/appearance'
 import {
-  COLOR_LABELS,
   DEFAULT_PALETTES,
   getPalette,
   resetPalette,
   savePalette,
 } from '@/lib/palette'
+import { COLOR_LABELS } from '@/lib/palettePresets'
 
 const routeState = reactive({ path: '/testcases' })
 

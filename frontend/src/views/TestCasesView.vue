@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** Document-driven automatic testing, with persistent history, cross-page reconnect, and read-only AI case replay. */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import AppIcon from '@/components/AppIcon.vue'
+import { Download, Play, Workflow } from 'lucide-vue-next'
 import HistoryList, { type HistoryEntry } from '@/components/HistoryList.vue'
 import TaskResultTree from '@/components/TaskResultTree.vue'
 import TaskDraft from '@/components/TaskDraft.vue'
@@ -218,11 +218,15 @@ const entries = computed<HistoryEntry[]>(() => history.value.map(item => {
   }
 }).sort((first, second) => second.at.localeCompare(first.at)))
 
+const MAX_FOLLOW_RETRIES = 5
 let generation = 0
 let workspaceGeneration = 0
+let caseSelectGeneration = 0
+let historyRefreshSeq = 0
 let timer: number | undefined
 let abort: AbortController | undefined
 let generationAbort: AbortController | undefined
+let prefetchAbort: AbortController | undefined
 let disposed = false
 
 /** Sync local workbench refs into Pinia so route switches preserve draft, active run, and replay lock. */
@@ -287,10 +291,15 @@ watch(
 /** Best-effort preload of a history attachment so unlock/retest/delete flows keep its document text. */
 async function prefetchHistoryDocument(taskId: string, docFilename: string, workspace: number) {
   if (typeof readTaskDocument !== 'function' || !taskId || !docFilename) return
+  prefetchAbort?.abort()
+  const controller = new AbortController()
+  prefetchAbort = controller
   try {
-    const text = await readTaskDocument(taskId)
+    const text = await readTaskDocument(taskId, controller.signal)
     if (
       disposed ||
+      controller.signal.aborted ||
+      prefetchAbort !== controller ||
       workspace !== workspaceGeneration ||
       documentSourceId.value !== taskId ||
       documentInput.value
@@ -301,24 +310,36 @@ async function prefetchHistoryDocument(taskId: string, docFilename: string, work
     filename.value = docFilename
   } catch {
     // Best-effort preload only; explicit actions surface fetch errors via sourceDocument().
+  } finally {
+    if (prefetchAbort === controller) {
+      prefetchAbort = undefined
+    }
   }
 }
 
 /** Invalidate in-flight observations before switching records or leaving this page. */
 function stopPolling() { generation++; window.clearTimeout(timer); abort?.abort(); loadingHistory.value = false }
-/** Refresh persistent history without replacing the currently selected result. */
+/** Refresh persistent history without replacing the currently selected result; drop stale responses. */
 async function refreshHistory() {
+  const seq = ++historyRefreshSeq
   const page = await listTasks()
-  if (!disposed) {
+  if (!disposed && seq === historyRefreshSeq) {
     history.value = page.items
   }
 }
 
 /** Stream live task frames and merge multi-round results without cancelling backend runs on unmount. */
-async function followActiveTask(id: string, current: number, signal: AbortSignal) {
+async function followActiveTask(
+  id: string,
+  current: number,
+  signal: AbortSignal,
+  followOptions?: { reveal?: boolean; keepReadonlyReplay?: boolean; retryAttempt?: number },
+) {
+  let retryAttempt = followOptions?.retryAttempt ?? 0
   try {
     await followTask(id, signal, (frame, first) => {
       if (disposed || current !== generation || run.value?.id !== id) return
+      retryAttempt = 0
       const { type, events, events_seen, results, ...progressFields } = frame
       const casesPerRound = run.value.snapshot.cases.length
       const nextResults = first ? results : mergeTaskResults(run.value.results, results, casesPerRound)
@@ -328,8 +349,21 @@ async function followActiveTask(id: string, current: number, signal: AbortSignal
       syncRunHandles(run.value)
     })
   } catch {
-    if (disposed || current !== generation) return
-    timer = window.setTimeout(() => void openHistory(id), 800)
+    if (disposed || current !== generation || signal.aborted) return
+    if (retryAttempt >= MAX_FOLLOW_RETRIES) {
+      toast.push('warning', '任务进度流连接已中断', '后台任务仍可继续执行，可点击左侧历史记录重新连接。')
+      return
+    }
+    const nextAttempt = retryAttempt + 1
+    const delayMs = Math.min(12_800, 800 * (2 ** retryAttempt))
+    timer = window.setTimeout(
+      () =>
+        void openHistory(id, Boolean(followOptions?.reveal), {
+          keepReadonlyReplay: Boolean(followOptions?.keepReadonlyReplay),
+          retryAttempt: nextAttempt,
+        }),
+      delayMs,
+    )
     return
   }
   if (!disposed && current === generation) {
@@ -342,15 +376,15 @@ async function followActiveTask(id: string, current: number, signal: AbortSignal
 async function openHistory(
   id: string,
   reveal = false,
-  options?: { keepReadonlyReplay?: boolean; detachFollow?: boolean },
-) {
+  options?: { keepReadonlyReplay?: boolean; detachFollow?: boolean; retryAttempt?: number },
+): Promise<boolean> {
   stopPolling()
   const current = generation
   abort = new AbortController()
   loadingHistory.value = true
   try {
     const record = await readTask(id, abort.signal)
-    if (disposed || current !== generation) return
+    if (disposed || current !== generation) return false
     loadingHistory.value = false
     run.value = record
     liveEvents.value = []
@@ -389,16 +423,23 @@ async function openHistory(
     }
     persistToStore()
     if (['queued', 'running'].includes(record.status)) {
-      if (options?.detachFollow) {
-        void followActiveTask(id, current, abort.signal)
-        return
+      const followOpts = {
+        reveal,
+        keepReadonlyReplay: options?.keepReadonlyReplay,
+        retryAttempt: options?.retryAttempt,
       }
-      await followActiveTask(id, current, abort.signal)
-      return
+      if (options?.detachFollow) {
+        void followActiveTask(id, current, abort.signal, followOpts)
+        return true
+      }
+      await followActiveTask(id, current, abort.signal, followOpts)
+      return !disposed && current === generation
     }
     if (!disposed && current === generation) await refreshHistory()
+    return !disposed && current === generation
   } catch (error) {
     if (current === generation && !disposed) toast.push('danger', '读取任务失败', describeError(error))
+    return false
   } finally {
     if (current === generation) loadingHistory.value = false
   }
@@ -420,7 +461,10 @@ function clearResults() {
 function testAgain() {
   if (creatingDocument.value || (running.value && run.value?.stage === 'summarizing')) return
   workspaceGeneration++
+  caseSelectGeneration++
   stopPolling()
+  prefetchAbort?.abort()
+  prefetchAbort = undefined
   generationAbort?.abort()
   generationAbort = undefined
 
@@ -471,7 +515,10 @@ function testAgain() {
 function newTest() {
   if (creatingDocument.value || run.value?.stage === 'summarizing' && running.value) return
   workspaceGeneration++
+  caseSelectGeneration++
   stopPolling()
+  prefetchAbort?.abort()
+  prefetchAbort = undefined
   generationAbort?.abort()
   generationAbort = undefined
   exitReadonlyReplay()
@@ -503,6 +550,7 @@ function newTest() {
 async function handleRunBound(payload: AssistantRunBoundPayload) {
   const historyId = payload.history_id
   if (!historyId || disposed) return
+  caseSelectGeneration++
   exitReadonlyReplay()
   resultsCleared.value = false
   if (tasksStore) tasksStore.detachedFromActive = false
@@ -525,13 +573,14 @@ async function handleRunCompleted(payload: { scope: PageScope; historyId: string
 /** Enter locked read-only replay mode for the clicked AI sub-case chip and focus it in both draft and result tree. */
 async function handleSelectCase(block: CaseLinkBlock) {
   if (!block || !block.history_id || !block.case_id || disposed) return
+  const selectGen = ++caseSelectGeneration
   resultsCleared.value = false
   editing.value = false
   stopSelection()
 
   if (!run.value || run.value.id !== block.history_id) {
-    await openHistory(block.history_id, true, { keepReadonlyReplay: true, detachFollow: true })
-    if (disposed) return
+    const loaded = await openHistory(block.history_id, true, { keepReadonlyReplay: true, detachFollow: true })
+    if (!loaded || disposed || selectGen !== caseSelectGeneration) return
   } else if (!replaySource.value && run.value.snapshot.cases.length) {
     catalog.value = null
     replaySource.value = run.value
@@ -542,6 +591,7 @@ async function handleSelectCase(block: CaseLinkBlock) {
     }
   }
 
+  if (disposed || selectGen !== caseSelectGeneration) return
   const resolved = findTaskCaseForResult(run.value, block.case_id)
   const targetCaseId = resolved?.caseId ?? block.case_id
   const targetRound = resolved?.round ?? block.round ?? 1
@@ -558,7 +608,9 @@ async function handleSelectCase(block: CaseLinkBlock) {
   )
   persistToStore()
   await nextTick()
-  resultTreeRef.value?.focusCase(targetCaseId)
+  if (!disposed && selectGen === caseSelectGeneration) {
+    resultTreeRef.value?.focusCase(targetCaseId)
+  }
 }
 
 /** Make any explicit base path editable as a suffix. */
@@ -918,6 +970,8 @@ onBeforeUnmount(() => {
   persistToStore()
   disposed = true
   stopPolling()
+  prefetchAbort?.abort()
+  prefetchAbort = undefined
   generationAbort?.abort()
 })
 </script>
@@ -928,7 +982,7 @@ onBeforeUnmount(() => {
     <template #history><HistoryList title="测试历史" empty-text="还没有测试记录" :items="entries" :active-id="resultsCleared ? undefined : run?.id" :on-delete="removeHistory" :on-new-test="newTest" @select="selectHistory" /></template>
       <template #editor>
         <section class="task-panel scroll-y">
-          <h2><span class="panel-title"><AppIcon name="workflow" /> {{ COPY.navigation.intelligentTests }}</span></h2>
+          <h2><span class="panel-title"><Workflow :size="16" aria-hidden="true" /> {{ COPY.navigation.intelligentTests }}</span></h2>
           <div v-if="isReadOnlyReplay && readonlyReplay" class="readonly-banner" role="status" aria-label="只读回放提示">
             <div class="readonly-banner-head">
               <span class="tag tag-info">只读回放</span>
@@ -1007,14 +1061,14 @@ onBeforeUnmount(() => {
           <details class="settings"><summary>设置</summary>
             <TestSettingsFields group="task" :disabled="running || isReadOnlyReplay" :generation-locked="draftLocked || editing" />
           </details>
-          <div class="actions"><button class="btn btn-primary" :disabled="(catalog ? !total : !replaySource) || !targetBase || draftLocked || editing || selecting" @click="submit"><AppIcon name="play" />开始测试</button><button v-if="running" class="btn" :disabled="busy || run?.stage === 'summarizing'" @click="cancel">取消任务</button></div>
+          <div class="actions"><button class="btn btn-primary" :disabled="(catalog ? !total : !replaySource) || !targetBase || draftLocked || editing || selecting" @click="submit"><Play :size="16" aria-hidden="true" />开始测试</button><button v-if="running" class="btn" :disabled="busy || run?.stage === 'summarizing'" @click="cancel">取消任务</button></div>
         </section>
       </template>
       <template #results>
         <section class="task-panel scroll-y">
           <h2>执行结果 <span class="result-actions">
             <button v-if="run && !running && !resultsCleared" type="button" class="btn btn-sm retest-btn" @click="testAgain">再次测试</button>
-            <a v-if="run && !resultsCleared" class="btn btn-sm" :href="'/api/tasks/' + encodeURIComponent(run.id) + '/report'" download><AppIcon name="download" />导出总结</a>
+            <a v-if="run && !resultsCleared" class="btn btn-sm" :href="'/api/tasks/' + encodeURIComponent(run.id) + '/report'" download><Download :size="16" aria-hidden="true" />导出总结</a>
             <ResponseDetails :key="run?.id" v-if="run && !resultsCleared" :data="run" note="这里展示当前任务和已记录的用例响应。响应正文或事件可能按记录上限截断。" />
             <button type="button" class="btn btn-ghost btn-sm" title="清除当前执行结果显示" :disabled="!run || resultsCleared" @click="clearResults">清除</button>
           </span></h2>

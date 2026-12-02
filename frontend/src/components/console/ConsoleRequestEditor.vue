@@ -67,7 +67,12 @@ const emit = defineEmits<{
 }>()
 
 const hasBody = computed(() => methodAllowsBody(props.form.method))
-const bodyLooksLikeJson = computed(() => looksLikeJson(props.form.body))
+const bodyLooksLikeJson = computed(() => {
+  if (props.form.bodyMode === 'none' || props.form.bodyMode === 'form') return false
+  const trimmed = props.form.body.trimStart()
+  if (!trimmed || (trimmed[0] !== '{' && trimmed[0] !== '[')) return false
+  return looksLikeJson(trimmed)
+})
 </script>
 
 <template>
@@ -235,7 +240,7 @@ const bodyLooksLikeJson = computed(() => looksLikeJson(props.form.body))
           <span>值</span>
           <span />
         </div>
-        <div v-for="(row, index) in headerRows" :key="index" class="header-row">
+        <div v-for="(row, index) in headerRows" :key="row.id ?? index" class="header-row">
           <input
             :value="row.name"
             class="input mono"

@@ -185,8 +185,6 @@ const activeModelRawMetadataJson = computed(() =>
 </template>
 
 <style scoped>
-@import './modelTestingShared.css';
-
 .detail-card {
   padding: 14px 18px;
   display: flex;

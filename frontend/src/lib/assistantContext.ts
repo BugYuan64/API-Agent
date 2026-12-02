@@ -14,9 +14,9 @@ import type {
 import type { ResultPresentation } from './results'
 
 const SENSITIVE_HEADER_RE = /(authorization|cookie|token|secret|password|passwd|api[-_]?key|session|credential)/i
-const SENSITIVE_QUERY_KEY_RE = /^(api[-_]?key|key|token|access[-_]?token|secret|password|passwd|auth|credential|sig|signature)$/i
+const SENSITIVE_QUERY_KEY_RE = /^(?:(?:[a-z0-9]+[-_])?(?:api[-_]?key|token|secret|password|passwd|credential)|key|auth|sig|signature|x[-_]api[-_]key|x[-_]auth[-_]token|x[-_]goog[-_]api[-_]key)$/i
 const FALLBACK_USERINFO_RE = /(:\/\/)([^/@\s]+@)/g
-const FALLBACK_QUERY_SECRET_RE = /([?&](?:api[-_]?key|key|token|access[-_]?token|secret|password|passwd|auth|credential|sig|signature)=)[^&#]*/gi
+const FALLBACK_QUERY_SECRET_RE = /([?&](?:(?:[a-z0-9]+[-_])?(?:api[-_]?key|token|secret|password|passwd|credential)|key|auth|sig|signature|x[-_]api[-_]key|x[-_]auth[-_]token|x[-_]goog[-_]api[-_]key)=)[^&#]*/gi
 
 export interface ConsoleContextSettings {
   timeoutMs?: number
@@ -290,7 +290,9 @@ export function buildConsoleTestContext(params: {
             body_truncated: resp.body_truncated,
             headers: redactSnapshotHeaders(resp.headers),
             body: clipText(resp.body, 6000),
-            redirects: resp.redirects,
+            redirects: Array.isArray(resp.redirects)
+              ? resp.redirects.map((hop) => (typeof hop === 'string' ? redactSnapshotUrl(hop) : hop))
+              : resp.redirects,
             sse: resp.sse
               ? {
                   stop_reason: resp.sse.stop_reason,

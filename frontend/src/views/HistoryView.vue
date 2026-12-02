@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 汇总接口、长连接、智能群测和大模型测试的持久化结果，选中任务后按需读取完整证据。 */
 
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ChevronRight, Cpu, ExternalLink, History, Inbox, Radio, Search, Trash2, X } from 'lucide-vue-next'
 import AiMarkdown from '@/components/AiMarkdown.vue'
@@ -25,11 +25,9 @@ import {
 } from '@/api/endpoints'
 import { deleteTask, listTasks, readTask, taskHistoryLabel, type TaskHistory, type TaskRecord } from '@/api/tasks'
 import type {
-  CapabilityResult,
   ConsoleHistory,
   ModelTestRunDetail,
   ModelTestRunListItem,
-  ModelTestRunStatus,
   StreamEvent,
   StreamHistory,
 } from '@/api/types'
@@ -42,6 +40,12 @@ import {
   isSseHistory,
   prettyJson,
 } from '@/lib/format'
+import {
+  PROTOCOL_LABELS,
+  capabilityLabel as modelCapabilityLabel,
+  capabilityTone as modelCapabilityTone,
+  runStatusMeta as modelRunStatusMeta,
+} from '@/lib/modelTesting'
 import { useToastStore } from '@/stores/toasts'
 import { useWorkbenchRunsStore } from '@/stores/workbenchRuns'
 import { countCaseOutcomes, presentResult, resultCodeLabel, taskProgress } from '@/lib/results'
@@ -115,9 +119,7 @@ const STATUS_OPTIONS = {
 
 const MODEL_PROTOCOL_LABELS: Record<string, string> = {
   auto: '自动识别',
-  openai: 'OpenAI 兼容',
-  anthropic: 'Anthropic',
-  gemini: 'Gemini',
+  ...PROTOCOL_LABELS,
 }
 
 const statusOptions = computed(() => STATUS_OPTIONS[tab.value])
@@ -145,65 +147,6 @@ function resolveAiBadge(record?: { badge?: string | null; source?: string | null
   const custom = record.badge?.trim()
   if (custom) return custom
   return record.source === 'ai' ? 'AI 测试' : null
-}
-
-/** 将模型探测任务状态映射为中文文案与语义色。 */
-function modelRunStatusMeta(status: ModelTestRunStatus | string): { label: string; tone: string } {
-  switch (status) {
-    case 'queued':
-      return { label: '排队中', tone: 'info' }
-    case 'running':
-      return { label: '探测中', tone: 'info' }
-    case 'completed':
-      return { label: '已完成', tone: 'success' }
-    case 'cancelled':
-      return { label: '已停止', tone: 'warning' }
-    case 'interrupted':
-      return { label: '已中断', tone: 'warning' }
-    case 'error':
-      return { label: '异常', tone: 'danger' }
-    default:
-      return { label: status, tone: 'neutral' }
-  }
-}
-
-function modelCapabilityLabel(cap: CapabilityResult | undefined, mode: 'availability' | 'tool' | 'streaming' | 'structured'): string {
-  const status = cap?.status ?? 'untested'
-  if (mode === 'availability') {
-    if (status === 'available') return cap?.latency_ms != null ? `可用 · ${Math.round(cap.latency_ms)}ms` : '可用'
-    if (status === 'unavailable') return '不可用'
-    if (status === 'unsupported') return '暂不支持'
-    if (status === 'error') return '错误'
-    return '未测'
-  }
-  if (mode === 'streaming') {
-    if (status === 'supported') return cap?.ttft_ms != null ? `TTFT ${Math.round(cap.ttft_ms)}ms` : '支持流式'
-    if (status === 'partial') return '非 SSE'
-    if (status === 'unsupported') return '不支持'
-    if (status === 'error') return '错误'
-    return '未测'
-  }
-  if (mode === 'structured') {
-    if (status === 'supported') return 'Schema'
-    if (status === 'partial') return 'JSON Object'
-    if (status === 'unsupported') return '不支持'
-    if (status === 'error') return '错误'
-    return '未测'
-  }
-  if (status === 'supported') return '支持'
-  if (status === 'partial') return '接受参数'
-  if (status === 'unsupported') return '不支持'
-  if (status === 'inferred') return '元数据声明'
-  if (status === 'error') return '错误'
-  return '未测'
-}
-
-function modelCapabilityTone(status: string | undefined): string {
-  if (status === 'available' || status === 'supported') return 'success'
-  if (status === 'partial' || status === 'inferred') return 'info'
-  if (status === 'unsupported') return 'warning'
-  if (status === 'unavailable' || status === 'error') return 'danger'
-  return 'neutral'
 }
 
 /** 按 HTTP 状态分组或 SSE 标记过滤单条请求记录。 */
@@ -320,8 +263,18 @@ const taskLoading = ref(false)
 const selectedModelTestId = ref('')
 const selectedModelTest = ref<ModelTestRunDetail | null>(null)
 const modelTestLoading = ref(false)
+const deletingIds = reactive(new Set<string>())
 const taskOutcomes = computed(() => countCaseOutcomes(task.value?.results ?? []).filter(item => item.count > 0))
 const streamWait = computed(() => task.value ? activeStreamWait(task.value) : null)
+const selectedHttpPresentation = computed(() =>
+  selectedHttp.value ? presentResult(selectedHttp.value, selectedHttp.value.status_code) : null,
+)
+const selectedHttpBodyPretty = computed(() =>
+  selectedHttp.value?.body_preview ? prettyJson(selectedHttp.value.body_preview) : '',
+)
+const selectedHttpResponsePretty = computed(() =>
+  selectedHttp.value?.response_preview ? prettyJson(selectedHttp.value.response_preview) : '',
+)
 const viewport = window.matchMedia('(max-width: 760px)')
 const narrow = ref(viewport.matches)
 const listWidth = ref(360)
@@ -329,6 +282,8 @@ const listHeight = ref(190)
 let taskRequest: AbortController | undefined
 let streamRequest: AbortController | undefined
 let modelTestRequest: AbortController | undefined
+let loadSeq = 0
+let unmounted = false
 
 function resizeLayout(event: MediaQueryListEvent) { narrow.value = event.matches }
 
@@ -342,11 +297,11 @@ async function selectStream(record: StreamHistory) {
   streamLoading.value = true
   try {
     const page = await readStream(record.id, 0, 0, request.signal)
-    if (!request.signal.aborted) streamEvents.value = page.events
+    if (!unmounted && !request.signal.aborted) streamEvents.value = page.events
   } catch (error) {
-    if (!request.signal.aborted) useToastStore().push('danger', '读取会话事件失败', describeError(error))
+    if (!unmounted && !request.signal.aborted) useToastStore().push('danger', '读取会话事件失败', describeError(error))
   } finally {
-    if (!request.signal.aborted) streamLoading.value = false
+    if (!unmounted && !request.signal.aborted) streamLoading.value = false
   }
 }
 
@@ -360,11 +315,11 @@ async function selectTask(id: string) {
   taskLoading.value = true
   try {
     const record = await readTask(id, request.signal)
-    if (!request.signal.aborted) task.value = record
+    if (!unmounted && !request.signal.aborted) task.value = record
   } catch (error) {
-    if (!request.signal.aborted) useToastStore().push('danger', '读取任务失败', describeError(error))
+    if (!unmounted && !request.signal.aborted) useToastStore().push('danger', '读取任务失败', describeError(error))
   } finally {
-    if (!request.signal.aborted) taskLoading.value = false
+    if (!unmounted && !request.signal.aborted) taskLoading.value = false
   }
 }
 
@@ -379,11 +334,11 @@ async function selectModelTest(id: string) {
   modelTestLoading.value = true
   try {
     const detail = await getModelTestRun(id, request.signal)
-    if (!request.signal.aborted) selectedModelTest.value = detail
+    if (!unmounted && !request.signal.aborted) selectedModelTest.value = detail
   } catch (error) {
-    if (!request.signal.aborted) useToastStore().push('danger', '读取大模型测试详情失败', describeError(error))
+    if (!unmounted && !request.signal.aborted) useToastStore().push('danger', '读取大模型测试详情失败', describeError(error))
   } finally {
-    if (!request.signal.aborted) modelTestLoading.value = false
+    if (!unmounted && !request.signal.aborted) modelTestLoading.value = false
   }
 }
 
@@ -398,10 +353,11 @@ function openModelTestInWorkbench(id: string) {
 }
 
 /** 根据选中 HTTP 历史的状态码计算色调；未选择时使用 neutral。 */
-const activeTone = computed(() => (selectedHttp.value ? presentResult(selectedHttp.value, selectedHttp.value.status_code).tone : 'neutral'))
+const activeTone = computed(() => selectedHttpPresentation.value?.tone ?? 'neutral')
 
-/** 并行读取四类历史，成功来源独立显示，失败来源置空并汇总一条提示；始终解除 loading。 */
+/** 并行读取四类历史，按序号丢弃过期响应，成功来源独立显示并同步当前选中项；始终解除 loading。 */
 async function load() {
+  const seq = ++loadSeq
   loading.value = true
   try {
     const modelTestPromise = typeof listModelTestRuns === 'function'
@@ -413,10 +369,26 @@ async function load() {
       listTasks(),
       modelTestPromise,
     ])
+    if (unmounted || seq !== loadSeq) return
     httpItems.value = http.status === 'fulfilled' ? http.value.items : []
     streamItems.value = streams.status === 'fulfilled' ? streams.value.items : []
     taskItems.value = tasks.status === 'fulfilled' ? tasks.value.items : []
     modelTestItems.value = modelTests.status === 'fulfilled' ? modelTests.value.items : []
+    if (selectedHttp.value && http.status === 'fulfilled') {
+      selectedHttp.value = httpItems.value.find(item => item.id === selectedHttp.value?.id) ?? null
+    }
+    if (selectedStream.value && streams.status === 'fulfilled') {
+      const matched = streamItems.value.find(item => item.id === selectedStream.value?.id) ?? null
+      if (matched) {
+        selectedStream.value = matched
+        if (tab.value === 'stream') void selectStream(matched)
+      } else {
+        streamRequest?.abort()
+        selectedStream.value = null
+        streamEvents.value = []
+        streamLoading.value = false
+      }
+    }
     if (selectedTaskId.value && tab.value === 'task' && tasks.status === 'fulfilled') {
       if (taskItems.value.some(item => item.id === selectedTaskId.value)) void selectTask(selectedTaskId.value)
       else {
@@ -441,26 +413,34 @@ async function load() {
       useToastStore().push('warning', '部分历史加载失败', describeError(failure.reason))
     }
   } finally {
-    loading.value = false
+    if (seq === loadSeq && !unmounted) loading.value = false
   }
 }
 
-/** 删除指定 HTTP 历史并同步列表、当前选中项及关联对话；失败提示。 */
+/** 删除指定 HTTP 历史并同步列表、当前选中项及关联对话；防重入，失败提示。 */
 async function removeRecord(record: ConsoleHistory) {
+  if (deletingIds.has(record.id)) return
+  deletingIds.add(record.id)
   try {
     await deleteConsoleHistory(record.id)
+    if (unmounted) return
     httpItems.value = httpItems.value.filter((item) => item.id !== record.id)
     removeTestChat('console', record.id)
     if (selectedHttp.value?.id === record.id) selectedHttp.value = null
   } catch (error) {
-    useToastStore().push('danger', '删除失败', describeError(error))
+    if (!unmounted) useToastStore().push('danger', '删除失败', describeError(error))
+  } finally {
+    deletingIds.delete(record.id)
   }
 }
 
-/** 删除指定长连接会话历史并同步列表、事件预览及关联对话；失败提示。 */
+/** 删除指定长连接会话历史并同步列表、事件预览及关联对话；防重入，失败提示。 */
 async function removeStreamRecord(record: StreamHistory) {
+  if (deletingIds.has(record.id)) return
+  deletingIds.add(record.id)
   try {
     await deleteStream(record.id)
+    if (unmounted) return
     streamItems.value = streamItems.value.filter((item) => item.id !== record.id)
     removeTestChat('websocket', record.id)
     if (selectedStream.value?.id === record.id) {
@@ -471,14 +451,19 @@ async function removeStreamRecord(record: StreamHistory) {
     }
     useToastStore().push('success', '会话记录已删除')
   } catch (error) {
-    useToastStore().push('danger', '删除失败', describeError(error))
+    if (!unmounted) useToastStore().push('danger', '删除失败', describeError(error))
+  } finally {
+    deletingIds.delete(record.id)
   }
 }
 
-/** 删除指定智能群测历史并同步列表、详情及关联对话；运行中任务由后端 409 拒绝并提示。 */
+/** 删除指定智能群测历史并同步列表、详情及关联对话；防重入，运行中任务由后端 409 拒绝并提示。 */
 async function removeTaskRecord(id: string) {
+  if (deletingIds.has(id)) return
+  deletingIds.add(id)
   try {
     await deleteTask(id)
+    if (unmounted) return
     taskItems.value = taskItems.value.filter((item) => item.id !== id)
     removeTestChat('tasks', id)
     if (selectedTaskId.value === id) {
@@ -489,15 +474,19 @@ async function removeTaskRecord(id: string) {
     }
     useToastStore().push('success', '任务记录已删除')
   } catch (error) {
-    useToastStore().push('danger', '删除失败', describeError(error))
+    if (!unmounted) useToastStore().push('danger', '删除失败', describeError(error))
+  } finally {
+    deletingIds.delete(id)
   }
 }
 
-/** 删除指定大模型测试历史并同步列表、详情及关联对话；运行中任务由后端 409 拒绝并提示。 */
+/** 删除指定大模型测试历史并同步列表、详情及关联对话；防重入，运行中任务由后端 409 拒绝并提示。 */
 async function removeModelTestRecord(id: string) {
-  if (typeof deleteModelTestRun !== 'function') return
+  if (typeof deleteModelTestRun !== 'function' || deletingIds.has(id)) return
+  deletingIds.add(id)
   try {
     await deleteModelTestRun(id)
+    if (unmounted) return
     modelTestItems.value = modelTestItems.value.filter((item) => item.id !== id)
     removeTestChat('model_testing', id)
     if (selectedModelTestId.value === id) {
@@ -508,6 +497,7 @@ async function removeModelTestRecord(id: string) {
     }
     useToastStore().push('success', '大模型测试记录已删除')
   } catch (error) {
+    if (unmounted) return
     const isActiveConflict =
       typeof ApiError === 'function' && error instanceof ApiError && error.status === 409
     useToastStore().push(
@@ -515,6 +505,8 @@ async function removeModelTestRecord(id: string) {
       isActiveConflict ? '无法删除运行中的任务' : '删除失败',
       isActiveConflict ? '该大模型测试仍在后台运行中，请先在工作台停止后再删除。' : describeError(error),
     )
+  } finally {
+    deletingIds.delete(id)
   }
 }
 
@@ -523,25 +515,32 @@ async function clearAll() {
   if (!window.confirm('确定要清空全部 HTTP 请求历史吗？')) return
   try {
     await clearConsoleHistory()
+    if (unmounted) return
     httpItems.value = []
     clearTestChats('console')
     selectedHttp.value = null
     useToastStore().push('success', 'HTTP 历史已清空')
   } catch (error) {
-    useToastStore().push('danger', '清空失败', describeError(error))
+    if (!unmounted) useToastStore().push('danger', '清空失败', describeError(error))
   }
 }
 
-/** 经用户确认后清空服务端全部终态大模型测试历史（不影响运行中任务）。 */
+/** 经用户确认后清空服务端全部终态大模型测试历史（保留运行中任务及其对话）。 */
 async function clearModelTests() {
   if (typeof clearModelTestRuns !== 'function') return
   if (!window.confirm('确定要清空全部已结束的大模型测试历史吗？')) return
   try {
     await clearModelTestRuns()
+    if (unmounted) return
+    const removedIds = modelTestItems.value
+      .filter((item) => item.status !== 'queued' && item.status !== 'running')
+      .map((item) => item.id)
     modelTestItems.value = modelTestItems.value.filter(
       (item) => item.status === 'queued' || item.status === 'running',
     )
-    clearTestChats('model_testing')
+    for (const id of removedIds) {
+      removeTestChat('model_testing', id)
+    }
     if (
       selectedModelTest.value
       && !modelTestItems.value.some((item) => item.id === selectedModelTest.value?.id)
@@ -553,12 +552,13 @@ async function clearModelTests() {
     }
     useToastStore().push('success', '大模型测试历史已清空')
   } catch (error) {
-    useToastStore().push('danger', '清空失败', describeError(error))
+    if (!unmounted) useToastStore().push('danger', '清空失败', describeError(error))
   }
 }
 
 onMounted(() => { viewport.addEventListener('change', resizeLayout); void load() })
 onBeforeUnmount(() => {
+  unmounted = true
   viewport.removeEventListener('change', resizeLayout)
   taskRequest?.abort()
   streamRequest?.abort()
@@ -772,7 +772,7 @@ onBeforeUnmount(() => {
               </span>
               <span v-if="isSseHistory(selectedHttp)" class="tag tag-accent">SSE</span>
               <span class="tag" :class="`tag-${activeTone === 'neutral' ? '' : activeTone}`">
-                {{ selectedHttp.ok ? selectedHttp.status_code : presentResult(selectedHttp).title }}
+                {{ selectedHttp.ok ? selectedHttp.status_code : selectedHttpPresentation?.title }}
               </span>
               <span v-if="resolveAiBadge(selectedHttp)" class="tag tag-info ai-badge">{{ resolveAiBadge(selectedHttp) }}</span>
               <span class="tag">{{ formatDuration(selectedHttp.elapsed_ms) }}</span>
@@ -782,7 +782,7 @@ onBeforeUnmount(() => {
                 :text="String(selectedHttp.response_preview ?? '')"
                 label="复制响应"
               />
-              <button class="btn btn-ghost btn-sm" title="删除这条记录" aria-label="删除这条记录" @click="removeRecord(selectedHttp)">
+              <button class="btn btn-ghost btn-sm" title="删除这条记录" aria-label="删除这条记录" :disabled="deletingIds.has(selectedHttp.id)" @click="removeRecord(selectedHttp)">
                 <Trash2 :size="12" />
               </button>
             </div>
@@ -791,12 +791,12 @@ onBeforeUnmount(() => {
             <div class="hint">{{ formatDateTime(selectedHttp.created_at) }}</div>
           </div>
 
-          <div v-if="!selectedHttp.ok" class="detail-error">
+          <div v-if="!selectedHttp.ok && selectedHttpPresentation" class="detail-error">
             <strong>
-              {{ presentResult(selectedHttp).title }}<template v-if="resultCodeLabel(presentResult(selectedHttp).resultStatus)"> · {{ resultCodeLabel(presentResult(selectedHttp).resultStatus) }}</template>
+              {{ selectedHttpPresentation.title }}<template v-if="resultCodeLabel(selectedHttpPresentation.resultStatus)"> · {{ resultCodeLabel(selectedHttpPresentation.resultStatus) }}</template>
               <template v-if="selectedHttp.error_kind"> · <code>{{ selectedHttp.error_kind }}</code></template>
             </strong>
-            <span>{{ presentResult(selectedHttp).message }}</span>
+            <span>{{ selectedHttpPresentation.message }}</span>
           </div>
 
           <div class="detail-section">
@@ -810,7 +810,7 @@ onBeforeUnmount(() => {
 
           <div v-if="selectedHttp.body_preview" class="detail-section">
             <div class="mini-label">请求体预览</div>
-            <pre class="code">{{ prettyJson(selectedHttp.body_preview) }}</pre>
+            <pre class="code">{{ selectedHttpBodyPretty }}</pre>
           </div>
 
           <div class="detail-section">
@@ -829,7 +829,7 @@ onBeforeUnmount(() => {
               响应体预览
               <span class="hint">（最多保留前 8KiB；完整长度 {{ formatBytes(selectedHttp.response_bytes) }}）</span>
             </div>
-            <pre class="code">{{ prettyJson(selectedHttp.response_preview) }}</pre>
+            <pre class="code">{{ selectedHttpResponsePretty }}</pre>
           </div>
         </template>
         <EmptyState
@@ -849,7 +849,7 @@ onBeforeUnmount(() => {
               <span class="tag">{{ selectedStream.event_count }} 事件</span>
               <span class="tag">{{ formatBytes(selectedStream.byte_count) }}</span>
               <div class="row-fill" />
-              <button class="btn btn-ghost btn-sm" title="删除这条会话" aria-label="删除这条会话" @click="removeStreamRecord(selectedStream)">
+              <button class="btn btn-ghost btn-sm" title="删除这条会话" aria-label="删除这条会话" :disabled="deletingIds.has(selectedStream.id)" @click="removeStreamRecord(selectedStream)">
                 <Trash2 :size="12" />
               </button>
             </div>
@@ -887,7 +887,7 @@ onBeforeUnmount(() => {
               <span class="hint">{{ task.results.length }} / {{ task.snapshot.cases.length * Math.max(1, task.total_rounds ?? 1) }} 条已记录</span>
               <a class="btn btn-sm" :href="`/api/tasks/${encodeURIComponent(task.id)}/report`" download>导出总结</a>
               <div class="row-fill" />
-              <button class="btn btn-ghost btn-sm" title="删除这条任务" aria-label="删除这条任务" @click="removeTaskRecord(task.id)">
+              <button class="btn btn-ghost btn-sm" title="删除这条任务" aria-label="删除这条任务" :disabled="deletingIds.has(task.id)" @click="removeTaskRecord(task.id)">
                 <Trash2 :size="12" />
               </button>
             </div>
@@ -944,6 +944,7 @@ onBeforeUnmount(() => {
                 class="btn btn-ghost btn-sm"
                 title="删除这条记录"
                 aria-label="删除这条记录"
+                :disabled="deletingIds.has(selectedModelTest.id)"
                 @click="removeModelTestRecord(selectedModelTest.id)"
               >
                 <Trash2 :size="12" />

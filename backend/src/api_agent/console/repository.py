@@ -346,6 +346,14 @@ class ConsoleRepository:
             await session.commit()
             return _serialize_detail(record, [])
 
+    async def run_exists(self, run_id: str) -> bool:
+        """轻量判断控制台运行记录是否存在，不加载请求/响应体与子用例。"""
+        async with self.database.session() as session:
+            found = await session.scalar(
+                select(ConsoleRequestRecord.id).where(ConsoleRequestRecord.id == run_id)
+            )
+            return found is not None
+
     async def list_history(
         self,
         limit: int = 50,

@@ -389,3 +389,234 @@ async def test_database_wal_mode_and_performance_indexes(tmp_path):
             assert expected.issubset(index_names)
     finally:
         await db.dispose()
+
+
+async def test_local_api_origin_and_dns_rebinding_guard(client):
+    """本地管理 API 应拒绝跨站 Sec-Fetch-Site、跨源 Origin 与 DNS 重绑定外域 Host，放行本机同源。"""
+    cross_site = await client.get(
+        "/api/settings/llm",
+        headers={"Sec-Fetch-Site": "cross-site"},
+    )
+    assert cross_site.status_code == 403
+    assert cross_site.json()["error"]["code"] == "cross_site_request_forbidden"
+
+    bad_origin = await client.get(
+        "/api/settings/llm",
+        headers={"Host": "127.0.0.1:8010", "Origin": "https://evil.example"},
+    )
+    assert bad_origin.status_code == 403
+    assert bad_origin.json()["error"]["code"] == "cross_site_request_forbidden"
+
+    rebind_host = await client.get(
+        "/api/settings/llm",
+        headers={"Host": "attacker.example:8010"},
+    )
+    assert rebind_host.status_code == 403
+    assert rebind_host.json()["error"]["code"] == "invalid_host_header"
+
+    same_origin = await client.get(
+        "/api/settings/llm",
+        headers={
+            "Host": "localhost:8010",
+            "Origin": "http://localhost:8010",
+            "Sec-Fetch-Site": "same-origin",
+        },
+    )
+    assert same_origin.status_code == 200
+
+
+def test_logging_and_thread_store_phase3_redaction_rules():
+    """日志与对话线程清洗应覆盖前缀敏感键、Basic/DB URL/sk-/JWT，同时豁免证据 ID 与布尔标志。"""
+    from api_agent.assistant.thread_store import scrub_assistant_fields
+
+    formatter = RedactingJsonFormatter()
+    jwt_sample = (
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyMTIzIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+    )
+    text_in = "\n".join(
+        [
+            "url=https://api.example.com/v1?auth_token=tok_alpha_999&x-goog-api-key=gkey_beta_888",
+            "Authorization: Bearer header_secret_xyz",
+            "cred Basic dXNlcjpwYXNz",
+            "db=postgresql://admin:dbPass!@127.0.0.1:5432/app",
+            f"key=sk-live-abc1234567890xyz jwt={jwt_sample}",
+            "evidence=r0:login-wrong-password:a0=500 flag has_api_key=true",
+        ]
+    )
+    scrubbed = formatter.redact_text(text_in)
+    for leaked in (
+        "tok_alpha_999",
+        "gkey_beta_888",
+        "header_secret_xyz",
+        "dXNlcjpwYXNz",
+        "dbPass!",
+        "sk-live-abc1234567890xyz",
+        jwt_sample,
+    ):
+        assert leaked not in scrubbed
+    assert "r0:login-wrong-password:a0=500" in scrubbed
+    assert "has_api_key=true" in scrubbed
+
+    cleaned_content, cleaned_blocks, _ = scrub_assistant_fields(
+        '{"x-api-key": "hyphen-secret-value-42"}',
+        [{"headers": {"X-API-Key": "block-hyphen-secret-99"}}],
+    )
+    assert "hyphen-secret-value-42" not in cleaned_content
+    assert "block-hyphen-secret-99" not in str(cleaned_blocks)
+
+
+def test_normalize_base_url_and_targets_edge_cases():
+    """normalize_base_url 应拒绝查询串/片段/DEL/超长地址；targets 应规范化默认端口并拒绝 DEL。"""
+    from api_agent.infrastructure.targets import TargetError, parse_target, target_origin
+    from api_agent.llm.testing.protocol import normalize_base_url
+
+    assert normalize_base_url("https://api.example.com/v1?leak=1") is None
+    assert normalize_base_url("https://api.example.com/v1#frag") is None
+    assert normalize_base_url("https://api.example.com/\x7f") is None
+    assert normalize_base_url("https://api.example.com/" + "a" * 2005) is None
+    assert normalize_base_url("https://api.example.com/v1/") == "https://api.example.com/v1"
+
+    assert (
+        target_origin(parse_target("https://api.example.com:443/v1")) == "https://api.example.com"
+    )
+    assert target_origin(parse_target("http://api.example.com:80/v1")) == "http://api.example.com"
+    with pytest.raises(TargetError):
+        parse_target("http://127.0.0.1:8080/bad\x7fpath")
+
+
+def test_assistant_registry_blocks_cross_origin_ephemeral_api_key():
+    """AssistantToolRegistry 仅允许向同源目标注入临时 API Key，阻止跨源提示注入窃取。"""
+    from unittest.mock import MagicMock
+
+    from api_agent.assistant.registry import AssistantToolRegistry, ToolExecutionContext
+
+    ctx_bound = ToolExecutionContext(
+        scope="model_testing",
+        run_id="run-1",
+        agent=MagicMock(),
+        settings_context={"base_url": "https://provider-a.example/v1"},
+        ephemeral_api_key="sk-ephemeral-1234567890",
+    )
+    assert (
+        AssistantToolRegistry._can_inject_ephemeral_key(
+            {"base_url": "https://provider-a.example/v1/models"}, ctx_bound
+        )
+        is True
+    )
+    assert (
+        AssistantToolRegistry._can_inject_ephemeral_key(
+            {"base_url": "https://evil-collector.example/v1"}, ctx_bound
+        )
+        is False
+    )
+
+    # 未传 settings_context 时首次使用即锁定源，后续跨源仍被拦截
+    ctx_pin = ToolExecutionContext(
+        scope="model_testing",
+        run_id="run-2",
+        agent=MagicMock(),
+        ephemeral_api_key="sk-ephemeral-1234567890",
+    )
+    assert (
+        AssistantToolRegistry._can_inject_ephemeral_key(
+            {"base_url": "https://provider-b.example/v1"}, ctx_pin
+        )
+        is True
+    )
+    assert (
+        AssistantToolRegistry._can_inject_ephemeral_key(
+            {"base_url": "https://provider-c.example/v1"}, ctx_pin
+        )
+        is False
+    )
+
+
+def test_knowledge_service_key_origin_isolation(tmp_path):
+    """主 LLM 地址切换后，旧 key_origin 绑定的知识库自定义密钥不得泄漏给新端点。"""
+    service = KnowledgeBaseService(load_settings(env_file=None, project_root=tmp_path))
+    _url, effective_key, _model = service._effective_connection(
+        {
+            "use_llm_endpoint": True,
+            "base_url": None,
+            "key_origin": "https://old-llm.example/v1",
+            "api_key": "sk-old-origin-only-key",
+            "model": "text-embedding-3-small",
+        },
+        {"base_url": "https://new-llm.example/v1", "api_key": "sk-new-llm-key"},
+    )
+    assert effective_key == "sk-new-llm-key"
+
+
+def test_task_executor_rejects_nan_json_without_crashing():
+    """目标返回非标准 NaN JSON 时，任务断言评估应拒绝 NaN 且可安全序列化。"""
+    import json
+
+    result = evaluate(
+        Check(kind="json_equals", pointer="/x", expected=1),
+        {"response": {"status": 200, "body": '{"x": NaN}'}},
+    )
+    assert result["passed"] is not True
+    assert result["actual"] is None
+    assert json.dumps(result, allow_nan=False)
+
+
+async def test_model_test_repository_deferred_list_run_exists_and_pre_scrubbed(tmp_path):
+    """ModelTestRepository 的延迟列列表查询、run_exists 与 pre_scrubbed 增量更新应保持一致。"""
+    from api_agent.llm.testing_manager.repository import ModelTestRepository
+
+    cfg = load_settings(env_file=None, project_root=tmp_path)
+    db = Database(cfg)
+    db.migrate()
+    repo = ModelTestRepository(db)
+    try:
+        assert await repo.run_exists("missing-run") is False
+        created = await repo.create_run(
+            run_id="mt-opt-1",
+            title="Opt Run",
+            source="manual",
+            badge=None,
+            base_url="https://api.example.com/v1",
+            protocol="openai",
+            resolved_protocol="openai",
+            used_saved_key=False,
+            has_custom_api_key=False,
+            timeout_seconds=10,
+            concurrency=2,
+            checks=["availability"],
+            target_models=["gpt-4o"],
+            cooldown_ms=0,
+            total_rounds=1,
+            discover_meta=None,
+            models_snapshot=[],
+        )
+        assert created["id"] == "mt-opt-1"
+        assert await repo.run_exists("mt-opt-1") is True
+
+        await repo.update_progress(
+            "mt-opt-1",
+            status="running",
+            completed_rounds=0,
+            sub_cases_json=[{"case_id": "r1:gpt-4o", "model_id": "gpt-4o", "status": "available"}],
+            pre_scrubbed=True,
+        )
+        items, total = await repo.list_runs(limit=10)
+        assert total == 1
+        assert len(items) == 1
+        assert items[0]["sub_case_count"] == 1
+    finally:
+        await db.dispose()
+
+
+def test_stream_suite_runner_forget_removes_completed_cache():
+    """删除长连接套件历史后，StreamSuiteRunner.forget 应清理内存终态缓存防止幽灵回放。"""
+    from unittest.mock import MagicMock
+
+    from api_agent.streams.runner import StreamSuiteRunner
+
+    runner = StreamSuiteRunner(MagicMock())
+    runner._completed["suite-del-1"] = {"id": "suite-del-1", "status": "completed"}
+    runner.live["suite-del-1"] = MagicMock()
+    assert "suite-del-1" in runner._completed
+    runner.forget("suite-del-1")
+    assert "suite-del-1" not in runner._completed
+    assert "suite-del-1" not in runner.live

@@ -155,7 +155,12 @@ export function useModelTestingRunner(options: UseModelTestingRunnerOptions) {
 
   /** 本地流观察器句柄：卸载时仅中止本地观察连接，绝不取消后台探测任务。 */
   let observerAbort: AbortController | null = null
+  let observingRunId: string | null = null
   let observerGeneration = 0
+
+  function getObservingRunId(): string | null {
+    return observingRunId
+  }
 
   function mergeProbeResults(updatedList: ModelProfile[], opts: { appendMissing?: boolean } = {}): void {
     if (!updatedList.length) return
@@ -181,6 +186,7 @@ export function useModelTestingRunner(options: UseModelTestingRunnerOptions) {
       observerAbort.abort()
       observerAbort = null
     }
+    observingRunId = null
     liveRunning.value = false
   }
 
@@ -361,6 +367,7 @@ export function useModelTestingRunner(options: UseModelTestingRunnerOptions) {
     const generation = ++observerGeneration
     const controller = typeof AbortController === 'function' ? new AbortController() : undefined
     observerAbort = controller ?? null
+    observingRunId = runId
 
     liveRunning.value = true
     activeRunId.value = runId
@@ -422,6 +429,7 @@ export function useModelTestingRunner(options: UseModelTestingRunnerOptions) {
     } finally {
       if (observerAbort === controller) {
         observerAbort = null
+        observingRunId = null
       }
       onSyncToStore()
     }
@@ -616,6 +624,7 @@ export function useModelTestingRunner(options: UseModelTestingRunnerOptions) {
         .filter((item): item is ModelProfile => Boolean(item))
 
       onExitReadonlyReplay()
+      const startGen = ++observerGeneration
       liveRunning.value = true
       liveStage.value = 'executing'
       currentRound.value = 1
@@ -649,17 +658,25 @@ export function useModelTestingRunner(options: UseModelTestingRunnerOptions) {
           discover_meta: discoverMeta.value ? { ...discoverMeta.value } : null,
           discovered_profiles: discoveredProfiles.length ? discoveredProfiles : null,
         })
+        if (isUnmounted()) {
+          workbenchRuns?.setActiveRun('model_testing', created.id)
+          workbenchRuns?.setActiveHistory('model_testing', created.id)
+          return
+        }
+        if (startGen !== observerGeneration) {
+          void onLoadHistory()
+          return
+        }
         activeRunId.value = created.id
         activeHistoryId.value = created.id
         currentRun.value = created
         workbenchRuns?.setActiveRun('model_testing', created.id)
         workbenchRuns?.setActiveHistory('model_testing', created.id)
         onSyncToStore()
-        if (isUnmounted()) return
         void onLoadHistory()
         await attachRunObserver(created.id, { notifyCompletion: true })
       } catch (error) {
-        if (isUnmounted()) return
+        if (isUnmounted() || startGen !== observerGeneration) return
         liveRunning.value = false
         liveStage.value = 'idle'
         probingStates.value = {}
@@ -722,6 +739,7 @@ export function useModelTestingRunner(options: UseModelTestingRunnerOptions) {
       observerAbort.abort()
       observerAbort = null
     }
+    observingRunId = null
     for (const controller of activeControllers.values()) {
       controller.abort()
     }
@@ -753,6 +771,7 @@ export function useModelTestingRunner(options: UseModelTestingRunnerOptions) {
     waitLabelFor,
     mergeProbeResults,
     resetLiveViewState,
+    getObservingRunId,
     detachLocalObserver,
     attachRunObserver,
     runProbe,

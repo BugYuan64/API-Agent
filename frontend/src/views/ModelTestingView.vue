@@ -16,6 +16,7 @@ import ModelCapabilityTable from '@/components/model-testing/ModelCapabilityTabl
 import ModelDetailPanel from '@/components/model-testing/ModelDetailPanel.vue'
 import ModelTestingInputPane from '@/components/model-testing/ModelTestingInputPane.vue'
 import ModelTestingStatusBanners from '@/components/model-testing/ModelTestingStatusBanners.vue'
+import '@/components/model-testing/modelTestingShared.css'
 import { useModelTestingFilters } from '@/composables/useModelTestingFilters'
 import { useModelTestingHistory } from '@/composables/useModelTestingHistory'
 import { useModelTestingRunner } from '@/composables/useModelTestingRunner'
@@ -117,6 +118,8 @@ const checks = reactive<Record<ProbeCheckName, boolean>>(
 )
 
 let unmounted = false
+let discoverAbort: AbortController | null = null
+let discoverGeneration = 0
 
 const effectiveTimeoutSeconds = computed(() => {
   const configured =
@@ -299,6 +302,7 @@ historyCtrl = useModelTestingHistory({
   workbenchStore,
   toast,
   mergeProbeResults: runner.mergeProbeResults,
+  getObservingRunId: runner.getObservingRunId,
   attachRunObserver: runner.attachRunObserver,
   detachLocalObserver: runner.detachLocalObserver,
   resetFilters: filters.resetFilters,
@@ -406,6 +410,10 @@ function cancelClearAll() {
 /** 确认清空当前页面的全部测试输入、筛选条件与响应结果，不影响系统设置。 */
 function confirmClearAll() {
   clearConfirmOpen.value = false
+  discoverGeneration += 1
+  discoverAbort?.abort()
+  discoverAbort = null
+  discovering.value = false
   historyCtrl.exitReadonlyReplayState()
   runner.detachLocalObserver()
   activeRunId.value = null
@@ -438,6 +446,10 @@ function confirmClearAll() {
  * 并保留当前 Base URL/协议/探测项/仅内存密钥供用户直接修改后重新探测。
  */
 function retestCurrent() {
+  discoverGeneration += 1
+  discoverAbort?.abort()
+  discoverAbort = null
+  discovering.value = false
   historyCtrl.invalidatePendingReads()
   runner.detachLocalObserver()
   historyCtrl.exitReadonlyReplayState()
@@ -476,15 +488,25 @@ async function discover() {
     toast.push('warning', '请先填写 Base URL')
     return
   }
+  const generation = ++discoverGeneration
+  discoverAbort?.abort()
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  discoverAbort = controller
   discovering.value = true
   try {
-    const result = await discoverProviderModels({
-      base_url: effectiveBaseUrl.value,
-      api_key: form.apiKey.trim() || undefined,
-      use_saved_key: reuseSavedKeyActive.value,
-      protocol: form.protocol,
-      timeout_seconds: effectiveTimeoutSeconds.value,
-    })
+    const result = await discoverProviderModels(
+      {
+        base_url: effectiveBaseUrl.value,
+        api_key: form.apiKey.trim() || undefined,
+        use_saved_key: reuseSavedKeyActive.value,
+        protocol: form.protocol,
+        timeout_seconds: effectiveTimeoutSeconds.value,
+      },
+      controller?.signal,
+    )
+    if (unmounted || generation !== discoverGeneration || controller?.signal.aborted || isReadOnlyReplay.value) {
+      return
+    }
     const { models: list, ...meta } = result
     if (!runner.hasPersistentRunApi) {
       void runner.stopProbing(true)
@@ -504,9 +526,15 @@ async function discover() {
     }
     syncToStore()
   } catch (error) {
+    if (unmounted || generation !== discoverGeneration || controller?.signal.aborted) return
     toast.push('danger', '模型拉取请求失败', describeError(error))
   } finally {
-    discovering.value = false
+    if (discoverAbort === controller) {
+      discoverAbort = null
+      if (!unmounted && generation === discoverGeneration) {
+        discovering.value = false
+      }
+    }
   }
 }
 
@@ -517,6 +545,9 @@ onMounted(() => {
 /** 切页卸载时仅中止本地流观察器并保存内存态，绝不取消后台正在执行的模型探测任务。 */
 onBeforeUnmount(() => {
   unmounted = true
+  discoverGeneration += 1
+  discoverAbort?.abort()
+  discoverAbort = null
   historyCtrl.abortHistoryOnUnmount()
   runner.abortLocalOnUnmount()
   syncToStore()

@@ -9,6 +9,8 @@ import json
 import logging
 import os
 import tempfile
+import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -18,12 +20,34 @@ from api_agent.infrastructure.privacy import Context
 logger = logging.getLogger("api_agent")
 
 
+def _atomic_replace(source: str, target: Path) -> None:
+    """原子替换目标文件；在 Windows NTFS 遇到瞬时句柄占用（WinError 5）时做极短退避重试。"""
+    for attempt in range(6):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if attempt >= 5:
+                raise
+            time.sleep(0.005 * (2**attempt))
+
+
 class AgentStore:
     """管理单个产物目录中的运行 JSON，校验 ID、快照完整性与恢复记账。"""
 
     def __init__(self, root: Path):
         """解析并保留产物目录的绝对边界；实际目录在首次保存时创建。"""
         self.root = root.resolve()
+        self._locks_guard = threading.Lock()
+        self._id_locks: dict[str, threading.RLock] = {}
+
+    def _lock_for(self, run_id: str) -> threading.RLock:
+        with self._locks_guard:
+            lock = self._id_locks.get(run_id)
+            if lock is None:
+                lock = threading.RLock()
+                self._id_locks[run_id] = lock
+            return lock
 
     def path(self, run_id: str) -> Path:
         """将规范 UUID 转为本目录中的 JSON 路径；无效 ID 或越界抛 ValueError。"""
@@ -34,36 +58,43 @@ class AgentStore:
             raise ValueError("invalid_agent_run_id")
         return path
 
-    def save(self, record: dict):
+    def save(self, record: dict, *, pre_cleaned: bool = False):
         """校验冻结快照哈希，清洗追加字段后刷盘并原子替换运行 JSON。
 
-        快照已被修改时抛 ValueError；编码及文件系统失败直接上抛，旧目标文件
-        在替换成功前保持可读。
+        快照已被修改时抛 ValueError；当调用方（如 ``AgentRuntime``/``TaskManager``）
+        已使用含秘密池的 ``Context`` 清洗全部新增字段时可传 ``pre_cleaned=True``，
+        跳过对历史累计结果的重复 O(N) 整树正则扫描。
         """
         path = self.path(record["id"])
         encoded = json.dumps(record["snapshot"], sort_keys=True, ensure_ascii=True).encode()
         if hashlib.sha256(encoded).hexdigest() != record["snapshot_sha256"]:
             raise ValueError("agent_snapshot_modified")
-        safe = Context().clean({k: v for k, v in record.items() if k not in {"id", "snapshot"}})
-        safe["id"] = path.stem
-        safe["snapshot"] = record["snapshot"]
+        if pre_cleaned:
+            safe = {**record, "id": path.stem}
+        else:
+            safe = Context().clean({k: v for k, v in record.items() if k not in {"id", "snapshot"}})
+            safe["id"] = path.stem
+            safe["snapshot"] = record["snapshot"]
         self.root.mkdir(parents=True, exist_ok=True)
-        descriptor, temporary = tempfile.mkstemp(
-            dir=self.root, prefix=f".{path.stem}-", suffix=".tmp"
-        )
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(safe, handle, ensure_ascii=False, allow_nan=False)
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(temporary, path)
-        finally:
-            Path(temporary).unlink(missing_ok=True)
+        with self._lock_for(path.stem):
+            descriptor, temporary = tempfile.mkstemp(
+                dir=self.root, prefix=f".{path.stem}-", suffix=".tmp"
+            )
+            try:
+                with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                    json.dump(safe, handle, ensure_ascii=False, allow_nan=False)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                _atomic_replace(temporary, path)
+            finally:
+                Path(temporary).unlink(missing_ok=True)
 
     def read(self, run_id: str) -> dict:
         """Read by canonical filename, recovering IDs altered by older privacy filtering."""
-        with self.path(run_id).open(encoding="utf-8") as handle:
-            record = json.load(handle)
+        path = self.path(run_id)
+        with self._lock_for(path.stem):
+            with path.open(encoding="utf-8") as handle:
+                record = json.load(handle)
         record["id"] = run_id
         return record
 
@@ -80,9 +111,12 @@ class AgentStore:
         运行中的记录不应到这里——调用方须先确认它已到终态。
         """
         path = self.path(run_id)
-        if not path.is_file():
-            return False
-        path.unlink()
+        with self._lock_for(path.stem):
+            if not path.is_file():
+                return False
+            path.unlink()
+        with self._locks_guard:
+            self._id_locks.pop(path.stem, None)
         return True
 
     def recover(self):

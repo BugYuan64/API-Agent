@@ -2,7 +2,10 @@
 
 import asyncio
 import json
+import ssl
 import time
+from contextlib import asynccontextmanager
+from functools import lru_cache
 from typing import Literal
 
 import httpx
@@ -72,7 +75,9 @@ class ConsoleRequest(ApiInput):
             raise ValueError("body_mode requires a non-empty body")
         if self.body_mode == "json":
             try:
-                json.loads(self.body or "")
+                from api_agent.infrastructure.live import reject_non_finite_json
+
+                json.loads(self.body or "", parse_constant=reject_non_finite_json)
             except ValueError:
                 raise ValueError("body_mode=json requires a valid JSON document") from None
         return self
@@ -144,8 +149,50 @@ def build_url(parsed) -> str:
     )
 
 
+_ORIGINAL_CONSOLE_ASYNC_CLIENT = httpx.AsyncClient
+
+
+@lru_cache(maxsize=1)
+def _default_console_ssl_context() -> ssl.SSLContext:
+    """缓存默认系统 TLS 证书上下文，避免单次与批量请求在事件循环重复同步读取 CA 证书库。"""
+    return ssl.create_default_context()
+
+
+@asynccontextmanager
+async def _borrow_console_client(
+    *,
+    timeout_s: float,
+    trust_env: bool,
+    shared_client: httpx.AsyncClient | None = None,
+):
+    """优先复用调用方传入的运行级 AsyncClient（清空 Cookie 防串号），否则按需新建。"""
+    if shared_client is not None:
+        shared_client.cookies.clear()
+        yield shared_client
+        return
+    if httpx.AsyncClient is _ORIGINAL_CONSOLE_ASYNC_CLIENT:
+        async with httpx.AsyncClient(
+            timeout=timeout_s,
+            follow_redirects=False,
+            trust_env=trust_env,
+            verify=_default_console_ssl_context(),
+        ) as active_client:
+            yield active_client
+        return
+    async with httpx.AsyncClient(
+        timeout=timeout_s,
+        follow_redirects=False,
+        trust_env=trust_env,
+    ) as active_client:
+        yield active_client
+
+
 async def _send(
-    settings: Settings, payload: ConsoleRequest, on_sse: SseProgress | None
+    settings: Settings,
+    payload: ConsoleRequest,
+    on_sse: SseProgress | None,
+    *,
+    client: httpx.AsyncClient | None = None,
 ) -> ConsoleResult:
     """发出一次受控 HTTP 请求并返回结构化结果。
 
@@ -179,15 +226,17 @@ async def _send(
         # 所有跳转及完整正文共享挂钟预算，不能靠持续小片数据重置读超时。
         async with (
             asyncio.timeout(payload.timeout_ms / 1000),
-            httpx.AsyncClient(
-                timeout=payload.timeout_ms / 1000,
-                follow_redirects=False,
+            _borrow_console_client(
+                timeout_s=payload.timeout_ms / 1000,
                 trust_env=settings.trust_system_proxy,
-            ) as client,
+                shared_client=client,
+            ) as active_client,
         ):
-            request = client.build_request(payload.method, url, headers=headers, content=content)
+            request = active_client.build_request(
+                payload.method, url, headers=headers, content=content
+            )
             response = await bounded_send(
-                client,
+                active_client,
                 request,
                 settings.response_max_bytes,
                 sse_options=sse_options,
@@ -198,7 +247,7 @@ async def _send(
             history = []
             hops: list[RedirectHop] = []
             while payload.follow_redirects and response.next_request is not None:
-                if len(history) >= client.max_redirects:
+                if len(history) >= active_client.max_redirects:
                     raise httpx.TooManyRedirects(
                         "Redirect limit exceeded", request=response.request
                     )
@@ -216,7 +265,7 @@ async def _send(
                         "cookie",
                     }:
                         next_request.headers.pop(name, None)
-                    client.cookies.clear()
+                    active_client.cookies.clear()
                 history.append(response)
                 # 记录这一跳的真实回包：状态、原因与它指向的下一跳地址。
                 hops.append(
@@ -229,7 +278,7 @@ async def _send(
                 )
                 next_request.headers["Accept-Encoding"] = "identity"
                 response = await bounded_send(
-                    client,
+                    active_client,
                     next_request,
                     settings.response_max_bytes,
                     sse_options=sse_options,
@@ -314,10 +363,14 @@ class HttpTestClient:
         self.settings = settings
 
     async def execute(
-        self, payload: ConsoleRequest, *, on_sse: SseProgress | None = None
+        self,
+        payload: ConsoleRequest,
+        *,
+        on_sse: SseProgress | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> ConsoleResult:
         """Return bounded transport evidence, optionally reporting SSE progress while reading."""
-        return await _send(self.settings, payload, on_sse)
+        return await _send(self.settings, payload, on_sse, client=client)
 
 
 async def send(

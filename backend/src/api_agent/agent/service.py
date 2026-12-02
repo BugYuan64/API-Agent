@@ -518,9 +518,11 @@ class AgentService:
         )
 
     async def stream_review(self, messages, publish, model=None):
-        """Stream text-only feedback with line-based redaction and no tool calls."""
+        """Stream text-only feedback with O(L) incremental line redaction and no tool calls."""
         text = ""
         previous = ""
+        flushed_until = 0
+        redacted_chunks: list[str] = []
         try:
             async with aclosing(
                 self.client.stream_text(
@@ -536,16 +538,21 @@ class AgentService:
                     text += delta
                     if len(text) > 32000:
                         raise AgentError("model_response_error")
-                    # Tokens can split secrets, so scrub complete lines before publishing.
+                    # Tokens can split secrets, so scrub only newly completed lines incrementally.
                     boundary = text.rfind("\n")
-                    if boundary >= 0 and "\n" in delta:
-                        current = self.context.text(text[:boundary]).strip()
+                    if boundary >= flushed_until and "\n" in delta:
+                        new_segment = text[flushed_until:boundary]
+                        redacted_chunks.append(self.context.text(new_segment))
+                        flushed_until = boundary
+                        current = "".join(redacted_chunks).strip()
                         if current and current != previous:
                             await publish(current)
                             previous = current
         except LLMError as error:
             raise AgentError(self._model_error(error)) from None
-        text = self.context.text(text).strip()
+        if flushed_until < len(text):
+            redacted_chunks.append(self.context.text(text[flushed_until:]))
+        text = "".join(redacted_chunks).strip()
         if not text:
             raise AgentError("model_response_error")
         return text

@@ -226,8 +226,12 @@ export function useCursor() {
     finishRelease()
   }
 
-  /** 隐藏后取消逐帧任务并复位物理状态，恢复系统原生光标。 */
+  /** 隐藏后取消逐帧任务并复位物理状态，恢复系统原生光标（幂等，避免重复改写 body.class 触发观察器死循环）。 */
   function hide(): void {
+    const hasCursorClass = typeof document !== 'undefined' && document.body.classList.contains('has-cursor')
+    if (!shown && !pressed && raf === null && releaseTimer === null && rippleTimer === null && !hasCursorClass) {
+      return
+    }
     shown = false
     clearReleaseTimer()
     clearRippleTimer()
@@ -241,7 +245,7 @@ export function useCursor() {
     dot.value?.classList.remove('is-visible')
     ring.value?.classList.remove('is-visible', 'is-down')
     ripple.value?.classList.remove('is-burst')
-    if (typeof document !== 'undefined') {
+    if (hasCursorClass) {
       document.body.classList.remove('has-cursor')
     }
   }
@@ -273,7 +277,9 @@ export function useCursor() {
     pointerQuery.addEventListener?.('change', syncPreferences)
     if (typeof MutationObserver !== 'undefined') {
       bodyObserver = new MutationObserver(() => {
-        if (isSplitDragging()) hide()
+        if (isSplitDragging() && (shown || pressed || document.body.classList.contains('has-cursor'))) {
+          hide()
+        }
       })
       bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] })
     }

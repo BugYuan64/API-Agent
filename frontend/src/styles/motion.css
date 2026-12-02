@@ -150,7 +150,6 @@
 
 .bounce-glyph {
   display: inline-block;
-  will-change: transform, opacity;
   animation: title-glyph-jump 620ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
   animation-delay: calc(var(--glyph-base-delay, 20ms) + var(--glyph-index, 0) * var(--glyph-step, 28ms));
 }
@@ -160,7 +159,6 @@
 }
 
 .topbar-sep-pop {
-  will-change: transform, opacity;
   animation: topbar-sep-pop 560ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
   animation-delay: var(--pop-delay, 155ms);
 }

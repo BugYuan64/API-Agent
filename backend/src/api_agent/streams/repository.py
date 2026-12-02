@@ -136,9 +136,13 @@ class StreamRepository:
         *,
         include_children: bool = False,
     ) -> tuple[list[StreamSessionRecord], int]:
-        """分页列出长连接历史会话；默认隐藏子用例行以免污染顶层历史。"""
+        """分页列出长连接历史会话；默认隐藏子用例行并延迟加载 scheduled_messages 大列。"""
+        from sqlalchemy.orm import defer
+
         async with self.database.session() as session:
-            items_query = select(StreamSessionRecord)
+            items_query = select(StreamSessionRecord).options(
+                defer(StreamSessionRecord.scheduled_messages)
+            )
             count_query = select(func.count()).select_from(StreamSessionRecord)
             if not include_children:
                 items_query = items_query.where(StreamSessionRecord.parent_session_id.is_(None))

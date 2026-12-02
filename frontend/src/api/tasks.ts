@@ -172,6 +172,7 @@ export interface AssistantCurrentTestContext {
 export interface AssistantChatOptions {
   currentTest?: AssistantCurrentTestContext | null
   onStatus?: (status: AssistantStatusEvent) => void
+  signal?: AbortSignal
 }
 
 function normalizeStatusPhase(raw: string | undefined): AssistantStatusPhase {
@@ -189,7 +190,7 @@ export function chatWithAssistant(
   const body: Record<string, unknown> = { task_id: taskId ?? null, messages }
   if (options?.currentTest) body.current_test = options.currentTest
   return request<string>('/api/tasks/chat', {
-    method: 'POST', body, timeoutMs: 130_000,
+    method: 'POST', body, timeoutMs: 130_000, signal: options?.signal,
     readResponse: response =>
       readNdjsonStream<
         {

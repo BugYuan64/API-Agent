@@ -214,24 +214,24 @@ input.mono {
 option { background: var(--bg-input); color: var(--text-primary); }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 * { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
-* ::-webkit-scrollbar {
+::-webkit-scrollbar {
   width: 9px;
   height: 9px;
 }
 
-* ::-webkit-scrollbar-thumb {
+::-webkit-scrollbar-thumb {
   background: var(--border-strong);
   border-radius: 99px;
   border: 2px solid transparent;
   background-clip: content-box;
 }
 
-* ::-webkit-scrollbar-thumb:hover {
+::-webkit-scrollbar-thumb:hover {
   background: var(--text-tertiary);
   background-clip: content-box;
 }
 
-* ::-webkit-scrollbar-track {
+::-webkit-scrollbar-track {
   background: transparent;
 }
 

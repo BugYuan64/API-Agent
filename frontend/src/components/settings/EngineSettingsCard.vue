@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 测试执行引擎卡片：维护引擎选择、可用性刷新与引擎详情弹窗入口。 */
 
-import { computed, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 import {
   AlertCircle,
   Blocks,
@@ -13,11 +13,12 @@ import {
   Settings2,
   Terminal,
 } from 'lucide-vue-next'
-import EngineConfigModal from '@/components/settings/EngineConfigModal.vue'
 import { describeError } from '@/api/client'
 import { engineMeta, useEngineSelection } from '@/lib/engines'
 import { useToastStore } from '@/stores/toasts'
 import { vMagnetic, vSpotlight } from '@/directives/pointerEffects'
+
+const EngineConfigModal = defineAsyncComponent(() => import('@/components/settings/EngineConfigModal.vue'))
 
 /** 引擎选择与元信息统一来自 `lib/engines`，两页共享同一份存储。 */
 const {
@@ -50,6 +51,7 @@ function importEngine() {
 
 /* ---------- 引擎配置弹窗 ---------- */
 const configOpen = ref(false)
+const modalMounted = ref(false)
 const configEngineId = ref<string>('')
 
 /** 按弹窗所选 ID 读取引擎显示名；未知 ID 使用共享元信息回退。 */
@@ -64,6 +66,7 @@ const configEngineVersion = computed(() => configEngine.value?.version ?? '')
 /** 打开某个引擎的配置弹窗（每个引擎卡片右上角都有入口）。 */
 function openEngineConfig(engine: { id: string }): void {
   configEngineId.value = engine.id
+  modalMounted.value = true
   configOpen.value = true
 }
 
@@ -230,6 +233,7 @@ onMounted(() => {
   </section>
 
   <EngineConfigModal
+    v-if="modalMounted"
     v-model:open="configOpen"
     :engine-id="configEngineId"
     :engine-version="configEngineVersion"
@@ -239,8 +243,6 @@ onMounted(() => {
 </template>
 
 <style scoped>
-@import './settingsCard.css';
-
 /* MCP 服务部分 */
 .mcp-header-status {
   display: flex;

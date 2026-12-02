@@ -1,4 +1,7 @@
 /** Targeted regressions for frontend lifecycle, streaming, palette/theme, and rendering optimizations. */
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { nextTick } from 'vue'
 import { createPinia, setActivePinia } from 'pinia'
 import { flushPromises, mount } from '@vue/test-utils'
@@ -6,9 +9,13 @@ import { describe, expect, it, vi } from 'vitest'
 import { ApiError, readConsoleFrames } from '@/api/client'
 import * as endpoints from '@/api/endpoints'
 import { transitionTheme } from '@/lib/appearance'
+import { buildConsoleTestContext, redactSnapshotUrl } from '@/lib/assistantContext'
+import { chatTranscriptKey } from '@/lib/chatHistory'
+import { useEngineSelection } from '@/lib/engines'
 import { DEFAULT_PALETTES, savePalette } from '@/lib/palette'
 import AiMarkdown from '@/components/AiMarkdown.vue'
 import AppModal from '@/components/AppModal.vue'
+import CopyButton from '@/components/CopyButton.vue'
 import HistoryList from '@/components/HistoryList.vue'
 import HistoryView from '@/views/HistoryView.vue'
 
@@ -265,6 +272,228 @@ describe('optimization regressions', () => {
     await wrapper.find('.row').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('1 / 6 条已记录')
+
+    wrapper.unmount()
+  })
+
+  it('keeps palette.ts decoupled from palettePresets.ts and CopyButton evaluates lazy getters only on click', async () => {
+    const dir = path.dirname(fileURLToPath(import.meta.url))
+    const paletteSrc = fs.readFileSync(path.join(dir, '../src/lib/palette.ts'), 'utf8')
+    expect(paletteSrc).not.toContain('palettePresets')
+
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+
+    const getter = vi.fn(() => 'lazy-exported-timeline')
+    const wrapper = mount(CopyButton, {
+      props: { text: getter, label: '导出' },
+    })
+    expect(getter).not.toHaveBeenCalled()
+
+    await wrapper.find('button').trigger('click')
+    await flushPromises()
+    expect(getter).toHaveBeenCalledTimes(1)
+    expect(writeText).toHaveBeenCalledWith('lazy-exported-timeline')
+    wrapper.unmount()
+  })
+
+  it('deduplicates concurrent engine refresh() calls into a single API request', async () => {
+    let releaseFetch!: () => void
+    const gate = new Promise<void>(resolve => { releaseFetch = resolve })
+    const fetchMock = vi.fn(async () => {
+      await gate
+      return new Response(
+        JSON.stringify({
+          items: [{ id: 'native', available: true, version: '1.0' }],
+          default: 'native',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      )
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const { refresh } = useEngineSelection()
+    const p1 = refresh()
+    const p2 = refresh()
+    const p3 = refresh()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    releaseFetch()
+    await Promise.all([p1, p2, p3])
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it('redacts prefixed query credentials and redirect URLs in assistantContext', () => {
+    const redacted = redactSnapshotUrl(
+      'https://api.example.com/v1?auth_token=tok_secret&x-goog-api-key=g_secret&client_secret=cs_secret&page=2',
+    )
+    expect(redacted).not.toContain('tok_secret')
+    expect(redacted).not.toContain('g_secret')
+    expect(redacted).not.toContain('cs_secret')
+    expect(redacted).toContain('page=2')
+
+    const ctx = buildConsoleTestContext({
+      method: 'GET',
+      url: 'https://api.example.com/start',
+      headers: {},
+      bodyMode: 'none',
+      body: '',
+      result: {
+        ok: true,
+        history_id: 'h-redir',
+        elapsed_ms: 12,
+        error_kind: null,
+        error_message: null,
+        response: {
+          status: 200,
+          reason: 'OK',
+          elapsed_ms: 12,
+          body_bytes: 2,
+          body_truncated: false,
+          headers: {},
+          body: '{}',
+          redirects: ['https://sso.example.com/cb?session_token=secret-hop-99&ok=1'],
+        },
+      },
+      liveEvents: null,
+      localFailure: null,
+      responseCleared: false,
+    })
+    const redirects = (ctx.response as { redirects?: string[] } | null)?.redirects ?? []
+    expect(redirects[0]).not.toContain('secret-hop-99')
+    expect(redirects[0]).toContain('ok=1')
+  })
+
+  it('HistoryView prevents double-delete and preserves active model-testing chat threads on clear', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    const runningChatKey = chatTranscriptKey('model_testing', 'mt-running')
+    const doneChatKey = chatTranscriptKey('model_testing', 'mt-done')
+    window.localStorage.setItem(runningChatKey, JSON.stringify([{ role: 'user', content: 'keep me' }]))
+    window.localStorage.setItem(doneChatKey, JSON.stringify([{ role: 'user', content: 'drop me' }]))
+
+    let releaseDelete!: () => void
+    const deleteGate = new Promise<void>(resolve => { releaseDelete = resolve })
+    let deleteCount = 0
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.startsWith('/api/console/history') && init?.method === 'DELETE') {
+          deleteCount++
+          await deleteGate
+          return new Response(null, { status: 204 })
+        }
+        if (url.startsWith('/api/console/history')) {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'h-double',
+                  method: 'GET',
+                  url: 'http://127.0.0.1:8080/ping',
+                  ok: true,
+                  status_code: 200,
+                  elapsed_ms: 5,
+                  request_headers: {},
+                  body_mode: 'none',
+                  body_preview: null,
+                  response_headers: {},
+                  response_preview: 'ok',
+                  response_bytes: 2,
+                  error_kind: null,
+                  error_message: null,
+                  created_at: '2026-12-01T10:00:00Z',
+                },
+              ],
+            }),
+            { headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        if (url.startsWith('/api/streams') || url === '/api/tasks') {
+          return new Response(JSON.stringify({ items: [] }), { headers: { 'Content-Type': 'application/json' } })
+        }
+        if (url === '/api/model-testing/runs' && init?.method === 'DELETE') {
+          return new Response(null, { status: 204 })
+        }
+        if (url.startsWith('/api/model-testing/runs')) {
+          return new Response(
+            JSON.stringify({
+              items: [
+                {
+                  id: 'mt-running',
+                  title: '进行中',
+                  source: 'manual',
+                  badge: null,
+                  status: 'running',
+                  base_url: 'https://api.example.com/v1',
+                  protocol: 'openai',
+                  resolved_protocol: 'openai',
+                  target_models: ['gpt-4o'],
+                  total_rounds: 1,
+                  completed_rounds: 0,
+                  cooldown_ms: 0,
+                  sub_case_count: 0,
+                  summary: null,
+                  summary_text: null,
+                  created_at: '2026-12-01T10:00:00Z',
+                },
+                {
+                  id: 'mt-done',
+                  title: '已完成',
+                  source: 'manual',
+                  badge: null,
+                  status: 'completed',
+                  base_url: 'https://api.example.com/v1',
+                  protocol: 'openai',
+                  resolved_protocol: 'openai',
+                  target_models: ['gpt-4o'],
+                  total_rounds: 1,
+                  completed_rounds: 1,
+                  cooldown_ms: 0,
+                  sub_case_count: 1,
+                  summary: null,
+                  summary_text: null,
+                  created_at: '2026-12-01T09:00:00Z',
+                },
+              ],
+            }),
+            { headers: { 'Content-Type': 'application/json' } },
+          )
+        }
+        return new Response(JSON.stringify({}), { headers: { 'Content-Type': 'application/json' } })
+      }),
+    )
+
+    const wrapper = mount(HistoryView, { global: { plugins: [pinia] } })
+    await flushPromises()
+
+    // Select HTTP row and click delete twice rapidly -> only 1 DELETE fires
+    await wrapper.find('.row').trigger('click')
+    await nextTick()
+    const delBtn = wrapper.find('button[aria-label="删除这条记录"]')
+    await delBtn.trigger('click')
+    await delBtn.trigger('click')
+    expect(deleteCount).toBe(1)
+    releaseDelete()
+    await flushPromises()
+
+    // Switch to 大模型测试 tab and clear -> running chat preserved, completed chat removed
+    const mtTab = wrapper.findAll('.tab').find(btn => btn.text().includes('大模型测试'))
+    expect(mtTab).toBeTruthy()
+    await mtTab!.trigger('click')
+    await nextTick()
+    const clearBtn = wrapper.findAll('button').find(btn => btn.text().includes('清空'))
+    expect(clearBtn).toBeTruthy()
+    await clearBtn!.trigger('click')
+    await flushPromises()
+
+    expect(window.localStorage.getItem(runningChatKey)).not.toBeNull()
+    expect(window.localStorage.getItem(doneChatKey)).toBeNull()
 
     wrapper.unmount()
   })

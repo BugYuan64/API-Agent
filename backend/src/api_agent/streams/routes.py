@@ -331,6 +331,7 @@ async def delete_session(session_id: str, request: Request):
     if not deleted and stream is None:
         raise not_found("Stream session")
     manager.forget(session_id)
+    suites.forget(session_id)
 
     threads = getattr(request.app.state, "assistant_threads", None)
     if threads is not None:

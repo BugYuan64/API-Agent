@@ -355,7 +355,7 @@ export function capabilityLabel(
   return '未测'
 }
 
-export function capabilityTone(status: CapabilityResult['status'] | string): string {
+export function capabilityTone(status: CapabilityResult['status'] | string | undefined): string {
   if (status === 'available' || status === 'supported') return 'success'
   if (status === 'partial' || status === 'inferred') return 'info'
   if (status === 'unsupported') return 'warning'

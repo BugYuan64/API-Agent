@@ -27,7 +27,7 @@ export default defineConfig(({ mode }) => {
           experimentalMinChunkSize: 8192,
           manualChunks(id) {
             if (id.includes('node_modules')) {
-              if (id.includes('lucide-vue-next') || id.includes('@iconify')) {
+              if (id.includes('lucide-vue-next')) {
                 return 'vendor-icons'
               }
               if (id.includes('/vue/') || id.includes('\\vue\\') || id.includes('@vue/') || id.includes('vue-router') || id.includes('pinia')) {

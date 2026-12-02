@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from sqlalchemy import delete, func, select
@@ -15,20 +14,17 @@ from api_agent.assistant.models import (
     AssistantThreadRecord,
 )
 from api_agent.infrastructure.database import Database
-from api_agent.infrastructure.logging import (
-    REDACTED,
-    is_sensitive_field,
-    is_sensitive_key,
+from api_agent.infrastructure.history import (
+    _BEARER_SECRET,
+    _LABELLED_PAIR,
+    _PLACEHOLDERS,
+    _collect_nested_headers,
+    _merge_secrets,
+    _sanitize_json_payload,
 )
+from api_agent.infrastructure.logging import is_sensitive_key
 from api_agent.infrastructure.orm import as_utc, utc_now
-from api_agent.infrastructure.privacy import Context, is_sensitive_pointer
-from api_agent.infrastructure.targets import redact_headers
-
-_HEADER_DICT_KEYS = frozenset({"headers", "request_headers", "response_headers"})
-_LABELLED_PAIR = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"((?:[^"\\]|\\.){4,})"')
-_BEARER_SECRET = re.compile(r"\bBearer\s+([^\s,;\"']+)", re.IGNORECASE)
-_PLACEHOLDERS = frozenset({REDACTED, "[redacted]", "[PHONE]", "[EMAIL]"})
-_HEADER_PLACEHOLDERS = frozenset({"[redacted]", REDACTED})
+from api_agent.infrastructure.privacy import Context
 
 
 def _validate_scope(scope: str) -> str:
@@ -49,97 +45,16 @@ def _validate_history_id(history_id: str) -> str:
     return cleaned
 
 
-def _collect_nested_headers(node: Any, discovered: set[str]) -> None:
-    """递归发现嵌套头字典中的敏感原值与 Bearer 令牌，统一批量登记以避免 O(k^2 log k) 重排。"""
-    if isinstance(node, dict):
-        for key, value in node.items():
-            if str(key).lower() in _HEADER_DICT_KEYS and isinstance(value, dict):
-                for header_name, header_val in value.items():
-                    if is_sensitive_key(header_name):
-                        items = header_val if isinstance(header_val, list) else [header_val]
-                        for item in items:
-                            text = str(item)
-                            if len(text) >= 4 and text not in _PLACEHOLDERS:
-                                discovered.add(text)
-                            for match in _BEARER_SECRET.finditer(text):
-                                token = match.group(1)
-                                if len(token) >= 4 and token not in _PLACEHOLDERS:
-                                    discovered.add(token)
-            else:
-                _collect_nested_headers(value, discovered)
-    elif isinstance(node, (list, tuple)):
-        for item in node:
-            _collect_nested_headers(item, discovered)
-    elif isinstance(node, str) and "bearer" in node.lower():
-        for match in _BEARER_SECRET.finditer(node):
-            token = match.group(1)
-            if len(token) >= 4 and token not in _PLACEHOLDERS:
-                discovered.add(token)
-
-
-def _learn_nested_headers(node: Any, context: Context) -> None:
-    """递归发现嵌套头字典中的敏感原值与 Bearer 令牌并一次性排序写入上下文。"""
-    discovered: set[str] = set()
-    _collect_nested_headers(node, discovered)
-    if discovered:
-        context.redactor.secrets = tuple(
-            sorted({*context.redactor.secrets, *discovered}, key=len, reverse=True)
-        )
-
-
-def _safe_headers(original: dict[str, Any], context: Context) -> dict[str, Any]:
-    """按键名与已学秘密脱敏嵌套头字典，同时保留既有占位符与多值列表形状。"""
-    redacted = redact_headers(original or {})
-    cleaned = context.clean(redacted)
-    output: dict[str, Any] = {}
-    for name, value in redacted.items():
-        result = cleaned.get(name, value)
-        if isinstance(value, list):
-            items = result if isinstance(result, list) else [result] * len(value)
-            output[name] = [
-                orig if str(orig) in _HEADER_PLACEHOLDERS else item
-                for item, orig in zip(items, value, strict=False)
-            ]
-        else:
-            result = result[0] if isinstance(result, list) and result else result
-            output[name] = value if str(value) in _HEADER_PLACEHOLDERS else result
-    return output
-
-
-def _clean_structured(node: Any, context: Context) -> Any:
-    """线性递归清洗结构化块数据，对嵌套头字典应用头脱敏规则，其余委托 ``Context.clean``。"""
-    if isinstance(node, dict):
-        if "pointer" in node and is_sensitive_pointer(node.get("pointer")):
-            return context.clean(node)
-        output: dict[str, Any] = {}
-        for key, value in node.items():
-            key_str = str(key)
-            if key_str == "contract":
-                output[key_str] = context.contract(value)
-            elif key_str.lower() in _HEADER_DICT_KEYS and isinstance(value, dict):
-                output[key_str] = _safe_headers(value, context)
-            elif isinstance(value, (dict, list, tuple)):
-                if is_sensitive_field(key_str, value):
-                    output[key_str] = REDACTED
-                else:
-                    output[key_str] = _clean_structured(value, context)
-            else:
-                output[key_str] = context.clean({key_str: value})[key_str]
-        return output
-    if isinstance(node, (list, tuple)):
-        return [_clean_structured(item, context) for item in node]
-    if isinstance(node, str):
-        return context.text(node)
-    return node
-
-
 def scrub_assistant_fields(
     content: str,
     blocks: list[Any] | None = None,
     *,
     title: str | None = None,
 ) -> tuple[str, list[Any], str | None]:
-    """在写库和历史扫描边界统一脱敏助手消息正文、结构化块及标题。"""
+    """在写库和历史扫描边界统一脱敏助手消息正文、结构化块及标题。
+
+    复用 history 共享规则覆盖连字符敏感键（如 ``x-api-key``）。
+    """
     raw_content = content if isinstance(content, str) else str(content or "")
     raw_blocks = list(blocks) if isinstance(blocks, (list, tuple)) else []
     raw_title = title if title is None else str(title)
@@ -154,17 +69,15 @@ def scrub_assistant_fields(
                 token = match.group(1)
                 if len(token) >= 4 and token not in _PLACEHOLDERS:
                     discovered.add(token)
-    for match in _LABELLED_PAIR.finditer(raw_content):
-        key, value = match.group(1), match.group(2)
-        if is_sensitive_key(key) and len(value) >= 4 and value not in _PLACEHOLDERS:
-            discovered.add(value)
-    if discovered:
-        context.redactor.secrets = tuple(
-            sorted({*context.redactor.secrets, *discovered}, key=len, reverse=True)
-        )
+    if raw_content and '"' in raw_content and ":" in raw_content:
+        for match in _LABELLED_PAIR.finditer(raw_content):
+            key, value = match.group(1), match.group(2)
+            if is_sensitive_key(key) and len(value) >= 4 and value not in _PLACEHOLDERS:
+                discovered.add(value)
+    _merge_secrets(context, discovered)
 
     cleaned_content = context.text(raw_content) if raw_content else ""
-    cleaned_blocks = _clean_structured(raw_blocks, context)
+    cleaned_blocks = _sanitize_json_payload(raw_blocks, context)
     cleaned_title = context.text(raw_title) if raw_title else raw_title
     return cleaned_content, cleaned_blocks, cleaned_title
 
@@ -434,6 +347,28 @@ class AssistantThreadRepository:
             )
             await session.commit()
             return bool(result.rowcount)
+
+    async def delete_threads(self, scope: str, history_ids: list[str] | tuple[str, ...]) -> int:
+        """批量删除同作用域下多条历史记录绑定的助手线程，避免 N+1 提交。"""
+        valid_scope = _validate_scope(scope)
+        clean_ids = list(
+            dict.fromkeys(
+                _validate_history_id(item)
+                for item in (history_ids or ())
+                if str(item or "").strip()
+            )
+        )
+        if not clean_ids:
+            return 0
+        async with self.database.session() as session:
+            result = await session.execute(
+                delete(AssistantThreadRecord).where(
+                    AssistantThreadRecord.scope == valid_scope,
+                    AssistantThreadRecord.history_id.in_(clean_ids),
+                )
+            )
+            await session.commit()
+            return int(result.rowcount or 0)
 
     async def clear_scope(self, scope: str) -> int:
         """清空某个页面作用域下的全部助手线程及消息，返回删除的线程数量。"""

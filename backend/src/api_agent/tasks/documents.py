@@ -93,9 +93,19 @@ def resolve(node, root):
 
 def recognize(text, *, operations=None):
     """Return a complete standard catalog, or None for LLM-readable nonstandard text."""
+    from api_agent.infrastructure.live import reject_non_finite_json
+
+    stripped = text.lstrip("\ufeff").lstrip()
     try:
-        root = yaml.load(text.lstrip("\ufeff"), Loader=DocumentLoader)
-        json.dumps(root, allow_nan=False)
+        if stripped.startswith("{"):
+            try:
+                root = json.loads(stripped, parse_constant=reject_non_finite_json)
+            except ValueError:
+                root = yaml.load(stripped, Loader=DocumentLoader)
+                json.dumps(root, allow_nan=False)
+        else:
+            root = yaml.load(stripped, Loader=DocumentLoader)
+            json.dumps(root, allow_nan=False)
     except (ValueError, TypeError, RecursionError, yaml.YAMLError):
         return None
     if not isinstance(root, dict):

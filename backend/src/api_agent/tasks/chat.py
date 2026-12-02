@@ -156,6 +156,8 @@ async def _stream_completion_turn(
     """执行一轮支持流式正文和工具调用的补全；返回 ``(完整脱敏文本, tool_calls)``。"""
     text = ""
     previous = ""
+    flushed_until = 0
+    redacted_chunks: list[str] = []
     emitted_tool_calls = []
     request = ChatCompletionRequest(
         messages=messages,
@@ -179,12 +181,16 @@ async def _stream_completion_turn(
                 if len(text) > 32000:
                     raise AgentError("model_response_error")
                 boundary = text.rfind("\n")
-                if boundary >= 0 and "\n" in delta:
-                    current = agent.context.text(text[:boundary]).strip()
+                if boundary >= flushed_until and "\n" in delta:
+                    redacted_chunks.append(agent.context.text(text[flushed_until:boundary]))
+                    flushed_until = boundary
+                    current = "".join(redacted_chunks).strip()
                     if current and current != previous:
                         await publish(current)
                         previous = current
-    cleaned_text = agent.context.text(text).strip()
+    if flushed_until < len(text):
+        redacted_chunks.append(agent.context.text(text[flushed_until:]))
+    cleaned_text = "".join(redacted_chunks).strip()
     return cleaned_text, emitted_tool_calls
 
 

@@ -1,10 +1,50 @@
 """AI 助手小Y 向量知识库的配置、状态、构建与检索数据结构。"""
 
 from typing import Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field
+from pydantic import Field, field_validator
 
 from api_agent.infrastructure.api import ApiInput, ApiModel
+
+
+def _validate_optional_http_base_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) > 2000 or any(
+        char.isspace() or ord(char) < 32 or ord(char) == 127 for char in stripped
+    ):
+        raise ValueError(
+            "base_url must be a valid HTTP(S) URL without whitespace or control characters"
+        )
+    try:
+        parsed = urlsplit(stripped)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("base_url must be a valid HTTP(S) URL") from None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or port == 0
+    ):
+        raise ValueError(
+            "base_url must be a clean HTTP(S) URL without credentials, query, or fragment"
+        )
+    return stripped
+
+
+def _validate_optional_api_key(value: str | None) -> str | None:
+    if value is not None and any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("api_key must not contain control characters")
+    return value
+
 
 KnowledgeIndexStatus = Literal["unconfigured", "unbuilt", "stale", "ready"]
 RetrievalMode = Literal["vector", "lexical_fallback"]
@@ -36,6 +76,16 @@ class EmbeddingConfigUpdate(ApiInput):
     dimensions: int | None = Field(default=None, ge=16, le=8192)
     top_k: int = Field(default=4, ge=1, le=10)
     timeout_seconds: float = Field(default=30.0, ge=3.0, le=180.0)
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str | None) -> str | None:
+        return _validate_optional_http_base_url(value)
+
+    @field_validator("api_key")
+    @classmethod
+    def _validate_api_key(cls, value: str | None) -> str | None:
+        return _validate_optional_api_key(value)
 
 
 class KnowledgeDocumentSummary(ApiModel):

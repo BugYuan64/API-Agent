@@ -106,7 +106,7 @@ async def import_source(project_id: str, data: DirectoryInput, request: Request,
 async def latest_source(project_id: str, request: Request, session: Session):
     """返回最新导入的扫描清单，旧项目尚无源码时返回明确 404。"""
     await ProjectService(session).get_project(project_id)
-    records = request.app.state.documents.store.list(project_id, "sources")
+    records = await asyncio.to_thread(request.app.state.documents.store.list, project_id, "sources")
     if not records:
         raise not_found("Source")
     return source_summary(records[0])
@@ -124,7 +124,7 @@ async def generate_document(
     """复用已配置模型创建后台任务，冻结版本无需保持创建请求连接。"""
     project = await ProjectService(session).get_project(project_id)
     await session.rollback()
-    source = read_artifact(request, project_id, "sources", data.source_id)
+    source = await asyncio.to_thread(read_artifact, request, project_id, "sources", data.source_id)
     record = request.app.state.documents.start(project, source, agent)
     response.headers["Location"] = f"/api/projects/{project_id}/documents/{record['id']}"
     return document_response(record)
@@ -134,7 +134,9 @@ async def generate_document(
 async def list_documents(project_id: str, request: Request, session: Session):
     """返回项目文档历史及覆盖计数，选择详情后读取具体预览。"""
     await ProjectService(session).get_project(project_id)
-    records = request.app.state.documents.store.list(project_id, "documents")
+    records = await asyncio.to_thread(
+        request.app.state.documents.store.list, project_id, "documents"
+    )
     return {"schema_version": "1", "items": [document_response(row) for row in records]}
 
 
@@ -142,7 +144,8 @@ async def list_documents(project_id: str, request: Request, session: Session):
 async def get_document(project_id: str, document_id: str, request: Request, session: Session):
     """从所属项目读取文档，不触发额外扫描或模型请求。"""
     await ProjectService(session).get_project(project_id)
-    return document_response(read_artifact(request, project_id, "documents", document_id))
+    record = await asyncio.to_thread(read_artifact, request, project_id, "documents", document_id)
+    return document_response(record)
 
 
 @legacy_writer.post("/{project_id}/documents/{document_id}/cancel")
@@ -150,7 +153,7 @@ async def cancel_document(project_id: str, document_id: str, request: Request, s
     """等待取消收尾后返回终态，已生成文档仍可下载。"""
     await ProjectService(session).get_project(project_id)
     await session.rollback()
-    read_artifact(request, project_id, "documents", document_id)
+    await asyncio.to_thread(read_artifact, request, project_id, "documents", document_id)
     record = await request.app.state.documents.cancel(project_id, document_id)
     return document_response(record)
 
@@ -165,7 +168,7 @@ async def export_document(
 ):
     """下载同一记录的 Markdown 或 OpenAPI JSON，部分结果附带状态与遗漏。"""
     await ProjectService(session).get_project(project_id)
-    record = read_artifact(request, project_id, "documents", document_id)
+    record = await asyncio.to_thread(read_artifact, request, project_id, "documents", document_id)
     if format == "openapi":
         content = json.dumps(render_openapi(record), ensure_ascii=False, indent=2)
         media, suffix = "application/json", "openapi.json"
@@ -175,5 +178,9 @@ async def export_document(
     return PlainTextResponse(
         content,
         media_type=media,
-        headers={"Content-Disposition": f'attachment; filename="api-{document_id}.{suffix}"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="api-{document_id}.{suffix}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
     )

@@ -4,6 +4,7 @@ import logging
 import uuid
 from datetime import datetime
 from typing import Annotated
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Query, Request
 from fastapi.exceptions import RequestValidationError
@@ -152,12 +153,69 @@ def error_response(request: Request, status: int, code: str, message: str, detai
     return JSONResponse(status_code=status, content=body.model_dump(mode="json"))
 
 
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_ALLOWED_LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1", "testserver", "test"})
+
+
+def _check_local_api_request_origin(request: Request):
+    """拦截针对 `/api/*` 的跨站 CSRF 与回环 DNS Rebinding，兼容无 Origin 的 CLI/MCP 客户端。"""
+    path = request.url.path
+    if not (path == "/api" or path.startswith("/api/")) or path == "/api/tasks/generate-document":
+        return None
+    sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if sec_fetch_site == "cross-site":
+        return error_response(
+            request, 403, "cross_site_request_forbidden", "Cross-site API requests are not allowed"
+        )
+    host_header = (request.headers.get("host") or "").strip()
+    try:
+        parsed_host = urlsplit(f"//{host_header}") if host_header else None
+    except ValueError:
+        return error_response(request, 403, "invalid_host_header", "Host header is not allowed")
+
+    origin = (request.headers.get("origin") or "").strip()
+    if origin:
+        if origin.lower() == "null" or parsed_host is None or not parsed_host.netloc:
+            return error_response(
+                request,
+                403,
+                "cross_site_request_forbidden",
+                "Cross-site API requests are not allowed",
+            )
+        try:
+            parsed_origin = urlsplit(origin)
+        except ValueError:
+            return error_response(
+                request,
+                403,
+                "cross_site_request_forbidden",
+                "Cross-site API requests are not allowed",
+            )
+        if parsed_origin.netloc.lower() != parsed_host.netloc.lower():
+            return error_response(
+                request,
+                403,
+                "cross_site_request_forbidden",
+                "Cross-site API requests are not allowed",
+            )
+
+    if (
+        request.client
+        and request.client.host in _LOOPBACK_HOSTS
+        and parsed_host is not None
+        and parsed_host.hostname
+        and parsed_host.hostname.lower() not in _ALLOWED_LOCAL_HOSTNAMES
+    ):
+        return error_response(request, 403, "invalid_host_header", "Host header is not allowed")
+    return None
+
+
 def install_api_handlers(app: FastAPI) -> None:
     """在应用上安装请求 ID 中间件与四类异常处理器。
 
     作用：让所有错误响应结构一致、可追踪（request_id），且不把内部堆栈返回给调用方。
     实现：用装饰器就地注册四个处理函数——
-    1. 中间件为每个请求生成 uuid 写入 ``request.state``；
+    1. 中间件为每个请求生成 uuid 写入 ``request.state``，并拦截跨站 CSRF / 回环 DNS Rebinding；
     2. ``ApiError`` 直接按其自带状态码输出；
     3. ``RequestValidationError`` 把 pydantic 的 loc/msg 转成 ``details`` 并返回 422，
        定位信息去掉 body/query/path 这些固定前缀，只保留字段路径；
@@ -166,12 +224,15 @@ def install_api_handlers(app: FastAPI) -> None:
 
     @app.middleware("http")
     async def request_id_middleware(request: Request, call_next):
-        """为每个请求分配唯一 ID，供错误响应和日志关联。
+        """为每个请求分配唯一 ID，并在进入管理 API 前校验同源与本地 Host。
 
         实现：在调用下游路由前写入 ``request.state.request_id``，
         这样即使是路由内部抛错，处理器也能取到同一个 ID。
         """
         request.state.request_id = str(uuid.uuid4())
+        blocked = _check_local_api_request_origin(request)
+        if blocked is not None:
+            return blocked
         return await call_next(request)
 
     @app.exception_handler(ApiError)

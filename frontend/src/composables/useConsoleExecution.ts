@@ -100,6 +100,7 @@ export function useConsoleExecution(options: UseConsoleExecutionOptions): Consol
 
   let activeRequest: AbortController | undefined
   let observerAbort: AbortController | null = null
+  let reconnectAbort: AbortController | null = null
   let followingRunId: string | null = null
   let sendGeneration = 0
   let unmounted = false
@@ -125,6 +126,8 @@ export function useConsoleExecution(options: UseConsoleExecutionOptions): Consol
 
   function bumpSendGeneration(): void {
     sendGeneration++
+    reconnectAbort?.abort()
+    reconnectAbort = null
   }
 
   function abortLocalRequest(): void {
@@ -228,8 +231,11 @@ export function useConsoleExecution(options: UseConsoleExecutionOptions): Consol
       } else if (terminal.type === 'done') {
         const detail =
           terminal.record ??
-          (typeof readConsoleHistory === 'function' ? await readConsoleHistory(runId).catch(() => null) : null)
-        if (detail && !unmounted) {
+          (typeof readConsoleHistory === 'function'
+            ? await readConsoleHistory(runId, controller.signal).catch(() => null)
+            : null)
+        if (controller.signal.aborted || unmounted || observerAbort !== controller) return
+        if (detail) {
           hooks.setActiveDetail(detail)
           if (detail.sub_cases?.length) {
             liveSubCases.value = detail.sub_cases.slice()
@@ -449,19 +455,28 @@ export function useConsoleExecution(options: UseConsoleExecutionOptions): Consol
   /** 切回本页时查询后台活跃控制台运行并自动续接实时流，若离开期间已结束则回填终态结果。 */
   async function reconnectActiveConsoleRun(): Promise<void> {
     if (unmounted || typeof getActiveConsoleRuns !== 'function') return
+    const generation = sendGeneration
+    reconnectAbort?.abort()
+    const controller = new AbortController()
+    reconnectAbort = controller
     const preferredId = workbenchRuns?.activeRunId.console ?? consoleStore?.activeRunId ?? activeRunId.value
     let items: ConsoleRunSummary[] = []
     try {
       const active = await getActiveConsoleRuns()
       items = active.items ?? []
     } catch {
+      if (reconnectAbort === controller) reconnectAbort = null
       return
     }
-    if (unmounted) return
+    if (unmounted || controller.signal.aborted || generation !== sendGeneration || sending.value) {
+      if (reconnectAbort === controller) reconnectAbort = null
+      return
+    }
 
     const matched =
       (preferredId ? items.find((item) => item.id === preferredId) : undefined) ?? items[0]
     if (matched) {
+      if (reconnectAbort === controller) reconnectAbort = null
       activeRunId.value = matched.id
       activeRunProgress.value = matched
       const currentHistoryId = hooks.getActiveHistoryId()
@@ -481,10 +496,14 @@ export function useConsoleExecution(options: UseConsoleExecutionOptions): Consol
       workbenchRuns?.setActiveRun('console', null)
       consoleStore?.setActiveRun(null)
       await hooks.loadHistory()
+      if (unmounted || controller.signal.aborted || generation !== sendGeneration) {
+        if (reconnectAbort === controller) reconnectAbort = null
+        return
+      }
       if (!hooks.isReadOnlyReplay() && typeof readConsoleHistory === 'function') {
         try {
-          const detail = await readConsoleHistory(preferredId)
-          if (!unmounted && !hooks.isReadOnlyReplay()) {
+          const detail = await readConsoleHistory(preferredId, controller.signal)
+          if (!unmounted && !controller.signal.aborted && generation === sendGeneration && !hooks.isReadOnlyReplay()) {
             hooks.applyHistoryDetail(detail, { silent: true, preserveForm: detail.source !== 'ai' })
           }
         } catch {
@@ -492,6 +511,7 @@ export function useConsoleExecution(options: UseConsoleExecutionOptions): Consol
         }
       }
     }
+    if (reconnectAbort === controller) reconnectAbort = null
   }
 
   /** 清除当前响应显示，同时允许在途请求继续完成并写入历史。 */
@@ -512,6 +532,10 @@ export function useConsoleExecution(options: UseConsoleExecutionOptions): Consol
   function abortLocalObservers(): void {
     activeRequest?.abort()
     activeRequest = undefined
+    if (reconnectAbort) {
+      reconnectAbort.abort()
+      reconnectAbort = null
+    }
     if (observerAbort) {
       observerAbort.abort()
       observerAbort = null

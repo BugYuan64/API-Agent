@@ -14,14 +14,16 @@ import {
   updateMotionSettings,
 } from '@/lib/motionSettings'
 import {
-  COLOR_GROUPS,
-  COLOR_LABELS,
   DEFAULT_PALETTES,
-  PALETTE_PRESETS,
   getPalette,
-  matchPalettePreset,
   type PaletteTheme,
 } from '@/lib/palette'
+import {
+  COLOR_GROUPS,
+  COLOR_LABELS,
+  PALETTE_PRESETS,
+  matchPalettePreset,
+} from '@/lib/palettePresets'
 import { resetWorkbench } from '@/lib/workbenchReset'
 
 function contrastRatio(foreground: string, background: string): number {
@@ -253,11 +255,25 @@ describe('curated theme presets, motion settings, cursor physics, and pointer di
       }
 
       // Entering actual split drag (body.split-dragging) yields native resize cursor cleanly
+      // without re-mutating body.classList (which causes an infinite MutationObserver microtask loop in Chromium)
+      const removeClassSpy = vi.spyOn(document.body.classList, 'remove')
       document.body.classList.add('split-dragging')
       await nextTick()
+      await Promise.resolve()
       expect(dot.classList.contains('is-visible')).toBe(false)
       expect(document.body.classList.contains('has-cursor')).toBe(false)
-      document.body.classList.remove('split-dragging')
+      expect(removeClassSpy).toHaveBeenCalledTimes(1)
+
+      // Adding split-dragging-vertical and moving pointer during drag must never call classList.remove again
+      document.body.classList.add('split-dragging-vertical')
+      await nextTick()
+      await Promise.resolve()
+      splitHandle.dispatchEvent(createPointerEvent('pointermove', { clientX: 240, clientY: 120, buttons: 1 }))
+      splitHandle.dispatchEvent(createPointerEvent('pointermove', { clientX: 280, clientY: 140, buttons: 1 }))
+      await nextTick()
+      expect(removeClassSpy).toHaveBeenCalledTimes(1)
+      removeClassSpy.mockRestore()
+      document.body.classList.remove('split-dragging', 'split-dragging-vertical')
 
       // Touch input hides custom cursor cleanly
       btn.dispatchEvent(createPointerEvent('pointermove', { clientX: 120, clientY: 80 }))
@@ -316,8 +332,9 @@ describe('curated theme presets, motion settings, cursor physics, and pointer di
         toJSON: () => ({}),
       })
 
-      // Magnetic pulls clamped within maxOffset (5px) and springs back on leave
+      // Magnetic pulls clamped within maxOffset (5px) via rAF and springs back on leave
       btn.dispatchEvent(createPointerEvent('pointermove', { clientX: 200, clientY: 140 }))
+      vi.advanceTimersByTime(20)
       expect(btn.style.transform).toBe('translate3d(5.00px, 5.00px, 0)')
 
       btn.dispatchEvent(createPointerEvent('pointerleave'))

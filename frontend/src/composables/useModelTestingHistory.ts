@@ -88,6 +88,7 @@ export interface UseModelTestingHistoryOptions {
   workbenchStore: ReturnType<typeof useModelTestingWorkbenchStore> | null
   toast: ReturnType<typeof useToastStore>
   mergeProbeResults: (updatedList: ModelProfile[], options?: { appendMissing?: boolean }) => void
+  getObservingRunId?: () => string | null
   attachRunObserver: (runId: string, options?: { notifyCompletion?: boolean }) => Promise<void>
   detachLocalObserver: () => void
   resetFilters: () => void
@@ -127,6 +128,7 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
     workbenchStore,
     toast,
     mergeProbeResults,
+    getObservingRunId,
     attachRunObserver,
     detachLocalObserver,
     resetFilters,
@@ -474,9 +476,10 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
     }
 
     if (typeof getActiveModelTestRuns === 'function') {
+      const reconnectGen = historyReadGeneration
       try {
         const response = await getActiveModelTestRuns()
-        if (isUnmounted()) return
+        if (isUnmounted() || reconnectGen !== historyReadGeneration) return
         const activeItems: ModelTestActiveRunItem[] = response.items ?? []
         const preferredRunId =
           activeRunId.value
@@ -495,7 +498,9 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
           cooldownRemainingMs.value = matched.cooldown_remaining_ms
           probingCompleted.value = matched.completed_cases
           probingTotal.value = matched.total_cases
-          void attachRunObserver(matched.id, { notifyCompletion: false })
+          if (getObservingRunId?.() !== matched.id) {
+            void attachRunObserver(matched.id, { notifyCompletion: false })
+          }
           return
         }
 
@@ -511,7 +516,7 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
           ) {
             try {
               const finishedDetail = await getModelTestRun(staleRunId)
-              if (!isUnmounted() && !isReadOnlyReplay.value) {
+              if (!isUnmounted() && reconnectGen === historyReadGeneration && !isReadOnlyReplay.value) {
                 applyRunDetail(finishedDetail, { preserveDiscoveredList: true })
               }
             } catch {

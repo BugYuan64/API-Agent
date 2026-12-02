@@ -101,8 +101,10 @@ class TaskPlanningService:
             catalog, contracts = pre_recognized
         else:
             contracts = []
-            catalog = recognize(
-                payload.text, operations=contracts if payload.tests_per_url else None
+            catalog = await asyncio.to_thread(
+                recognize,
+                payload.text,
+                operations=contracts if payload.tests_per_url else None,
             )
         if catalog is None:
             active_agent = _require_agent(agent)
@@ -164,7 +166,9 @@ class TaskPlanningService:
             raise ValueError("unknown_operation")
         contracts: list[dict[str, Any]] = []
         source = (
-            recognize(payload.document.text, operations=contracts) if payload.document else None
+            await asyncio.to_thread(recognize, payload.document.text, operations=contracts)
+            if payload.document
+            else None
         )
         original_tests = {
             operation_key(endpoint): endpoint.generated_cases
@@ -210,7 +214,11 @@ class TaskPlanningService:
 
         if base_catalog is not None:
             contracts: list[dict[str, Any]] = []
-            source = recognize(raw_text, operations=contracts) if raw_text else None
+            source = (
+                await asyncio.to_thread(recognize, raw_text, operations=contracts)
+                if raw_text
+                else None
+            )
             indexed = contract_map(source, contracts) if source is not None else {}
             effective_instructions = (
                 _combine_instructions(instructions)
@@ -245,7 +253,9 @@ class TaskPlanningService:
             raise ValueError("empty_prompt_or_document")
 
         contracts: list[dict[str, Any]] = []
-        recognized_catalog = recognize(raw_text, operations=contracts if count else None)
+        recognized_catalog = await asyncio.to_thread(
+            recognize, raw_text, operations=contracts if count else None
+        )
         is_standard_doc = recognized_catalog is not None
         effective_instructions = (
             _combine_instructions(instructions)

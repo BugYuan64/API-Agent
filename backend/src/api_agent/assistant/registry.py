@@ -123,10 +123,12 @@ class ToolExecutionContext:
     session_factory: Callable[[], Any] | None = None
     active_child_run_id: str | None = None
     active_child_scope: PageScope | None = None
+    bound_ephemeral_origin: str | None = None
 
     def clear_ephemeral_secrets(self) -> None:
         """立刻清空上下文中暂存的内存态临时凭证。"""
         self.ephemeral_api_key = None
+        self.bound_ephemeral_origin = None
 
 
 def _coerce_optional_int(value: Any) -> int | None:
@@ -428,6 +430,52 @@ class AssistantToolRegistry:
                 "error": "invalid_tool_arguments",
                 "message": _scrub_error_message(str(exc), ctx),
             }
+        finally:
+            if tool_name in SUITE_STARTING_TOOLS:
+                ctx.active_child_run_id = None
+                ctx.active_child_scope = None
+
+    @staticmethod
+    def _can_inject_ephemeral_key(
+        tool_args: dict[str, Any],
+        ctx: ToolExecutionContext,
+    ) -> bool:
+        """限制前端临时密钥只向绑定同源目标注入，防止提示注入跨源窃取。
+
+        规则：
+        1. 若页面传入了 ``settings_context.base_url`` 或 ``current_test.config.base_url``，
+           工具目标必须与其同源；
+        2. 若直调 API 未显式传入页面基址，则在本次运行首次使用临时密钥时锁定目标源，
+           后续跨源工具调用一律禁止复用该临时密钥。
+        """
+        from api_agent.llm.service import same_origin
+        from api_agent.llm.testing.protocol import normalize_base_url
+
+        raw_target = tool_args.get("base_url")
+        if not isinstance(raw_target, str) or not raw_target.strip():
+            return True
+        target_norm = normalize_base_url(raw_target)
+        if not target_norm:
+            return False
+
+        raw_bound: str | None = ctx.bound_ephemeral_origin
+        if not raw_bound and isinstance(ctx.settings_context, dict):
+            candidate = ctx.settings_context.get("base_url")
+            if isinstance(candidate, str) and candidate.strip():
+                raw_bound = candidate
+        if not raw_bound and isinstance(ctx.current_test, dict):
+            cfg = ctx.current_test.get("config")
+            if isinstance(cfg, dict):
+                candidate = cfg.get("base_url")
+                if isinstance(candidate, str) and candidate.strip():
+                    raw_bound = candidate
+
+        if raw_bound:
+            bound_norm = normalize_base_url(raw_bound)
+            return bool(bound_norm and same_origin(target_norm, bound_norm))
+
+        ctx.bound_ephemeral_origin = target_norm
+        return True
 
     async def _dispatch_model_testing_discover(
         self,
@@ -438,7 +486,11 @@ class AssistantToolRegistry:
             safe_args, ctx.settings_context, include_cooldown=False
         )
         injected = False
-        if not tool_args.get("api_key") and ctx.ephemeral_api_key:
+        if (
+            not tool_args.get("api_key")
+            and ctx.ephemeral_api_key
+            and self._can_inject_ephemeral_key(tool_args, ctx)
+        ):
             tool_args["api_key"] = ctx.ephemeral_api_key
             injected = True
         session_cm = (
@@ -461,7 +513,11 @@ class AssistantToolRegistry:
             safe_args, ctx.settings_context, include_cooldown=True
         )
         injected = False
-        if not tool_args.get("api_key") and ctx.ephemeral_api_key:
+        if (
+            not tool_args.get("api_key")
+            and ctx.ephemeral_api_key
+            and self._can_inject_ephemeral_key(tool_args, ctx)
+        ):
             tool_args["api_key"] = ctx.ephemeral_api_key
             injected = True
         session_cm = (

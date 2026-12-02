@@ -5,12 +5,53 @@
 """
 
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
-from pydantic import Field, StringConstraints
+from pydantic import Field, StringConstraints, field_validator
 
 from api_agent.infrastructure.api import ApiInput, ApiModel
 
 ModelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
+
+
+def validate_optional_llm_base_url(value: str | None) -> str | None:
+    """校验可选 OpenAI 兼容 Base URL，拒绝凭据、查询串、片段与控制字符。"""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    if len(stripped) > 2000 or any(
+        char.isspace() or ord(char) < 32 or ord(char) == 127 for char in stripped
+    ):
+        raise ValueError(
+            "base_url must be a valid HTTP(S) URL without whitespace or control characters"
+        )
+    try:
+        parsed = urlsplit(stripped)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("base_url must be a valid HTTP(S) URL") from None
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+        or port == 0
+    ):
+        raise ValueError(
+            "base_url must be a clean HTTP(S) URL without credentials, query, or fragment"
+        )
+    return stripped
+
+
+def validate_optional_llm_api_key(value: str | None) -> str | None:
+    """拒绝含换行或控制字符的 API Key，避免在构造请求头时触发底层协议异常。"""
+    if value is not None and any(ord(char) < 32 or ord(char) == 127 for char in value):
+        raise ValueError("api_key must not contain control characters")
+    return value
 
 
 class FunctionCall(ApiModel):
@@ -39,7 +80,7 @@ class ChatMessage(ApiInput):
     """对话消息，支持系统提示、用户输入、模型回复与工具执行结果四种角色。"""
 
     role: Literal["system", "user", "assistant", "tool"]
-    content: str | None = None
+    content: str | None = Field(default=None, max_length=200_000)
     name: str | None = None
     tool_call_id: str | None = None
     tool_calls: list[ToolCall] | None = None
@@ -68,7 +109,7 @@ class ChatCompletionRequest(ApiInput):
     """
 
     model: str | None = None
-    messages: list[ChatMessage] = Field(min_length=1)
+    messages: list[ChatMessage] = Field(min_length=1, max_length=200)
     tools: list[ToolDefinition] | None = None
     tool_choice: str | dict[str, Any] | None = None
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
@@ -126,6 +167,16 @@ class LLMConfigUpdate(ApiInput):
     generation_model: ModelName | None = None
     timeout_seconds: float = Field(default=60.0, ge=1.0, le=600.0)
 
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str | None) -> str | None:
+        return validate_optional_llm_base_url(value)
+
+    @field_validator("api_key")
+    @classmethod
+    def _validate_api_key(cls, value: str | None) -> str | None:
+        return validate_optional_llm_api_key(value)
+
 
 class LLMModelUpdate(ApiInput):
     """Change the shared model without rewriting any other setting."""
@@ -139,6 +190,16 @@ class LLMPingRequest(ApiInput):
     base_url: str | None = None
     api_key: str | None = None
     model: str | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str | None) -> str | None:
+        return validate_optional_llm_base_url(value)
+
+    @field_validator("api_key")
+    @classmethod
+    def _validate_api_key(cls, value: str | None) -> str | None:
+        return validate_optional_llm_api_key(value)
 
 
 class LLMPingResponse(ApiModel):
@@ -154,6 +215,16 @@ class LLMModelListRequest(ApiInput):
 
     base_url: str | None = None
     api_key: str | None = None
+
+    @field_validator("base_url")
+    @classmethod
+    def _validate_base_url(cls, value: str | None) -> str | None:
+        return validate_optional_llm_base_url(value)
+
+    @field_validator("api_key")
+    @classmethod
+    def _validate_api_key(cls, value: str | None) -> str | None:
+        return validate_optional_llm_api_key(value)
 
 
 class LLMModelListResponse(ApiModel):

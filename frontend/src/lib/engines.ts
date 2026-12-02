@@ -91,23 +91,29 @@ function writeStored(id: string): void {
 const engines = ref<EngineInfo[]>([])
 const loading = ref(false)
 const selected = ref('native')
+let pendingRefresh: Promise<void> | null = null
 /** 按共享选中 ID 查找最新探测条目；列表未加载或没有匹配项时返回 null。 */
 const activeEngine = computed(
   () => engines.value.find((item) => item.id === selected.value) ?? null,
 )
 
-/** 拉取引擎列表，并在已存 ID 仍可用时恢复选择，否则使用服务端默认项。错误向调用方传播，始终解除 loading。 */
-async function refresh(): Promise<void> {
+/** 拉取引擎列表，并在已存 ID 仍可用时恢复选择，否则使用服务端默认项。并发调用复用同一请求，错误向调用方传播，始终解除 loading。 */
+function refresh(): Promise<void> {
+  if (pendingRefresh) return pendingRefresh
   loading.value = true
-  try {
-    const payload = await engineList()
-    engines.value = payload.items
-    const stored = readStored()
-    selected.value =
-      stored && payload.items.some((item) => item.id === stored) ? stored : payload.default
-  } finally {
-    loading.value = false
-  }
+  pendingRefresh = (async () => {
+    try {
+      const payload = await engineList()
+      engines.value = payload.items
+      const stored = readStored()
+      selected.value =
+        stored && payload.items.some((item) => item.id === stored) ? stored : payload.default
+    } finally {
+      loading.value = false
+      pendingRefresh = null
+    }
+  })()
+  return pendingRefresh
 }
 
 /** 更新共享选中 ID 并尝试保存；不重新探测引擎或校验 ID，实际可用性由调用方展示。 */

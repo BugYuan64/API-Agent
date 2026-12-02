@@ -86,22 +86,50 @@ def is_sensitive_field(name, value=None) -> bool:
 HEADER_CREDENTIAL = re.compile(
     r"(?im)\b(authorization|proxy-authorization|cookie|set-cookie)[\"']?\s*[:=]\s*[^\r\n]+"
 )
-# 形如 “password=xxx”“token: xxx” 的赋值式凭据。
-# 两处约束缺一不可，否则会误伤结构化证据 ID：
-#   ① 敏感词前面必须是词边界（不能是更长标识符的尾部）；
-#   ② 值部分不允许再出现 `=`，且敏感词后面必须紧跟分隔符。
-# 反例（旧正则的缺陷）：``r0:login-wrong-password:a0=500`` 中 ``password``
-# 后面是 ``:a0=500``，旧写法把整段替换成 ``[REDACTED]``，使模型引用的
-# 正确证据 ID 永远匹配不上（诊断为 invalid_model_output）。
+# 形如 “password=xxx”“confirmPassword=xxx”“auth_token=xxx”“X-Auth-Token: xxx” 的赋值式凭据。
+# 约束：
+#   ① 允许带前缀的敏感词尾（含驼峰、下划线与连字符，如 confirmPassword /
+#      auth_token / client_secret / x-goog-api-key）；
+#   ② 值部分不允许再出现 `=`；且冒号分隔的复合证据 ID（如 ``r0:login-wrong-password:a0``、
+#      ``r0:login-wrong-password:a0=500``）与布尔存在标记（如 ``has_api_key=true``）
+#      在替换回调中跳过，避免误伤结构化证据与非秘密标志。
 ASSIGNED_CREDENTIAL = re.compile(
     r"(?i)(?<![A-Za-z0-9_-])"
-    r"(api[_-]?key|x-api-key|confirm[_-]?password|password|passwd|secret|access[_-]?token|"
-    r"refresh[_-]?token|token)"
+    r"((?:[A-Za-z0-9_-]{1,32})?"
+    r"(?:api[_-]?key|password|passwd|secret|token))"
     r"(?P<q>[\"']?)(?P<pre>\s*)(?P<sep>[:=])(?P<post>\s*)"
-    r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;&=]+)"
+    r"(?P<val>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;&=]+)"
 )
-URL_CREDENTIAL = re.compile(r"((?:https?|wss?)://)[^\s/@]+(?::[^\s/@]*)?@", re.IGNORECASE)
-BEARER_CREDENTIAL = re.compile(r"\bBearer\s+[^\s,;\"']+", re.IGNORECASE)
+URL_CREDENTIAL = re.compile(
+    r"((?:https?|wss?|postgres(?:ql)?|rediss?|mysql|mongodb(?:\+srv)?)://)[^\s/@]+(?::[^\s/]*)?@",
+    re.IGNORECASE,
+)
+BEARER_CREDENTIAL = re.compile(r"\b(Bearer|Basic)\s+[^\s,;\"']+", re.IGNORECASE)
+API_KEY_TOKEN = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")
+JWT_TOKEN = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}\b")
+
+
+def _reject_non_finite_json(token: str):
+    """拒绝非标准 JSON 的 NaN/Infinity 常量，防止非有限浮点进入脱敏与持久化管线。"""
+    raise ValueError(f"Non-finite JSON constant is not allowed: {token}")
+
+
+def _should_skip_assigned_match(match: re.Match[str], full_text: str) -> bool:
+    """过滤不应脱敏的赋值命中（如冒号分隔证据 ID 与 ``has_api_key=true`` 布尔标志）。"""
+    if match.group("sep") == ":":
+        if match.end() < len(full_text) and full_text[match.end()] == "=":
+            return True
+        if (
+            not match.group("q")
+            and not match.group("post")
+            and match.start() > 0
+            and full_text[match.start() - 1] == ":"
+        ):
+            return True
+    raw_val = match.group("val").strip("\"'").lower()
+    if raw_val in {"true", "false"} and not is_sensitive_field(match[1], raw_val == "true"):
+        return True
+    return False
 
 
 class RedactingJsonFormatter(logging.Formatter):
@@ -139,11 +167,11 @@ class RedactingJsonFormatter(logging.Formatter):
 
         实现：如果是 ``{``/``[`` 开头的文本，尝试 ``json.loads`` 解析后走结构化
         ``redact``（能按 key 精确命中敏感字段），再 dump 回字符串；
-        解析失败（不是合法 JSON 或递归过深）就退回纯文本正则替换流程。
+        解析失败（不是合法 JSON、含非有限数或递归过深）就退回纯文本正则替换流程。
         """
         if value.lstrip().startswith(("{", "[")):
             try:
-                structured = json.loads(value)
+                structured = json.loads(value, parse_constant=_reject_non_finite_json)
             except (ValueError, RecursionError):
                 pass
             else:
@@ -155,17 +183,27 @@ class RedactingJsonFormatter(logging.Formatter):
         for secret in self.secrets:
             value = value.replace(secret, REDACTED)
         value = HEADER_CREDENTIAL.sub(lambda match: f"{match[1]}: {REDACTED}", value)
-        # 保留原引号与分隔符，只替换值：JSON 形式的 “"password": "x"” 才不会变形。
+        # 保留原引号与分隔符，只替换值：JSON 形式的 “"password": "x"” 才不会变形；
+        # 跳过证据 ID 与布尔存在标记，避免误伤。
         value = ASSIGNED_CREDENTIAL.sub(
             lambda match: (
-                f"{match[1]}{match.group('q')}{match.group('pre')}"
-                f"{match.group('sep')}{match.group('post')}{REDACTED}"
+                match[0]
+                if _should_skip_assigned_match(match, value)
+                else (
+                    f"{match[1]}{match.group('q')}{match.group('pre')}"
+                    f"{match.group('sep')}{match.group('post')}{REDACTED}"
+                )
             ),
             value,
         )
         if "@" in value and "://" in value:
             value = URL_CREDENTIAL.sub(lambda match: f"{match[1]}{REDACTED}@", value)
-        return BEARER_CREDENTIAL.sub(f"Bearer {REDACTED}", value)
+        value = BEARER_CREDENTIAL.sub(lambda match: f"{match[1]} {REDACTED}", value)
+        if "sk-" in value:
+            value = API_KEY_TOKEN.sub(REDACTED, value)
+        if "eyJ" in value:
+            value = JWT_TOKEN.sub(REDACTED, value)
+        return value
 
     def redact(self, value):
         """对任意嵌套数据结构递归脱敏。

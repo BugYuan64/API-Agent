@@ -31,6 +31,7 @@ const props = defineProps<{
 
 const rootRef = ref<HTMLUListElement | null>(null)
 const openGroups = reactive(new Set<string>())
+const openFormats = reactive(new Set<string>())
 const openCases = reactive(new Set<string>())
 const activeFocusedCaseId = ref<string | null>(props.focusedCaseId ?? null)
 
@@ -74,7 +75,10 @@ const tree = computed(() => buildTaskResultTree(props.task.snapshot, props.task.
       ...item,
       payload,
       liveSse,
-      sse: liveSse ? livePreview.value : payload.sse,
+      protocolLabel: taskCaseProtocol(item.input, item.result).toUpperCase(),
+      sourceLabel: taskCaseLabel(item.input, group.example),
+      bodyText: caseBodyText(item.input),
+      messageText: item.result ? taskCaseMessage(item.result) : '',
       verdict: item.result ? caseVerdict(item.result.status, item.result.reason)
         : isStreamWaiting && props.streamWait ? { label: props.streamWait.label, tone: 'info', symbol: '◷' }
         : isExecuting
@@ -83,6 +87,14 @@ const tree = computed(() => buildTaskResultTree(props.task.snapshot, props.task.
     }
   }),
 })))
+
+function resolveCaseSse(item: { liveSse: boolean; payload: ReturnType<typeof taskResponsePayload> }) {
+  return item.liveSse ? livePreview.value : item.payload.sse
+}
+
+function formattedExample(example: NonNullable<(typeof tree.value)[number]['example']>): string {
+  return JSON.stringify(savedRequestData(example), null, 2)
+}
 
 /** Open the receiving case once when its SSE stream starts and leave its result visible. */
 watch(liveSseCaseId, caseId => {
@@ -174,16 +186,16 @@ defineExpose({ focusCase, openGroups, openCases })
           </span>
         </summary>
         <div class="operation-body">
-          <details class="api-format">
+          <details class="api-format" :open="openFormats.has(group.key)" @toggle="trackOpen(openFormats, group.key, $event)">
             <summary class="api-format-head">
               <ChevronRight class="chevron" :size="13" aria-hidden="true" />
               API 格式
             </summary>
-            <div class="api-format-body">
+            <div v-if="openFormats.has(group.key)" class="api-format-body">
               <p class="signature"><code>{{ group.protocol.toUpperCase() }} · {{ group.method }} {{ group.path }}</code></p>
               <template v-if="group.example">
                 <p class="muted">接口请求示例与预期断言</p>
-                <pre>{{ JSON.stringify(savedRequestData(group.example), null, 2) }}</pre>
+                <pre>{{ formattedExample(group.example) }}</pre>
               </template>
             </div>
           </details>
@@ -203,7 +215,7 @@ defineExpose({ focusCase, openGroups, openCases })
                   <span class="node-copy">
                     <span class="case-name">
                       <span v-if="isMultiRound || item.round > 1" class="tag tag-info round-badge">第 {{ item.round }} 轮</span>
-                      <span class="muted">#{{ position + 1 }}</span> {{ item.input.name }} <span class="case-source muted">{{ taskCaseLabel(item.input, group.example) }}</span>
+                      <span class="muted">#{{ position + 1 }}</span> {{ item.input.name }} <span class="case-source muted">{{ item.sourceLabel }}</span>
                     </span>
                   </span>
                   <span class="tag verdict" :class="`tag-${item.verdict.tone}`"><span aria-hidden="true">{{ item.verdict.symbol }}</span>{{ item.verdict.label }}</span>
@@ -211,20 +223,20 @@ defineExpose({ focusCase, openGroups, openCases })
                 <div v-if="openCases.has(item.caseId)" class="case-body">
                   <section class="detail">
                     <h4>测试数据</h4>
-                    <p class="signature"><code>{{ taskCaseProtocol(item.input, item.result).toUpperCase() }} · {{ item.input.method }} {{ item.input.path }}</code></p>
-                    <pre v-if="caseBodyText(item.input)">{{ caseBodyText(item.input) }}</pre>
+                    <p class="signature"><code>{{ item.protocolLabel }} · {{ item.input.method }} {{ item.input.path }}</code></p>
+                    <pre v-if="item.bodyText">{{ item.bodyText }}</pre>
                     <pre v-if="item.input.messages?.length">{{ item.input.messages.join('\n') }}</pre>
                   </section>
                   <section class="detail">
                     <header class="result-head">
                       <h4>测试结果</h4>
-                      <ResponseDetails :data="item.result ? { ...item.result, request: item.input } : item.liveSse ? { request: item.input, response: { sse: item.sse }, pending: true } : null"
+                      <ResponseDetails :data="item.result ? { ...item.result, request: item.input } : item.liveSse ? { request: item.input, response: { sse: resolveCaseSse(item) }, pending: true } : null"
                         note="详情使用本次用例记录中的请求、断言和响应。正文或事件可能按记录上限截断。" />
                     </header>
-                    <div v-if="item.sse" class="case-response" aria-label="SSE 响应正文" :aria-busy="item.liveSse">
-                      <pre v-if="item.sse.events.length">{{ sseDataText(item.sse.events) }}</pre>
+                    <div v-if="resolveCaseSse(item)" class="case-response" aria-label="SSE 响应正文" :aria-busy="item.liveSse">
+                      <pre v-if="resolveCaseSse(item)!.events.length">{{ sseDataText(resolveCaseSse(item)!.events) }}</pre>
                       <p v-else class="muted">{{ item.liveSse ? '正在等待首条 SSE 事件…' : '未收到 SSE 事件。' }}</p>
-                      <p v-if="(item.sse.total_events ?? 0) > item.sse.events.length" class="muted">显示前 {{ item.sse.events.length }} 条事件。</p>
+                      <p v-if="(resolveCaseSse(item)!.total_events ?? 0) > resolveCaseSse(item)!.events.length" class="muted">显示前 {{ resolveCaseSse(item)!.events.length }} 条事件。</p>
                     </div>
                     <template v-else-if="item.result">
                       <pre v-if="item.payload.body" aria-label="响应正文">{{ item.payload.body }}</pre>
@@ -233,7 +245,7 @@ defineExpose({ focusCase, openGroups, openCases })
                       </div>
                     </template>
                     <template v-if="item.result">
-                      <p v-if="taskCaseMessage(item.result)" class="reason">{{ taskCaseMessage(item.result) }}</p>
+                      <p v-if="item.messageText" class="reason">{{ item.messageText }}</p>
                       <div v-if="item.result.extracted?.length" class="extracted-vars" aria-label="已提取变量">
                         <div v-for="ext in item.result.extracted" :key="ext.name" class="assertion-row">
                           <span class="tag verdict" :class="ext.ok ? 'tag-success' : 'tag-danger'">

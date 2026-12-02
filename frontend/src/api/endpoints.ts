@@ -317,24 +317,29 @@ export const selectLLMModel = (model: string) =>
   request<LLMConfig>('/api/settings/llm/model', { method: 'PATCH', body: { model } })
 
 /** 由后端按可选覆盖配置进行模型探测；管理链路上限 95 秒以对齐系统设置超时，业务失败在结果内，管理失败抛 ApiError。 */
-export const pingLLM = (body?: { base_url?: string; api_key?: string; model?: string }) =>
-  request<LLMPingResult>('/api/settings/llm/ping', { method: 'POST', body, timeoutMs: 95_000 })
+export const pingLLM = (
+  body?: { base_url?: string; api_key?: string; model?: string },
+  signal?: AbortSignal,
+) => request<LLMPingResult>('/api/settings/llm/ping', { method: 'POST', body, timeoutMs: 95_000, signal })
 
 /** 由后端按可选地址及密钥读取模型列表；管理链路上限 20 秒，业务失败在结果内，管理失败抛 ApiError。 */
-export const getLLMModels = (body?: { base_url?: string; api_key?: string }) =>
-  request<LLMModelListResult>('/api/settings/llm/models', { method: 'POST', body, timeoutMs: 20_000 })
+export const getLLMModels = (
+  body?: { base_url?: string; api_key?: string },
+  signal?: AbortSignal,
+) => request<LLMModelListResult>('/api/settings/llm/models', { method: 'POST', body, timeoutMs: 20_000, signal })
 
 /* ---------- AI 助手小Y 向量知识库 ---------- */
 /** 查询小Y 向量知识库语料准备状态、Embedding 配置与当前检索模式。 */
-export const getKnowledgeStatus = () => request<KnowledgeStatus>('/api/knowledge/status')
+export const getKnowledgeStatus = (signal?: AbortSignal) =>
+  request<KnowledgeStatus>('/api/knowledge/status', { signal })
 
 /** 保存小Y 向量模型（Embedding）配置，返回脱敏后的最新状态。 */
 export const updateKnowledgeConfig = (body: EmbeddingConfigUpdate) =>
   request<KnowledgeStatus>('/api/knowledge/config', { method: 'PUT', body })
 
 /** 使用已配置的向量模型为全部项目知识块生成并持久化向量索引。 */
-export const buildKnowledgeIndex = () =>
-  request<KnowledgeBuildResult>('/api/knowledge/build', { method: 'POST', timeoutMs: 120_000 })
+export const buildKnowledgeIndex = (signal?: AbortSignal) =>
+  request<KnowledgeBuildResult>('/api/knowledge/build', { method: 'POST', timeoutMs: 120_000, signal })
 
 /** 调试检索小Y 项目知识库，返回命中片段与当前检索模式。 */
 export const searchKnowledge = (query: string, top_k?: number) =>
@@ -342,13 +347,16 @@ export const searchKnowledge = (query: string, top_k?: number) =>
 
 /* ---------- 大模型测试 ---------- */
 /** 测试指定 Base URL 与 API Key 是否可拉取模型，并返回初始类型与模态画像。 */
-export const discoverProviderModels = (body: {
-  base_url?: string
-  api_key?: string
-  use_saved_key?: boolean
-  protocol?: ModelProtocol
-  timeout_seconds?: number
-}) => request<ModelDiscoverResult>('/api/model-testing/discover', { method: 'POST', body, timeoutMs: 35_000 })
+export const discoverProviderModels = (
+  body: {
+    base_url?: string
+    api_key?: string
+    use_saved_key?: boolean
+    protocol?: ModelProtocol
+    timeout_seconds?: number
+  },
+  signal?: AbortSignal,
+) => request<ModelDiscoverResult>('/api/model-testing/discover', { method: 'POST', body, timeoutMs: 35_000, signal })
 
 /** 对选定模型执行可用性、工具调用、流式响应、结构化输出与输入/输出模态探测。 */
 export const probeProviderModels = (body: {

@@ -36,6 +36,7 @@ from api_agent.infrastructure.http import (
 )
 from api_agent.infrastructure.json_pointer import resolve as evaluate_pointer
 from api_agent.infrastructure.live import reject_non_finite_json
+from api_agent.infrastructure.logging import REDACTED
 from api_agent.infrastructure.outcomes import transport_error_kind
 from api_agent.infrastructure.privacy import Context
 
@@ -44,6 +45,13 @@ _ABSENT = object()
 # 协程级上下文隔离单次 run 的变量池与敏感值集合，既并发安全又保持 _run_case 四参签名向后兼容。
 _RUN_VARS: ContextVar[dict[str, Any] | None] = ContextVar("_RUN_VARS", default=None)
 _RUN_SECRETS: ContextVar[set[str] | None] = ContextVar("_RUN_SECRETS", default=None)
+
+
+def _scrub_secret_echoes(value: str, secrets: tuple[str, ...]) -> str:
+    """在即时响应捕获中抹除请求侧/已提取的明文秘密回显，同时保留目标自身非请求秘密字段。"""
+    for secret in secrets:
+        value = value.replace(secret, REDACTED)
+    return value
 
 
 class NativeHttpEngine:
@@ -400,16 +408,32 @@ class NativeHttpEngine:
             else None
         )
 
-        # 6) 构造响应捕获
+        # 6) 构造响应捕获（即时响应保留目标自身字段供当场核对，但抹除请求侧/提取出的明文秘密回显）
         if self.omit_response_payload:
             response_capture = ResponseCapture(omitted=True)
         else:
             raw_content = response.content
             decoded_body, body_truncated = decode_text(raw_content, MAX_BODY_CHARS)
+            ordered_secrets = tuple(
+                sorted(
+                    {s for s in secret_pool if isinstance(s, str) and len(s) >= 4},
+                    key=len,
+                    reverse=True,
+                )
+            )
+            if ordered_secrets:
+                safe_headers = {
+                    name: [_scrub_secret_echoes(item, ordered_secrets) for item in values]
+                    for name, values in grouped_headers.items()
+                }
+                scrubbed_body = _scrub_secret_echoes(decoded_body, ordered_secrets)
+            else:
+                safe_headers = grouped_headers
+                scrubbed_body = decoded_body
             response_capture = ResponseCapture(
                 status_text=response.reason_phrase or None,
-                headers=grouped_headers,
-                body=decoded_body,
+                headers=safe_headers,
+                body=scrubbed_body,
                 body_bytes=len(raw_content),
                 body_truncated=body_truncated,
                 omitted=False,

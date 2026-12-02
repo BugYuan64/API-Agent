@@ -157,7 +157,7 @@ async def list_active_runs(request: Request):
 async def live_run(run_id: str, request: Request):
     """以可重连 NDJSON 流订阅后台控制台运行的实时帧；断开不取消后台任务。"""
     runs = _get_console_runs(request)
-    if run_id not in runs.live and await runs.repo.get_detail(run_id) is None:
+    if run_id not in runs.live and not await runs.repo.run_exists(run_id):
         raise not_found("Console run")
     return ConsoleStreamingResponse(
         runs.observe(run_id, request_for_error=request),

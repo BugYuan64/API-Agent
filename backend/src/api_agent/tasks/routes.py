@@ -65,7 +65,8 @@ async def generate_chat_title(payload: ChatTitleRequest, request: Request, sessi
                 CallBudget(limit=1),
             )
     except (AgentError, ApiError, TimeoutError):
-        return GeneratedChatTitle(title=payload.question.strip()[:80] or "AI 对话")
+        safe_title = agent.context.text(payload.question.strip()[:80])
+        return GeneratedChatTitle(title=safe_title or "AI 对话")
 
 
 async def optional_generation_agent(request: Request, session: Session) -> AgentService | None:
@@ -150,7 +151,8 @@ async def start_task(payload: StartTask, request: Request, session: Session):
 @router.get("")
 async def list_tasks(request: Request):
     """Return bounded persisted history, including tasks created before a page refresh."""
-    return {"items": request.app.state.tasks.list_tasks(limit=50)}
+    items = await asyncio.to_thread(request.app.state.tasks.list_tasks, 50)
+    return {"items": items}
 
 
 def read_record(request, task_id):
@@ -161,16 +163,21 @@ def read_record(request, task_id):
         raise not_found("Task") from None
 
 
+async def read_record_async(request, task_id):
+    """在工作线程读取任务持久化 JSON，避免大文件磁盘 I/O 阻塞事件循环。"""
+    return await asyncio.to_thread(read_record, request, task_id)
+
+
 @router.get("/{task_id}")
 async def read_task(task_id: str, request: Request):
     """Return frozen cases, progress and evidence without re-executing requests."""
-    return public_task(read_record(request, task_id))
+    return public_task(await read_record_async(request, task_id))
 
 
 @router.get("/{task_id}/live")
 async def live_task(task_id: str, request: Request):
     """Publish current wait state, SSE events, and summary updates without re-executing cases."""
-    record = read_record(request, task_id)
+    record = await read_record_async(request, task_id)
     return ndjson_response(request.app.state.tasks.observe(record))
 
 
@@ -211,7 +218,7 @@ async def assistant_response(
 @router.post("/chat")
 async def chat_with_assistant(payload: AssistantChat, request: Request, session: Session):
     """Use the global model, with current test page context, reader tool and knowledge base."""
-    record = read_record(request, payload.task_id) if payload.task_id else None
+    record = await read_record_async(request, payload.task_id) if payload.task_id else None
     return await assistant_response(payload, request, session, record, enable_assistant_tools=True)
 
 
@@ -222,7 +229,7 @@ async def discuss_task(task_id: str, payload: ReviewChat, request: Request, sess
         payload,
         request,
         session,
-        read_record(request, task_id),
+        await read_record_async(request, task_id),
         model=payload.model,
         enable_assistant_tools=False,
     )
@@ -233,12 +240,17 @@ async def download_document(task_id: str, request: Request):
     """Serve the original local attachment as a download, never as executable site content."""
     from urllib.parse import quote
 
-    document = read_record(request, task_id)["snapshot"].get("document")
+    from api_agent.infrastructure.privacy import Context
+
+    document = (await read_record_async(request, task_id))["snapshot"].get("document")
     if document is None:
         raise not_found("Document")
     filename = document["filename"].replace("\\", "/").rsplit("/", 1)[-1]
+    raw_text = document.get("text") or ""
+    # 对历史存量未脱敏附件在读取边界补做脱敏；非秘密文档经 redact_text 原样返回零改写。
+    safe_text = Context().redactor.redact_text(raw_text) if isinstance(raw_text, str) else ""
     return PlainTextResponse(
-        document["text"],
+        safe_text,
         media_type="application/octet-stream",
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename, safe='')}",
@@ -251,7 +263,7 @@ async def download_document(task_id: str, request: Request):
 @router.post("/{task_id}/rerun", status_code=202)
 async def rerun_task(task_id: str, payload: RerunTask, request: Request, session: Session):
     """Start a distinct run using the recorded cases, optional edits and current settings."""
-    source = read_record(request, task_id)
+    source = await read_record_async(request, task_id)
     try:
         return public_task(
             request.app.state.tasks.rerun(payload, await task_agent(request, session), source)
@@ -263,18 +275,22 @@ async def rerun_task(task_id: str, payload: RerunTask, request: Request, session
 @router.post("/{task_id}/cancel")
 async def cancel_task(task_id: str, request: Request):
     """Stop a task while preserving all completed case results."""
-    read_record(request, task_id)
+    await read_record_async(request, task_id)
     return public_task(await request.app.state.tasks.cancel(task_id))
 
 
 @router.get("/{task_id}/report")
 async def export_report(task_id: str, request: Request):
     """Download complete or partial Markdown reports from saved evidence."""
-    record = read_record(request, task_id)
+    record = await read_record_async(request, task_id)
     return PlainTextResponse(
         report(record),
         media_type="text/markdown",
-        headers={"Content-Disposition": f'attachment; filename="task-{record["id"]}.md"'},
+        headers={
+            "Content-Disposition": f'attachment; filename="task-{record["id"]}.md"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
     )
 
 
@@ -282,7 +298,7 @@ async def export_report(task_id: str, request: Request):
 async def delete_task(task_id: str, request: Request):
     """Delete only terminal artifacts, never race an active worker's writes."""
     try:
-        request.app.state.tasks.delete_task(task_id)
+        await asyncio.to_thread(request.app.state.tasks.delete_task, task_id)
     except (ValueError, FileNotFoundError):
         raise not_found("Task") from None
     except TaskActiveError:

@@ -24,6 +24,7 @@ from api_agent.infrastructure.history import PREVIEW_LIMIT
 from api_agent.infrastructure.live import await_task_done, invoke_callback, merge_headers_ci
 from api_agent.infrastructure.orm import new_id, utc_now
 from api_agent.infrastructure.outcomes import outcome_for
+from api_agent.infrastructure.privacy import Context
 from api_agent.infrastructure.targets import TargetError, validate_target
 
 logger = logging.getLogger("api_agent")
@@ -302,6 +303,7 @@ class ConsoleRunManager:
         # 在首个 await 之前原子预占并发名额，防止并发请求绕过上限。
         self._reserved.add(run_id)
         try:
+            created: dict[str, Any] | None = None
             if defer_persist:
                 created_at = utc_now()
             else:
@@ -322,14 +324,20 @@ class ConsoleRunManager:
                 )
                 created_at = created["created_at"]
 
+            safe_url = created["url"] if created is not None else Context().text(canonical_url)
+            safe_title = (
+                created["title"]
+                if created is not None
+                else (Context().text(title) if title else title)
+            )
             live = LiveConsoleRun(
                 run_id=run_id,
                 kind="single",
                 source=source,
-                title=title,
+                title=safe_title,
                 badge=badge,
                 method=payload.method,
-                url=canonical_url,
+                url=safe_url,
                 total_rounds=1,
                 total_cases=1,
                 cooldown_ms=500,
@@ -412,10 +420,10 @@ class ConsoleRunManager:
                 run_id=run_id,
                 kind="ai_suite",
                 source="ai",
-                title=title,
+                title=created["title"],
                 badge=badge,
                 method=first.request.method,
-                url=first.canonical_url,
+                url=created["url"],
                 total_rounds=total_rounds,
                 total_cases=len(schedule),
                 cooldown_ms=spec.cooldown_ms,
@@ -874,6 +882,7 @@ class ConsoleRunManager:
                 f"（{live.total_rounds} 轮，冷却 {spec.cooldown_ms} ms）："
                 f"通过 {ok_count} 条，状态/断言异常 {failed_count} 条，传输失败 {error_count} 条。"
             )
+            last_item = schedule[-1][2] if schedule else None
             last_resp = last_result.response if last_result else None
             last_redirects = (
                 [hop.model_dump(mode="json") for hop in last_resp.redirects]
@@ -898,6 +907,8 @@ class ConsoleRunManager:
                 redirects_json=last_redirects,
                 sse_json=last_resp.sse if last_resp else None,
                 summary=summary,
+                request_headers=last_item.request.headers if last_item else None,
+                full_body=last_item.request.body if last_item else None,
                 full_response=last_resp.body if last_resp else None,
             )
             live.status = "completed"

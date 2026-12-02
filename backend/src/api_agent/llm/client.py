@@ -6,7 +6,9 @@
 
 import json
 import logging
+import ssl
 import time
+from functools import lru_cache
 from typing import Any
 
 import httpx
@@ -29,6 +31,37 @@ from api_agent.llm.schemas import (
 )
 
 logger = logging.getLogger("api_agent.llm")
+_ORIGINAL_ASYNC_CLIENT = httpx.AsyncClient
+_MAX_LLM_RESPONSE_BYTES = 4 * 1024 * 1024
+_MAX_LLM_SSE_BYTES = 8 * 1024 * 1024
+_MAX_LLM_SSE_LINE_BYTES = 128 * 1024
+
+
+@lru_cache(maxsize=1)
+def _default_ssl_context() -> ssl.SSLContext:
+    """缓存默认系统 TLS 证书上下文，避免每次新建 AsyncClient 在事件循环阻塞读取系统证书库。"""
+    return ssl.create_default_context()
+
+
+def _create_llm_async_client(*, timeout: float, trust_env: bool) -> httpx.AsyncClient:
+    """构造 httpx.AsyncClient；未 monkeypatch 时复用缓存 SSLContext，测试桩则保持原签名。"""
+    if httpx.AsyncClient is _ORIGINAL_ASYNC_CLIENT:
+        return httpx.AsyncClient(
+            timeout=timeout,
+            trust_env=trust_env,
+            verify=_default_ssl_context(),
+        )
+    return httpx.AsyncClient(timeout=timeout, trust_env=trust_env)
+
+
+def _check_response_size(response: Any, max_bytes: int = _MAX_LLM_RESPONSE_BYTES) -> None:
+    """对上游 JSON 响应执行字节上限保护（兼容仅实现 json() 的测试桩）。"""
+    content = getattr(response, "content", None)
+    if isinstance(content, (bytes, bytearray)) and len(content) > max_bytes:
+        raise LLMResponseError("LLM response exceeded maximum size limit")
+    header_len = response.headers.get("content-length") if hasattr(response, "headers") else None
+    if isinstance(header_len, str) and header_len.isdigit() and int(header_len) > max_bytes:
+        raise LLMResponseError("LLM response exceeded maximum size limit")
 
 
 class OpenAIClient:
@@ -175,7 +208,7 @@ class OpenAIClient:
             payload["temperature"] = request.temperature
         finished = False
         try:
-            async with httpx.AsyncClient(
+            async with _create_llm_async_client(
                 timeout=self.timeout_seconds, trust_env=self.trust_env
             ) as client:
                 async with client.stream(
@@ -190,7 +223,12 @@ class OpenAIClient:
                         "Content-Type", ""
                     ).lower().startswith("text/event-stream"):
                         raise LLMResponseError("LLM did not return an SSE completion")
+                    stream_bytes = 0
                     async for line in response.aiter_lines():
+                        line_len = len(line.encode("utf-8", errors="replace"))
+                        stream_bytes += line_len
+                        if line_len > _MAX_LLM_SSE_LINE_BYTES or stream_bytes > _MAX_LLM_SSE_BYTES:
+                            raise LLMResponseError("LLM stream exceeded maximum size limit")
                         if not line.startswith("data:"):
                             continue
                         data = line[5:].strip()
@@ -265,7 +303,7 @@ class OpenAIClient:
             return calls
 
         try:
-            async with httpx.AsyncClient(
+            async with _create_llm_async_client(
                 timeout=self.timeout_seconds, trust_env=self.trust_env
             ) as client:
                 async with client.stream(
@@ -282,7 +320,10 @@ class OpenAIClient:
                         )
                     content_type = response.headers.get("Content-Type", "").lower()
                     if content_type.startswith("application/json"):
+                        _check_response_size(response)
                         raw_bytes = await response.aread()
+                        if len(raw_bytes) > _MAX_LLM_RESPONSE_BYTES:
+                            raise LLMResponseError("LLM response exceeded maximum size limit")
                         try:
                             raw_json = json.loads(raw_bytes.decode("utf-8", errors="replace"))
                         except ValueError:
@@ -298,7 +339,12 @@ class OpenAIClient:
                     if not content_type.startswith("text/event-stream"):
                         raise LLMResponseError("LLM did not return an SSE completion")
 
+                    stream_bytes = 0
                     async for line in response.aiter_lines():
+                        line_len = len(line.encode("utf-8", errors="replace"))
+                        stream_bytes += line_len
+                        if line_len > _MAX_LLM_SSE_LINE_BYTES or stream_bytes > _MAX_LLM_SSE_BYTES:
+                            raise LLMResponseError("LLM stream exceeded maximum size limit")
                         if not line.startswith("data:"):
                             continue
                         data = line[5:].strip()
@@ -367,7 +413,9 @@ class OpenAIClient:
         url = self._build_url(path)
         timeout = min(15.0, self.timeout_seconds) if path == "/models" else self.timeout_seconds
         try:
-            async with httpx.AsyncClient(timeout=timeout, trust_env=self.trust_env) as client:
+            async with _create_llm_async_client(
+                timeout=timeout, trust_env=self.trust_env
+            ) as client:
                 response = await client.request(
                     method, url, headers=self._build_headers(), json=payload
                 )
@@ -385,6 +433,7 @@ class OpenAIClient:
             )
         if response.status_code != 200:
             raise LLMResponseError(f"LLM endpoint returned HTTP {response.status_code}")
+        _check_response_size(response)
         try:
             return response.json()
         except (ValueError, RecursionError):

@@ -12,9 +12,13 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.orm import defer
 
 from api_agent.infrastructure.database import Database
-from api_agent.infrastructure.history import sanitize_model_test_run
+from api_agent.infrastructure.history import (
+    _sanitize_json_payload,
+    sanitize_model_test_run,
+)
 from api_agent.infrastructure.orm import as_utc, new_id, utc_now
 from api_agent.infrastructure.privacy import Context
 from api_agent.llm.models import ModelTestRunRecord
@@ -77,9 +81,15 @@ def _scrub_record(record: ModelTestRunRecord, extra_secrets: tuple[str, ...] = (
     sanitize_model_test_run(record)
 
 
-def _serialize_run_list_item(record: ModelTestRunRecord) -> dict[str, Any]:
+def _serialize_run_list_item(
+    record: ModelTestRunRecord, *, sub_case_count: int | None = None
+) -> dict[str, Any]:
     """将 ORM 记录序列化为历史列表页所需的脱敏摘要字典。"""
-    sub_cases = record.sub_cases_json if isinstance(record.sub_cases_json, list) else []
+    if sub_case_count is None:
+        sub_cases = record.sub_cases_json if isinstance(record.sub_cases_json, list) else []
+        count = len(sub_cases)
+    else:
+        count = int(sub_case_count)
     return {
         "id": record.id,
         "title": record.title,
@@ -99,7 +109,7 @@ def _serialize_run_list_item(record: ModelTestRunRecord) -> dict[str, Any]:
         "cooldown_ms": int(record.cooldown_ms),
         "total_rounds": int(record.total_rounds),
         "completed_rounds": int(record.completed_rounds),
-        "sub_case_count": len(sub_cases),
+        "sub_case_count": count,
         "summary": copy.deepcopy(record.summary_json)
         if isinstance(record.summary_json, dict)
         else None,
@@ -194,8 +204,6 @@ class ModelTestRepository:
         async with self.database.session() as session:
             session.add(record)
             await session.commit()
-            await session.refresh(record)
-            sanitize_model_test_run(record)
             return _serialize_run_detail(record)
 
     async def update_progress(
@@ -212,8 +220,42 @@ class ModelTestRepository:
         error_message: Any = _UNSET,
         discover_meta: Any = _UNSET,
         extra_secrets: tuple[str, ...] = (),
+        pre_scrubbed: bool = False,
     ) -> None:
-        """增量更新进行中任务的快照、轮次与子用例列表，提交前统一脱敏。"""
+        """增量更新进行中任务的快照、轮次与子用例列表。
+
+        当后台 worker 已使用完整秘密上下文逐项清洗新载荷时传入 ``pre_scrubbed=True``，
+        直接通过 SQL ``UPDATE`` 写入而不再回读/深拷贝/双重正则扫描整个历史记录。
+        """
+        if pre_scrubbed:
+            values: dict[str, Any] = {"updated_at": utc_now()}
+            if status is not _UNSET:
+                values["status"] = status
+            if completed_rounds is not _UNSET:
+                values["completed_rounds"] = int(completed_rounds)
+            if models_snapshot is not _UNSET:
+                values["models_snapshot"] = models_snapshot
+            if rounds_json is not _UNSET:
+                values["rounds_json"] = rounds_json
+            if sub_cases_json is not _UNSET:
+                values["sub_cases_json"] = sub_cases_json
+            if summary_json is not _UNSET:
+                values["summary_json"] = summary_json
+            if summary_text is not _UNSET:
+                values["summary_text"] = summary_text
+            if error_message is not _UNSET:
+                values["error_message"] = error_message
+            if discover_meta is not _UNSET:
+                values["discover_meta"] = discover_meta
+            async with self.database.session() as session:
+                await session.execute(
+                    update(ModelTestRunRecord)
+                    .where(ModelTestRunRecord.id == run_id)
+                    .values(**values)
+                )
+                await session.commit()
+            return
+
         async with self.database.session() as session:
             record = await session.get(ModelTestRunRecord, run_id)
             if record is None:
@@ -279,18 +321,33 @@ class ModelTestRepository:
             record.updated_at = now
             _scrub_record(record, extra_secrets)
             await session.commit()
-            await session.refresh(record)
-            sanitize_model_test_run(record)
             return _serialize_run_detail(record)
 
+    async def run_exists(self, run_id: str) -> bool:
+        """轻量判断任务记录是否存在，不加载任何 JSON 大列。"""
+        async with self.database.session() as session:
+            found = await session.scalar(
+                select(ModelTestRunRecord.id).where(ModelTestRunRecord.id == run_id)
+            )
+            return found is not None
+
     async def list_runs(self, limit: int = 50, offset: int = 0) -> tuple[list[dict[str, Any]], int]:
-        """按创建时间倒序分页返回脱敏后的模型探测历史列表与总数。"""
+        """按创建时间倒序分页返回脱敏后的模型探测历史列表与总数（延迟加载四大 JSON 列）。"""
         bounded_limit = max(1, min(200, int(limit)))
         bounded_offset = max(0, int(offset))
+        sub_case_count_expr = func.coalesce(
+            func.json_array_length(ModelTestRunRecord.sub_cases_json), 0
+        )
         async with self.database.session() as session:
             rows = (
-                await session.scalars(
-                    select(ModelTestRunRecord)
+                await session.execute(
+                    select(ModelTestRunRecord, sub_case_count_expr)
+                    .options(
+                        defer(ModelTestRunRecord.discover_meta),
+                        defer(ModelTestRunRecord.models_snapshot),
+                        defer(ModelTestRunRecord.rounds_json),
+                        defer(ModelTestRunRecord.sub_cases_json),
+                    )
                     .order_by(ModelTestRunRecord.created_at.desc(), ModelTestRunRecord.id.desc())
                     .limit(bounded_limit)
                     .offset(bounded_offset)
@@ -298,9 +355,9 @@ class ModelTestRepository:
             ).all()
             total = await session.scalar(select(func.count()).select_from(ModelTestRunRecord)) or 0
             items = []
-            for row in rows:
-                sanitize_model_test_run(row)
-                items.append(_serialize_run_list_item(row))
+            for row, count in rows:
+                sanitize_model_test_run(row, summary_only=True)
+                items.append(_serialize_run_list_item(row, sub_case_count=int(count or 0)))
             return items, int(total)
 
     async def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -313,14 +370,19 @@ class ModelTestRepository:
             return _serialize_run_detail(record)
 
     async def get_sub_case(self, run_id: str, case_id: str) -> dict[str, Any] | None:
-        """读取指定任务下单个子用例的只读回放快照，未命中时返回 ``None``。"""
-        run = await self.get_run(run_id)
-        if run is None:
+        """读取指定任务下单个子用例的只读回放快照（跳过未使用的快照大列）。"""
+        async with self.database.session() as session:
+            sub_cases = await session.scalar(
+                select(ModelTestRunRecord.sub_cases_json).where(ModelTestRunRecord.id == run_id)
+            )
+            if not isinstance(sub_cases, list):
+                return None
+            for sub_case in sub_cases:
+                if isinstance(sub_case, dict) and sub_case.get("case_id") == case_id:
+                    ctx = Context()
+                    ctx.learn(sub_case)
+                    return _sanitize_json_payload(copy.deepcopy(sub_case), ctx)
             return None
-        for sub_case in run.get("sub_cases") or []:
-            if isinstance(sub_case, dict) and sub_case.get("case_id") == case_id:
-                return copy.deepcopy(sub_case)
-        return None
 
     async def delete_run(self, run_id: str) -> bool:
         """删除单条模型探测历史记录，返回是否命中删除。"""

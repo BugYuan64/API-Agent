@@ -585,6 +585,36 @@ describe('split panes, layout bounds, and settings/modal regressions', () => {
     expect(document.body.classList.contains('split-dragging')).toBe(false)
     expect(document.body.classList.contains('split-dragging-vertical')).toBe(false)
 
+    // Window blur ends an active drag session instead of leaving split-dragging stuck
+    triggerHandlePointerDown(pane.wrapper, { pointerId: 7, button: 0, clientX: 0, clientY: 300 })
+    vi.advanceTimersByTime(260)
+    await nextTick()
+    expect(pane.wrapper.classes()).toContain('dragging')
+    window.dispatchEvent(new Event('blur'))
+    await nextTick()
+    expect(pane.wrapper.classes()).not.toContain('dragging')
+    expect(document.body.classList.contains('split-dragging')).toBe(false)
+    expect(document.body.classList.contains('split-dragging-vertical')).toBe(false)
+
+    // Mouse re-entering after releasing button outside the viewport (buttons === 0) ends the drag cleanly
+    triggerHandlePointerDown(pane.wrapper, { pointerId: 8, button: 0, clientX: 0, clientY: 300 })
+    vi.advanceTimersByTime(260)
+    await nextTick()
+    expect(pane.wrapper.classes()).toContain('dragging')
+    const releasedMove = new Event('pointermove') as PointerEvent
+    Object.defineProperties(releasedMove, {
+      pointerId: { value: 8 },
+      pointerType: { value: 'mouse' },
+      buttons: { value: 0 },
+      clientX: { value: 0 },
+      clientY: { value: 340 },
+    })
+    window.dispatchEvent(releasedMove)
+    await nextTick()
+    expect(pane.wrapper.classes()).not.toContain('dragging')
+    expect(document.body.classList.contains('split-dragging')).toBe(false)
+    expect(document.body.classList.contains('split-dragging-vertical')).toBe(false)
+
     const source = fs.readFileSync(path.join(__dirname, '../src/components/ResizableSplit.vue'), 'utf8')
     const template = source.slice(source.indexOf('<template>'))
     expect(template).not.toMatch(/@pointermove|@pointerup/)
@@ -776,7 +806,8 @@ describe('split panes, layout bounds, and settings/modal regressions', () => {
 
     // Native engine modal
     await configButtons[0].trigger('click')
-    await nextTick()
+    await vi.dynamicImportSettled()
+    await flushPromises()
     const modal = wrapper.findComponent(AppModal)
     expect(modal.props('open')).toBe(true)
     expect(modal.props('title')).toBe('本地原生引擎配置')

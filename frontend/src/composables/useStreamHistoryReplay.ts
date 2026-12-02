@@ -110,6 +110,9 @@ export function useStreamHistoryReplay(
 
   let replayGeneration = 0
   let subCaseLoadGeneration = 0
+  let historyLoadSeq = 0
+  let replayAbort: AbortController | null = null
+  let subCaseAbort: AbortController | null = null
 
   /** 当前是否处于单条 AI 子用例只读回放锁定态。 */
   const isReadOnlyReplay = computed(() => readonlyReplay.value !== null)
@@ -117,9 +120,17 @@ export function useStreamHistoryReplay(
   /** 把会话记录映射成共享历史列的 WebSocket 条目（含 AI 徽标与后台运行脉冲状态）。 */
   const historyEntries = computed<HistoryEntry[]>(() => mapStreamHistoryEntries(history.value))
 
-  /** 推进回放世代以作废所有在途的历史或子用例读取。 */
+  /** 推进回放世代并中止在途的历史/子用例读取，防止过期响应落地。 */
   function bumpReplayGeneration(): number {
     replayGeneration += 1
+    if (replayAbort) {
+      replayAbort.abort()
+      replayAbort = null
+    }
+    if (subCaseAbort) {
+      subCaseAbort.abort()
+      subCaseAbort = null
+    }
     return replayGeneration
   }
 
@@ -142,13 +153,16 @@ export function useStreamHistoryReplay(
     headerRows.value = rows.length ? rows : [{ name: '', value: '' }]
   }
 
-  /** 读取最近长连接会话供回放；管理请求失败时回退空列表，不影响当前连接。 */
+  /** 读取最近长连接会话供回放；按请求序号丢弃过期响应，失败时保留现有列表避免误清空。 */
   async function loadHistory(): Promise<void> {
+    const seq = ++historyLoadSeq
+    const bridge = getSession()
     try {
       const page = await listStreams(20)
+      if (bridge.isUnmounted() || seq !== historyLoadSeq) return
       history.value = page.items.filter((item) => item.kind === 'websocket')
     } catch {
-      history.value = []
+      // 历史加载失败不影响当前连接，保留已有列表。
     }
   }
 
@@ -157,9 +171,12 @@ export function useStreamHistoryReplay(
     if (typeof listStreamSubCases !== 'function') return
     const generation = ++subCaseLoadGeneration
     const bridge = getSession()
+    subCaseAbort?.abort()
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    subCaseAbort = controller
     try {
-      const response = await listStreamSubCases(sessionId)
-      if (bridge.isUnmounted() || generation !== subCaseLoadGeneration) return
+      const response = await listStreamSubCases(sessionId, controller?.signal)
+      if (bridge.isUnmounted() || controller?.signal.aborted || generation !== subCaseLoadGeneration) return
       if (
         activeHistoryId.value === sessionId ||
         bridge.activeSuiteId.value === sessionId ||
@@ -171,6 +188,10 @@ export function useStreamHistoryReplay(
       }
     } catch {
       // 子用例列表查询失败时不清空已有时间线或状态。
+    } finally {
+      if (subCaseAbort === controller) {
+        subCaseAbort = null
+      }
     }
   }
 
@@ -181,7 +202,9 @@ export function useStreamHistoryReplay(
     bridge.stopPolling()
     bridge.stopSuiteObserver()
     exitReadonlyReplay()
-    const generation = ++replayGeneration
+    const generation = bumpReplayGeneration()
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    replayAbort = controller
     activeHistoryId.value = record.id
     bridge.activeSessionId.value = null
     bridge.activeSuiteId.value = null
@@ -195,14 +218,14 @@ export function useStreamHistoryReplay(
     workbenchRuns?.setActiveHistory('websocket', record.id)
     const isAiRecord = record.source === 'ai' || (record.sub_case_count ?? 0) > 0
     try {
-      const inputs = await readStreamInputs(record.id)
-      if (generation !== replayGeneration) return
+      const inputs = await readStreamInputs(record.id, controller?.signal)
+      if (generation !== replayGeneration || controller?.signal.aborted || bridge.isUnmounted()) return
       applyReplayInputs(inputs)
       let hasMore = true
       let guard = 0
       while (hasMore && guard < 40) {
-        const page = await readStream(record.id, bridge.cursor.value, 0)
-        if (generation !== replayGeneration) return
+        const page = await readStream(record.id, bridge.cursor.value, 0, controller?.signal)
+        if (generation !== replayGeneration || controller?.signal.aborted || bridge.isUnmounted()) return
         bridge.session.value = page.session
         if (page.events.length) {
           bridge.events.value.push(...page.events)
@@ -216,7 +239,7 @@ export function useStreamHistoryReplay(
         isAiRecord || bridge.session.value?.source === 'ai' || (bridge.session.value?.sub_case_count ?? 0) > 0
       if (isAiSuite) {
         await loadSubCases(record.id)
-        if (generation !== replayGeneration) return
+        if (generation !== replayGeneration || controller?.signal.aborted || bridge.isUnmounted()) return
         if (bridge.session.value && !bridge.session.value.finished) {
           bridge.startSuiteObserver(record.id)
         }
@@ -238,8 +261,11 @@ export function useStreamHistoryReplay(
           : '请确认参数后重新连接，已脱敏的凭据需重新填写。',
       )
     } catch (error) {
-      if (generation === replayGeneration) useToastStore().push('danger', '回放失败', describeError(error))
+      if (generation === replayGeneration && !controller?.signal.aborted && !bridge.isUnmounted()) {
+        useToastStore().push('danger', '回放失败', describeError(error))
+      }
     } finally {
+      if (replayAbort === controller) replayAbort = null
       if (generation === replayGeneration) restoringHistory.value = false
     }
   }
@@ -259,11 +285,13 @@ export function useStreamHistoryReplay(
     if (typeof getStreamSubCase !== 'function') return
     const bridge = getSession()
     bridge.stopPolling()
-    const generation = ++replayGeneration
+    const generation = bumpReplayGeneration()
+    const controller = typeof AbortController === 'function' ? new AbortController() : null
+    replayAbort = controller
     restoringHistory.value = true
     try {
-      const detail = await getStreamSubCase(historyId, caseId)
-      if (generation !== replayGeneration || bridge.isUnmounted()) return
+      const detail = await getStreamSubCase(historyId, caseId, controller?.signal)
+      if (generation !== replayGeneration || controller?.signal.aborted || bridge.isUnmounted()) return
       applyReplayInputs(detail.inputs)
       bridge.outgoing.value = ''
       bridge.session.value = detail.session
@@ -295,10 +323,11 @@ export function useStreamHistoryReplay(
         void loadSubCases(historyId)
       }
     } catch (error) {
-      if (generation === replayGeneration) {
+      if (generation === replayGeneration && !controller?.signal.aborted && !bridge.isUnmounted()) {
         useToastStore().push('danger', '加载子用例失败', describeError(error))
       }
     } finally {
+      if (replayAbort === controller) replayAbort = null
       if (generation === replayGeneration) {
         restoringHistory.value = false
       }

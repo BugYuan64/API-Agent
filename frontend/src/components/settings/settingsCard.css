@@ -1,5 +1,5 @@
-/* 系统设置页多张卡片共用的容器与头尾样式。 */
-.card {
+/* 系统设置页多张卡片共用的容器与头尾样式（由 SettingsView 单次引入，避免多张卡片 scoped CSS 重复打包）。 */
+:where(.settings-page) .card {
   position: relative;
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
@@ -10,12 +10,12 @@
     box-shadow var(--motion-normal) var(--ease-out);
 }
 
-.card:hover {
+:where(.settings-page) .card:hover {
   border-color: color-mix(in srgb, var(--accent-border) 55%, var(--border-default));
   box-shadow: var(--shadow-md);
 }
 
-.card-header {
+:where(.settings-page) .card-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -25,46 +25,46 @@
   background: var(--panel-header-gradient);
 }
 
-.card-title-group {
+:where(.settings-page) .card-title-group {
   display: flex;
   align-items: flex-start;
   gap: 11px;
 }
 
-.accent-icon {
+:where(.settings-page) .accent-icon {
   color: var(--accent);
   margin-top: 2px;
   flex: none;
 }
 
-.danger-icon {
+:where(.settings-page) .danger-icon {
   color: var(--danger);
   margin-top: 2px;
   flex: none;
 }
 
-.card-title {
+:where(.settings-page) .card-title {
   margin: 0;
   font-size: 14px;
   font-weight: 650;
   color: var(--text-primary);
 }
 
-.card-sub {
+:where(.settings-page) .card-sub {
   margin: 3px 0 0;
   font-size: 11.5px;
   color: var(--text-tertiary);
   line-height: 1.6;
 }
 
-.card-body {
+:where(.settings-page) .card-body {
   padding: 20px;
   display: flex;
   flex-direction: column;
   gap: 18px;
 }
 
-.card-footer {
+:where(.settings-page) .card-footer {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -73,6 +73,6 @@
   border-top: 1px solid var(--border-subtle);
 }
 
-.flex-fill {
+:where(.settings-page) .flex-fill {
   flex: 1;
 }

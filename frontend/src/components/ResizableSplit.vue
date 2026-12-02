@@ -152,6 +152,11 @@ function scheduleSize(value: number): void {
 function bindSession(id: number): void {
   const onMove = (e: PointerEvent) => {
     if (e.pointerId !== id) return
+    // 兜底：若指针移出浏览器窗口后松开左键导致 pointerup 丢失，回到窗口时立刻收尾避免卡在拖拽态。
+    if (e.pointerType === 'mouse' && typeof e.buttons === 'number' && (e.buttons & 1) === 0) {
+      endSession(id)
+      return
+    }
     if (!dragging.value) {
       // 待命期移动超过 6px：判定为滑选文本，取消长按。
       if (holding.value) {
@@ -168,14 +173,29 @@ function bindSession(id: number): void {
   const onUp = (e: PointerEvent) => {
     if (e.pointerId === id) endSession(id)
   }
+  const onBlur = () => {
+    endSession(id)
+  }
   window.addEventListener('pointermove', onMove)
   window.addEventListener('pointerup', onUp)
   window.addEventListener('pointercancel', onUp)
+  window.addEventListener('blur', onBlur)
   sessionCleanup = () => {
     window.removeEventListener('pointermove', onMove)
     window.removeEventListener('pointerup', onUp)
     window.removeEventListener('pointercancel', onUp)
+    window.removeEventListener('blur', onBlur)
     sessionCleanup = null
+  }
+}
+
+/** 仅在存在拖动类名时移除，避免无意义的 body.class 写入与整页样式重算。 */
+function clearBodyDraggingClasses(): void {
+  if (
+    document.body.classList.contains('split-dragging')
+    || document.body.classList.contains('split-dragging-vertical')
+  ) {
+    document.body.classList.remove('split-dragging', 'split-dragging-vertical')
   }
 }
 
@@ -190,7 +210,7 @@ function endSession(id: number): void {
   holding.value = false
   dragging.value = false
   if (pointerId === id) pointerId = null
-  document.body.classList.remove('split-dragging', 'split-dragging-vertical')
+  clearBodyDraggingClasses()
   if (dragChanged) {
     dragChanged = false
     commitSize()
@@ -266,7 +286,7 @@ watch(() => props.size, value => {
 onBeforeUnmount(() => {
   observer?.disconnect()
   if (pointerId !== null) endSession(pointerId)
-  document.body.classList.remove('split-dragging')
+  clearBodyDraggingClasses()
 })
 </script>
 

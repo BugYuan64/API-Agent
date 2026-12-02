@@ -18,7 +18,7 @@
  * “点删除顺带选中”的约束完全靠调用方自觉；③ 三个页面能力不一致（只有请求历史能删）。
  * 收进组件后，样式与行为绑定、冒泡由组件保证，调用方只需决定是否传回调。
  */
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { Plus, Trash2 } from 'lucide-vue-next'
 
 /** 历史条目标签语义色，与全局 .tag-* 色板保持一致。 */
@@ -111,6 +111,8 @@ function resolveBadges(item: HistoryEntry): HistoryBadge[] {
   }
   return list
 }
+
+const rows = computed(() => props.items.map((item) => ({ item, badges: resolveBadges(item) })))
 </script>
 
 <template>
@@ -135,26 +137,26 @@ function resolveBadges(item: HistoryEntry): HistoryBadge[] {
     </div>
     <div ref="listRef" class="history-list scroll-y">
       <button
-        v-for="item in items"
-        :key="item.id"
+        v-for="row in rows"
+        :key="row.item.id"
         type="button"
         class="history-item"
-        :class="{ 'history-item-active': item.id === activeId }"
-        @click="emit('select', item.id)"
+        :class="{ 'history-item-active': row.item.id === activeId }"
+        @click="emit('select', row.item.id)"
       >
         <div class="history-line">
           <!-- 行首可选标记（如 HTTP 方法色标）；不传则不占位 -->
-          <slot name="prefix" :item="item" />
+          <slot name="prefix" :item="row.item" />
           <span
-            v-if="item.running"
+            v-if="row.item.running"
             class="history-running-dot"
             aria-label="运行中"
             title="后台运行中"
           />
-          <span class="history-label truncate" :title="item.label">{{ item.label }}</span>
-          <span v-if="resolveBadges(item).length" class="history-badges">
+          <span class="history-label truncate" :title="row.item.label">{{ row.item.label }}</span>
+          <span v-if="row.badges.length" class="history-badges">
             <span
-              v-for="(badge, badgeIndex) in resolveBadges(item)"
+              v-for="(badge, badgeIndex) in row.badges"
               :key="`${badge.label}-${badgeIndex}`"
               class="history-badge"
               :class="`history-badge-${badge.tone ?? 'info'}`"
@@ -170,17 +172,17 @@ function resolveBadges(item: HistoryEntry): HistoryBadge[] {
             role="button"
             tabindex="0"
             title="删除这条记录"
-            @click.stop="requestDelete(item.id)"
-            @keydown.stop.prevent.enter="requestDelete(item.id)"
-            @keydown.stop.prevent.space="requestDelete(item.id)"
+            @click.stop="requestDelete(row.item.id)"
+            @keydown.stop.prevent.enter="requestDelete(row.item.id)"
+            @keydown.stop.prevent.space="requestDelete(row.item.id)"
           >
             <Trash2 :size="12" />
           </span>
-          <slot name="actions" :item="item" />
+          <slot name="actions" :item="row.item" />
         </div>
         <div class="history-line history-sub">
-          <span class="tag status-dot" :class="`tag-${item.tone}`">{{ item.status }}</span>
-          <span class="history-meta">{{ item.meta }}</span>
+          <span class="tag status-dot" :class="`tag-${row.item.tone}`">{{ row.item.status }}</span>
+          <span class="history-meta">{{ row.item.meta }}</span>
         </div>
       </button>
       <p v-if="!items.length" class="hint history-empty">{{ emptyText }}</p>

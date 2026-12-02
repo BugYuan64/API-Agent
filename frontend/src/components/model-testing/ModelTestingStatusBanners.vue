@@ -106,8 +106,6 @@ const emit = defineEmits<{
 </template>
 
 <style scoped>
-@import './modelTestingShared.css';
-
 .replay-banner,
 .run-summary-banner {
   display: flex;

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 大模型服务配置卡片：管理 OpenAI 兼容端点、密钥（永不回显明文）、模型选择、连通探测与配置保存。 */
 
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import {
   CheckCircle2,
   Eye,
@@ -85,6 +85,9 @@ const hasSavedKey = ref(false)
 const hasSavedGenerationModel = ref(false)
 const fetchingModels = ref(false)
 const availableModels = ref<string[]>([])
+let unmounted = false
+let pingAbort: AbortController | null = null
+let modelsAbort: AbortController | null = null
 
 const pingStatus = ref<{
   tested: boolean
@@ -119,6 +122,7 @@ async function loadSettings() {
   loading.value = true
   try {
     const config: LLMConfig = await getLLMConfig()
+    if (unmounted) return
     form.enabled = config.enabled
     urlPrefix.value = ''
     form.baseUrl = config.base_url ?? ''
@@ -130,9 +134,11 @@ async function loadSettings() {
     hasSavedKey.value = config.has_api_key
     form.apiKey = '' // 绝不在前端回显真实密钥明文
   } catch (error) {
-    useToastStore().push('danger', '获取模型配置失败', describeError(error))
+    if (!unmounted) {
+      useToastStore().push('danger', '获取模型配置失败', describeError(error))
+    }
   } finally {
-    loading.value = false
+    if (!unmounted) loading.value = false
   }
 }
 
@@ -167,14 +173,21 @@ async function testConnection() {
     useToastStore().push('warning', '请先填写接口 Base URL')
     return
   }
+  pingAbort?.abort()
+  const controller = new AbortController()
+  pingAbort = controller
   testing.value = true
   pingStatus.value = null
   try {
-    const res = await pingLLM({
-      base_url: effectiveBaseUrl.value,
-      api_key: form.apiKey.trim() || undefined,
-      model: form.model.trim() || undefined,
-    })
+    const res = await pingLLM(
+      {
+        base_url: effectiveBaseUrl.value,
+        api_key: form.apiKey.trim() || undefined,
+        model: form.model.trim() || undefined,
+      },
+      controller.signal,
+    )
+    if (unmounted || pingAbort !== controller) return
     pingStatus.value = {
       tested: true,
       ok: res.ok,
@@ -191,6 +204,7 @@ async function testConnection() {
       useToastStore().push('danger', '接口连通失败', res.message ?? undefined)
     }
   } catch (error) {
+    if (unmounted || controller.signal.aborted || pingAbort !== controller) return
     pingStatus.value = {
       tested: true,
       ok: false,
@@ -199,7 +213,10 @@ async function testConnection() {
     }
     useToastStore().push('danger', '连通性测试异常', describeError(error))
   } finally {
-    testing.value = false
+    if (pingAbort === controller) {
+      pingAbort = null
+      if (!unmounted) testing.value = false
+    }
   }
 }
 
@@ -209,12 +226,19 @@ async function fetchModels() {
     useToastStore().push('warning', '请先填写接口 Base URL')
     return
   }
+  modelsAbort?.abort()
+  const controller = new AbortController()
+  modelsAbort = controller
   fetchingModels.value = true
   try {
-    const res = await getLLMModels({
-      base_url: effectiveBaseUrl.value,
-      api_key: form.apiKey.trim() || undefined,
-    })
+    const res = await getLLMModels(
+      {
+        base_url: effectiveBaseUrl.value,
+        api_key: form.apiKey.trim() || undefined,
+      },
+      controller.signal,
+    )
+    if (unmounted || modelsAbort !== controller) return
     if (res.ok && res.models.length > 0) {
       availableModels.value = res.models
       useToastStore().push('success', '获取模型列表成功', `从服务成功获取到 ${res.count} 个可用模型`)
@@ -225,9 +249,13 @@ async function fetchModels() {
       useToastStore().push('danger', '获取模型列表失败', res.message ?? '')
     }
   } catch (error) {
+    if (unmounted || controller.signal.aborted || modelsAbort !== controller) return
     useToastStore().push('danger', '获取模型列表异常', describeError(error))
   } finally {
-    fetchingModels.value = false
+    if (modelsAbort === controller) {
+      modelsAbort = null
+      if (!unmounted) fetchingModels.value = false
+    }
   }
 }
 
@@ -258,13 +286,16 @@ async function clearApiKey() {
       model: form.model.trim() || 'gpt-4o',
       timeout_seconds: timeout,
     })
+    if (unmounted) return
     hasSavedKey.value = updated.has_api_key
     form.apiKey = ''
     useToastStore().push('info', '已清空 API Key', '已从本地数据库中清除保存的密钥')
   } catch (error) {
-    useToastStore().push('danger', '清空密钥失败', describeError(error))
+    if (!unmounted) {
+      useToastStore().push('danger', '清空密钥失败', describeError(error))
+    }
   } finally {
-    saving.value = false
+    if (!unmounted) saving.value = false
   }
 }
 
@@ -293,19 +324,30 @@ async function saveSettings() {
       generation_model: override,
       timeout_seconds: timeout,
     })
+    if (unmounted) return
     hasSavedKey.value = updated.has_api_key
     hasSavedGenerationModel.value = !!updated.generation_model
     form.apiKey = '' // 提交后清空输入框，显示已保存状态
     useToastStore().push('success', '设置已保存', '配置已持久化至本地 SQLite 数据库')
   } catch (error) {
-    useToastStore().push('danger', '保存失败', describeError(error))
+    if (!unmounted) {
+      useToastStore().push('danger', '保存失败', describeError(error))
+    }
   } finally {
-    saving.value = false
+    if (!unmounted) saving.value = false
   }
 }
 
 onMounted(() => {
   loadSettings()
+})
+
+onBeforeUnmount(() => {
+  unmounted = true
+  pingAbort?.abort()
+  pingAbort = null
+  modelsAbort?.abort()
+  modelsAbort = null
 })
 </script>
 
@@ -528,8 +570,6 @@ onMounted(() => {
 </template>
 
 <style scoped>
-@import './settingsCard.css';
-
 .url-leading-icon {
   display: inline-flex;
   align-items: center;

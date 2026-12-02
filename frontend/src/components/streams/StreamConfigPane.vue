@@ -157,7 +157,7 @@ const emit = defineEmits<{
       </summary>
       <div class="section-body">
         <div class="header-list">
-          <div v-for="(row, index) in headerRows" :key="index" class="header-row">
+          <div v-for="(row, index) in headerRows" :key="row.id ?? index" class="header-row">
             <input
               :value="row.name"
               class="input mono"

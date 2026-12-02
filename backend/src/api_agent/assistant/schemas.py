@@ -13,6 +13,9 @@ from api_agent.tasks.chat import MAX_CURRENT_TEST_BYTES, ReviewMessage
 
 MAX_ASSISTANT_MESSAGES = 20
 MAX_ASSISTANT_SETTINGS_BYTES = 65_536
+MAX_ASSISTANT_BASE_CATALOG_BYTES = 524_288
+MAX_MIGRATE_MESSAGE_BLOCKS = 50
+MAX_MIGRATE_MESSAGE_BLOCKS_BYTES = 131_072
 
 
 class AssistantRunStartRequest(ApiInput):
@@ -38,6 +41,13 @@ class AssistantRunStartRequest(ApiInput):
             return None
         return value
 
+    @field_validator("ephemeral_api_key")
+    @classmethod
+    def _safe_ephemeral_api_key(cls, value: str | None) -> str | None:
+        if value is not None and any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("ephemeral_api_key contains control characters")
+        return value
+
     @field_validator("current_test")
     @classmethod
     def _bounded_current_test(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -57,6 +67,17 @@ class AssistantRunStartRequest(ApiInput):
         encoded = json.dumps(value, ensure_ascii=False)
         if len(encoded.encode("utf-8")) > MAX_ASSISTANT_SETTINGS_BYTES:
             raise ValueError("settings payload exceeds 64 KiB limit")
+        return value
+
+    @field_validator("base_catalog")
+    @classmethod
+    def _bounded_base_catalog(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        """限制前端随请求提交的临时目录快照大小（上限 512 KiB）。"""
+        if value is None:
+            return None
+        encoded = json.dumps(value, ensure_ascii=False)
+        if len(encoded.encode("utf-8")) > MAX_ASSISTANT_BASE_CATALOG_BYTES:
+            raise ValueError("base_catalog payload exceeds 512 KiB limit")
         return value
 
 
@@ -131,8 +152,19 @@ class AssistantThreadMigrateMessage(ApiInput):
 
     role: Literal["user", "assistant"]
     content: str = Field(default="", max_length=64_000)
-    blocks: list[dict[str, Any]] = Field(default_factory=list)
+    blocks: list[dict[str, Any]] = Field(
+        default_factory=list, max_length=MAX_MIGRATE_MESSAGE_BLOCKS
+    )
     run_id: str | None = Field(default=None, max_length=64)
+
+    @field_validator("blocks")
+    @classmethod
+    def _bounded_blocks(cls, value: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if value:
+            encoded = json.dumps(value, ensure_ascii=False)
+            if len(encoded.encode("utf-8")) > MAX_MIGRATE_MESSAGE_BLOCKS_BYTES:
+                raise ValueError("blocks payload exceeds 128 KiB limit")
+        return value
 
 
 class AssistantThreadMigrateRequest(ApiInput):

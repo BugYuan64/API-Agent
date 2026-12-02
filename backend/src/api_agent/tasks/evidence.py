@@ -2,6 +2,7 @@
 
 import json
 
+from api_agent.infrastructure.live import reject_non_finite_json
 from api_agent.infrastructure.privacy import Context
 
 
@@ -14,7 +15,7 @@ class TaskEvidence:
         if not isinstance(value, str):
             return value
         try:
-            parsed = json.loads(value)
+            parsed = json.loads(value, parse_constant=reject_non_finite_json)
         except (ValueError, RecursionError):
             return Context().text(value)
         if not isinstance(parsed, (dict, list)):

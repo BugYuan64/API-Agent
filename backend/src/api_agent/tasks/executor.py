@@ -82,7 +82,12 @@ def evaluate(check, evidence, *, expected_override=None, has_override=False):
         present = actual is not None
     elif check.kind == "json_equals":
         try:
-            present, actual = resolve(json.loads(response.get("body") or ""), check.pointer)
+            from api_agent.infrastructure.live import reject_non_finite_json
+
+            present, actual = resolve(
+                json.loads(response.get("body") or "", parse_constant=reject_non_finite_json),
+                check.pointer,
+            )
         except (ValueError, TypeError):
             present = False
     elif check.kind == "event_count":
@@ -256,7 +261,11 @@ class CaseExecutor:
             has_json = False
             if isinstance(raw_response_body, str) and raw_response_body:
                 try:
-                    parsed_json = json.loads(raw_response_body)
+                    from api_agent.infrastructure.live import reject_non_finite_json
+
+                    parsed_json = json.loads(
+                        raw_response_body, parse_constant=reject_non_finite_json
+                    )
                     has_json = True
                 except ValueError:
                     pass

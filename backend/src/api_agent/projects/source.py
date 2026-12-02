@@ -134,12 +134,21 @@ def _literal_credentials(text: str) -> set[str]:
     }
 
 
+_XML_CREDENTIAL_RE = re.compile(r"<(?P<key>[A-Za-z_][\w.-]*)>(?P<value>[^<>]+)</(?P=key)>")
+_PEM_PRIVATE_KEY_RE = re.compile(
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+    flags=re.S,
+)
+_NON_NEWLINE_RE = re.compile(r"[^\r\n]+")
+
+
 def sanitize_source(
     text: str,
     secrets=(),
     *,
     path: str | None = None,
     literal_secrets=(),
+    scan_literals: bool = True,
 ) -> str:
     """Redact literal credentials while preserving declarations, expressions and line numbers.
 
@@ -147,7 +156,11 @@ def sanitize_source(
     discovered in source are replaced only as quoted literals, so ``password = "str"``
     cannot erase unrelated ``str`` type annotations across the project.
     """
-    literals = _literal_credentials(text) | set(literal_secrets)
+    literals = (
+        (_literal_credentials(text) | set(literal_secrets))
+        if scan_literals
+        else set(literal_secrets)
+    )
 
     def redact_assignment(match):
         """Keep the original credential key, assignment syntax and quoting style."""
@@ -157,13 +170,14 @@ def sanitize_source(
         return match["key"] + match["closing"] + match["assignment"] + quote + REDACTED + quote
 
     text = ASSIGNED_LITERAL.sub(redact_assignment, text)
-    text = re.sub(
-        STRING_LITERAL,
-        lambda match: (
-            match[0][0] + REDACTED + match[0][-1] if match[0][1:-1] in literals else match[0]
-        ),
-        text,
-    )
+    if literals:
+        text = re.sub(
+            STRING_LITERAL,
+            lambda match: (
+                match[0][0] + REDACTED + match[0][-1] if match[0][1:-1] in literals else match[0]
+            ),
+            text,
+        )
     if path and PurePosixPath(path).suffix.lower() in {
         ".yaml",
         ".yml",
@@ -192,7 +206,7 @@ def sanitize_source(
             indentation = len(line) - len(line.lstrip(" \t"))
             if secret_indent is not None and line.strip():
                 if indentation > secret_indent:
-                    lines[index] = re.sub(r"[^\r\n]+", REDACTED, line[indentation:])
+                    lines[index] = _NON_NEWLINE_RE.sub(REDACTED, line[indentation:])
                     lines[index] = line[:indentation] + lines[index]
                     continue
                 secret_indent = None
@@ -204,31 +218,30 @@ def sanitize_source(
             ):
                 secret_indent = indentation
         text = "".join(lines)
-    text = re.sub(
-        r"<(?P<key>[A-Za-z_][\w.-]*)>(?P<value>[^<>]+)</(?P=key)>",
-        lambda match: (
-            (
-                f"<{match['key']}>"
-                + re.sub(r"[^\r\n]+", REDACTED, match["value"])
-                + f"</{match['key']}>"
-            )
-            if is_sensitive_key(match["key"])
-            else match[0]
-        ),
-        text,
-    )
+    if "<" in text and "</" in text:
+        text = _XML_CREDENTIAL_RE.sub(
+            lambda match: (
+                (
+                    f"<{match['key']}>"
+                    + _NON_NEWLINE_RE.sub(REDACTED, match["value"])
+                    + f"</{match['key']}>"
+                )
+                if is_sensitive_key(match["key"])
+                else match[0]
+            ),
+            text,
+        )
     # PEM bodies may contain newlines. Replacing each non-newline span preserves evidence lines.
-    text = re.sub(
-        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
-        lambda match: re.sub(r"[^\r\n]+", REDACTED, match[0]),
-        text,
-        flags=re.S,
-    )
+    if "PRIVATE KEY" in text:
+        text = _PEM_PRIVATE_KEY_RE.sub(
+            lambda match: _NON_NEWLINE_RE.sub(REDACTED, match[0]),
+            text,
+        )
     for secret in sorted((item for item in secrets if item), key=len, reverse=True):
         text = text.replace(secret, REDACTED)
     if "@" in text and "://" in text:
         text = URL_CREDENTIAL.sub(lambda match: f"{match[1]}{REDACTED}@", text)
-    text = BEARER_CREDENTIAL.sub(f"Bearer {REDACTED}", text)
+    text = BEARER_CREDENTIAL.sub(lambda match: f"{match[1]} {REDACTED}", text)
     if "sk-" in text:
         text = KEY.sub(REDACTED, text)
     if "eyJ" in text:
@@ -387,6 +400,7 @@ def _finish(snapshot: SourceSnapshot) -> SourceSnapshot:
             source.content,
             path=source.path,
             literal_secrets=literals,
+            scan_literals=False,
         )
         source.sha256 = hashlib.sha256(source.content.encode("utf-8")).hexdigest()
     for endpoint in snapshot.endpoints:

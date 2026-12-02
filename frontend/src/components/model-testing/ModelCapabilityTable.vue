@@ -455,8 +455,6 @@ const emit = defineEmits<{
 </template>
 
 <style scoped>
-@import './modelTestingShared.css';
-
 /* 矩阵表格与多维筛选 */
 .matrix-card {
   display: flex;

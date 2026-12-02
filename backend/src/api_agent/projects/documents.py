@@ -80,9 +80,28 @@ def source_batches(files: list[dict], size: int = BATCH_CHARS) -> list[list[dict
     return batches
 
 
-def related_sources(batch: list[dict], files: list[dict]) -> tuple[list[dict], bool]:
+_IDENT_RE = re.compile(r"\b[A-Za-z_]\w*\b")
+_DEFINITION_RE = re.compile(r"\b(?:class|interface|record|struct|type)\s+(\w+)")
+
+
+def build_source_definition_index(files: list[dict]) -> dict[str, tuple[str, frozenset[str]]]:
+    """预计算源码快照每个文件的词干与类型定义集合，避免多批次分析时 O(B × F) 重复全仓正则扫描。"""
+    index: dict[str, tuple[str, frozenset[str]]] = {}
+    for source in files:
+        stem = source["path"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
+        definitions = frozenset(_DEFINITION_RE.findall(source["content"]))
+        index[source["path"]] = (stem, definitions)
+    return index
+
+
+def related_sources(
+    batch: list[dict],
+    files: list[dict],
+    *,
+    definition_index: dict[str, tuple[str, frozenset[str]]] | None = None,
+) -> tuple[list[dict], bool]:
     """补充批次引用的类型或模块定义；超出上下文预算时明确报告关联信息不全。"""
-    names = set(re.findall(r"\b[A-Za-z_]\w*\b", "\n".join(x["content"] for x in batch)))
+    names = set(_IDENT_RE.findall("\n".join(x["content"] for x in batch)))
     included = {item["path"] for item in batch}
     context = []
     remaining = CONTEXT_CHARS
@@ -90,10 +109,11 @@ def related_sources(batch: list[dict], files: list[dict]) -> tuple[list[dict], b
     for source in files:
         if source["path"] in included:
             continue
-        stem = source["path"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
-        definitions = set(
-            re.findall(r"\b(?:class|interface|record|struct|type)\s+(\w+)", source["content"])
-        )
+        if definition_index is not None and source["path"] in definition_index:
+            stem, definitions = definition_index[source["path"]]
+        else:
+            stem = source["path"].rsplit("/", 1)[-1].rsplit(".", 1)[0]
+            definitions = frozenset(_DEFINITION_RE.findall(source["content"]))
         if stem not in names and not definitions & names:
             continue
         if len(source["content"]) > remaining:
@@ -259,9 +279,12 @@ class DocumentManager:
         try:
             record["status"] = "running"
             save()
+            definition_index = build_source_definition_index(source["files"])
             for batch in batches:
                 current_paths = {item["path"] for item in batch}
-                context, omitted = related_sources(batch, source["files"])
+                context, omitted = related_sources(
+                    batch, source["files"], definition_index=definition_index
+                )
                 allowed_paths = current_paths | {item["path"] for item in context}
                 known = [x for x in source["endpoints"] if x["file"] in current_paths]
 

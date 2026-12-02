@@ -1,12 +1,12 @@
-/* 大模型测试工作台子组件共用的面板、徽标、模态芯片与 SVG 探测等待动画样式。 */
-.panel {
+/* 大模型测试工作台子组件共用的面板、徽标、模态芯片与 SVG 探测等待动画样式（由 ModelTestingView 单次引入，避免四份 scoped CSS 重复打包）。 */
+:where(.model-testing) .panel {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-sm);
 }
 
-.badge {
+:where(.model-testing) .badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
@@ -18,30 +18,30 @@
   white-space: nowrap;
 }
 
-.badge-success { background: var(--success-soft); border-color: var(--success-border); color: var(--success); }
-.badge-accent { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
-.badge-info { background: var(--info-soft); border-color: var(--info-border); color: var(--info); }
-.badge-warning { background: var(--warning-soft); border-color: var(--warning-border); color: var(--warning); }
-.badge-danger { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
-.badge-neutral { background: var(--bg-subtle); border-color: var(--border-subtle); color: var(--text-tertiary); }
+:where(.model-testing) .badge-success { background: var(--success-soft); border-color: var(--success-border); color: var(--success); }
+:where(.model-testing) .badge-accent { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
+:where(.model-testing) .badge-info { background: var(--info-soft); border-color: var(--info-border); color: var(--info); }
+:where(.model-testing) .badge-warning { background: var(--warning-soft); border-color: var(--warning-border); color: var(--warning); }
+:where(.model-testing) .badge-danger { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
+:where(.model-testing) .badge-neutral { background: var(--bg-subtle); border-color: var(--border-subtle); color: var(--text-tertiary); }
 
-.badge-waiting {
+:where(.model-testing) .badge-waiting {
   gap: 5px;
 }
 
-.badge-probing {
+:where(.model-testing) .badge-probing {
   background: var(--accent-soft);
   border-color: var(--accent-border);
   color: var(--accent);
 }
 
-.badge-queued {
+:where(.model-testing) .badge-queued {
   background: var(--info-soft);
   border-color: var(--info-border);
   color: var(--info);
 }
 
-.mod-chip {
+:where(.model-testing) .mod-chip {
   display: inline-flex;
   align-items: center;
   padding: 1px 6px;
@@ -52,55 +52,55 @@
   white-space: nowrap;
 }
 
-.mod-probed {
+:where(.model-testing) .mod-probed {
   background: var(--success-soft);
   border-color: var(--success-border);
   color: var(--success);
 }
 
-.mod-meta {
+:where(.model-testing) .mod-meta {
   background: var(--info-soft);
   border-color: var(--info-border);
   color: var(--info);
 }
 
-.mod-inferred {
+:where(.model-testing) .mod-inferred {
   background: var(--bg-subtle);
   border: 1px dashed var(--border-strong);
   color: var(--text-secondary);
 }
 
-.mod-unsupported {
+:where(.model-testing) .mod-unsupported {
   background: var(--danger-soft);
   border-color: var(--danger-border);
   color: var(--danger);
   text-decoration: line-through;
 }
 
-.mod-neutral {
+:where(.model-testing) .mod-neutral {
   background: var(--bg-subtle);
   color: var(--text-tertiary);
 }
 
-.btn-loading {
+:where(.model-testing) .btn-loading {
   position: relative;
   border-color: var(--accent-border);
   background: color-mix(in srgb, var(--accent-soft) 72%, var(--bg-surface));
   color: var(--accent);
 }
 
-.btn-loading:disabled {
+:where(.model-testing) .btn-loading:disabled {
   opacity: 0.94;
   cursor: progress;
 }
 
-.btn-accent.btn-loading {
+:where(.model-testing) .btn-accent.btn-loading {
   background: var(--accent);
   color: var(--text-on-accent);
 }
 
 /* 动态 SVG 转圈等待动画 */
-.probe-spinner {
+:where(.model-testing) .probe-spinner {
   width: 14px;
   height: 14px;
   flex: none;
@@ -108,23 +108,23 @@
   animation: spin 0.95s linear infinite;
 }
 
-.probe-spinner-sm {
+:where(.model-testing) .probe-spinner-sm {
   width: 12px;
   height: 12px;
 }
 
-.probe-spinner-queued {
+:where(.model-testing) .probe-spinner-queued {
   animation-duration: 1.55s;
   opacity: 0.85;
 }
 
-.probe-spinner-track {
+:where(.model-testing) .probe-spinner-track {
   stroke: currentColor;
   stroke-width: 2.2;
   opacity: 0.22;
 }
 
-.probe-spinner-arc {
+:where(.model-testing) .probe-spinner-arc {
   stroke: currentColor;
   stroke-width: 2.3;
   stroke-linecap: round;
@@ -155,15 +155,15 @@
 
 /* 保留模型测试等待时的 SVG 转圈动画，确保系统减少动效设置下仍有清晰进度反馈 */
 @media (prefers-reduced-motion: reduce) {
-  .probe-spinner {
+  :where(.model-testing) .probe-spinner {
     animation-duration: 0.95s !important;
     animation-iteration-count: infinite !important;
   }
-  .probe-spinner-queued {
+  :where(.model-testing) .probe-spinner-queued {
     animation-duration: 1.55s !important;
     animation-iteration-count: infinite !important;
   }
-  .probe-spinner-arc {
+  :where(.model-testing) .probe-spinner-arc {
     animation-duration: 1.35s !important;
     animation-iteration-count: infinite !important;
   }

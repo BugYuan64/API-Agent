@@ -24,7 +24,7 @@ def same_origin(first: str | None, second: str | None) -> bool:
 
     def origin(value):
         """把合法地址规范为协议、主机和有效端口元组；无法安全解释时返回 None。"""
-        if not value or any(char.isspace() or ord(char) < 32 for char in value):
+        if not value or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
             return None
         try:
             parsed = urlsplit(value)

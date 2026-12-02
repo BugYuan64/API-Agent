@@ -4,6 +4,7 @@
 校验历史可用性及错误码映射，业务校验和闭环执行交给服务与运行时。
 """
 
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -178,7 +179,8 @@ async def start_run(payload: AgentRunRequest, request: Request, response: Respon
 async def get_run(run_id: str, request: Request):
     """按 ID 返回持久化运行记录；ID 非法或文件不存在返回 404。"""
     try:
-        return result_fields(request.app.state.agents.store.read(run_id))
+        record = await asyncio.to_thread(request.app.state.agents.store.read, run_id)
+        return result_fields(record)
     except (ValueError, FileNotFoundError):
         raise not_found("Agent run") from None
 
@@ -196,10 +198,17 @@ async def cancel_run(run_id: str, request: Request):
 async def get_report(run_id: str, request: Request):
     """按 ID 返回 Markdown 纯文本报告；ID 非法或不存在返回 404。"""
     try:
-        report = request.app.state.agents.store.report(run_id)
+        report = await asyncio.to_thread(request.app.state.agents.store.report, run_id)
     except (ValueError, FileNotFoundError):
         raise not_found("Agent run") from None
-    return PlainTextResponse(report, media_type="text/markdown")
+    return PlainTextResponse(
+        report,
+        media_type="text/markdown",
+        headers={
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @router.delete("/runs/{run_id}", status_code=204)
@@ -214,10 +223,10 @@ async def delete_run(run_id: str, request: Request):
     agents = request.app.state.agents
     store = agents.store
     try:
-        record = store.read(run_id)
+        record = await asyncio.to_thread(store.read, run_id)
     except (ValueError, FileNotFoundError):
         raise not_found("Agent run") from None
     if run_id in agents.tasks or record.get("status") in {"queued", "running"}:
         raise ApiError(409, "agent_run_active", "Cancel the run before deleting it")
-    if not store.delete(run_id):
+    if not await asyncio.to_thread(store.delete, run_id):
         raise not_found("Agent run")

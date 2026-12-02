@@ -89,7 +89,7 @@ def parse_target(value: str, schemes: frozenset[str] = HTTP_SCHEMES) -> SplitRes
         raise TargetError("target_credentials_not_allowed")
     if parsed.fragment or port == 0:
         raise TargetError("target_url_invalid")
-    if any(char.isspace() or ord(char) < 32 for char in value):
+    if any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value):
         raise TargetError("target_url_invalid")
     if parsed.path and not parsed.path.startswith("/"):
         raise TargetError("target_url_invalid")
@@ -97,15 +97,19 @@ def parse_target(value: str, schemes: frozenset[str] = HTTP_SCHEMES) -> SplitRes
 
 
 def target_origin(parsed: SplitResult) -> str:
-    """按规范重建 origin 字符串（IPv6 加方括号、域名小写、仅在有端口时拼端口）。
+    """按规范重建 origin 字符串（IPv6 加方括号、域名小写、省略协议默认端口）。
 
     实现：``ws``/``wss`` 是长连接专用协议，但允许列表里存的是 http(s)，
-    因此这里保留原协议小写重建，由 ``policy_origin`` 负责映射后再比对。
+    因此这里保留原协议小写重建，由 ``policy_origin`` 负责映射后再比对；
+    显式写出的默认端口（http/ws 的 80、https/wss 的 443）按 RFC 规范省略，
+    避免 ``https://api.example.com:443`` 与 ``https://api.example.com`` 失配。
     """
+    scheme = parsed.scheme.lower()
     literal = format_host_literal(parsed.hostname or "")
-    return f"{parsed.scheme.lower()}://{literal}" + (
-        f":{parsed.port}" if parsed.port is not None else ""
-    )
+    default_port = 443 if scheme in {"https", "wss"} else 80
+    port = parsed.port
+    port_suffix = f":{port}" if port is not None and port != default_port else ""
+    return f"{scheme}://{literal}{port_suffix}"
 
 
 def policy_origin(origin: str) -> str:

@@ -254,6 +254,38 @@ def normalize_report(
         context = Context(secret_pool)
         if has_parsed_json:
             context.learn(parsed_json)
+        if capture and not raw_capture.omitted:
+            # 即时响应保留目标自身返回体（落库边界由 sanitize_execution 统一脱敏），
+            # 但对所有已登记的请求侧 auth_ref 环境变量与提取秘密做精确回显抹除。
+            ordered_secrets = tuple(
+                sorted(
+                    {s for s in secret_pool if isinstance(s, str) and len(s) >= 4},
+                    key=len,
+                    reverse=True,
+                )
+            )
+            if ordered_secrets:
+                safe_body = raw_capture.body
+                if isinstance(safe_body, str):
+                    for secret in ordered_secrets:
+                        safe_body = safe_body.replace(secret, REDACTED)
+                safe_headers = {}
+                for name, values in raw_capture.headers.items():
+                    cleaned_vals = []
+                    for header_val in values:
+                        val = header_val
+                        for secret in ordered_secrets:
+                            val = val.replace(secret, REDACTED)
+                        cleaned_vals.append(val)
+                    safe_headers[name] = cleaned_vals
+                item.response = ResponseCapture(
+                    status_text=raw_capture.status_text,
+                    headers=safe_headers,
+                    body=safe_body,
+                    body_bytes=raw_capture.body_bytes,
+                    body_truncated=raw_capture.body_truncated,
+                    omitted=False,
+                )
 
         valid = True
         item.assertions = []

@@ -187,6 +187,8 @@ class ModelTestManager:
                 api_key=payload.api_key,
                 use_saved_key=payload.use_saved_key,
             )
+            # 读取完 LLM 设置后立即释放读事务，避免与下方 create_run 的写连接竞争。
+            await session.rollback()
             resolved_protocol = detect_protocol(resolved_base_url, payload.protocol)
             source = payload.source
             badge = (
@@ -409,8 +411,11 @@ class ModelTestManager:
                     completed_rounds=done_rounds,
                     total_rounds=state.total_rounds,
                 )
+                summary_json = state.secret_ctx.clean(summary_json)
+                summary_text = state.secret_ctx.text(summary_text)
                 live.record["models_snapshot"] = snapshot_dicts
-                live.record["sub_cases"] = copy.deepcopy(state.sub_cases)
+                # sub_case_dict 创建时已完成一次性脱敏且不再修改，浅拷贝列表即可隔离并发读。
+                live.record["sub_cases"] = list(state.sub_cases)
                 live.record["sub_case_count"] = len(state.sub_cases)
                 live.record["summary"] = summary_json
                 live.record["summary_text"] = summary_text
@@ -422,7 +427,7 @@ class ModelTestManager:
                     sub_cases_json=state.sub_cases,
                     summary_json=summary_json,
                     summary_text=summary_text,
-                    extra_secrets=state.extra_secrets,
+                    pre_scrubbed=True,
                 )
                 live.notify()
 
@@ -495,8 +500,10 @@ class ModelTestManager:
             completed_rounds=state.completed_rounds,
             total_rounds=state.total_rounds,
         )
+        summary_json = state.secret_ctx.clean(summary_json)
+        summary_text = state.secret_ctx.text(summary_text)
         live.record["completed_rounds"] = state.completed_rounds
-        live.record["rounds"] = copy.deepcopy(state.rounds_summary)
+        live.record["rounds"] = list(state.rounds_summary)
         live.record["summary"] = summary_json
         live.record["summary_text"] = summary_text
         await self.repo.update_progress(
@@ -507,7 +514,7 @@ class ModelTestManager:
             sub_cases_json=state.sub_cases,
             summary_json=summary_json,
             summary_text=summary_text,
-            extra_secrets=state.extra_secrets,
+            pre_scrubbed=True,
         )
         live.notify()
 

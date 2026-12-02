@@ -11,13 +11,20 @@ import { computed, ref } from 'vue'
 
 /** 请求头编辑行；空名称保留为输入占位，提交折叠时忽略，同名头按后行覆盖。 */
 export interface HeaderRow {
+  id?: number
   name: string
   value: string
 }
 
+let nextHeaderRowId = 1
+
+function stampRow(row: HeaderRow): HeaderRow {
+  return { id: row.id ?? nextHeaderRowId++, name: row.name, value: row.value }
+}
+
 /** 复制初始头行并返回响应式行列表、有效头对象、计数和编辑操作；不持有调用方原数组，不验证 HTTP 头合法性。 */
 export function useHeaderRows(initial: HeaderRow[] = [{ name: '', value: '' }]) {
-  const rows = ref<HeaderRow[]>(initial.map((row) => ({ ...row })))
+  const rows = ref<HeaderRow[]>(initial.map(stampRow))
 
   /** 折叠成请求头对象：忽略空名行，后出现的同名行覆盖前面的。 */
   const headers = computed<Record<string, string>>(() =>
@@ -34,7 +41,7 @@ export function useHeaderRows(initial: HeaderRow[] = [{ name: '', value: '' }]) 
 
   /** 追加一条空白可编辑头行；有效头计数仍忽略空名。 */
   function add(): void {
-    rows.value.push({ name: '', value: '' })
+    rows.value.push({ id: nextHeaderRowId++, name: '', value: '' })
   }
 
   /** 按数组索引删除头行；删空后补一条空行以保留输入入口，索引语义沿用 splice。 */
@@ -46,7 +53,7 @@ export function useHeaderRows(initial: HeaderRow[] = [{ name: '', value: '' }]) 
 
   /** 用输入行的浅副本替换当前编辑内容；省略参数时恢复一条空行，不修改调用方的原数组。 */
   function reset(next: HeaderRow[] = [{ name: '', value: '' }]): void {
-    rows.value = next.map((row) => ({ ...row }))
+    rows.value = next.map(stampRow)
   }
 
   return { rows, headers, count, add, remove, reset }

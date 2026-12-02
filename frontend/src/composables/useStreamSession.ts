@@ -67,7 +67,7 @@ export interface UseStreamSessionReturn extends StreamSessionBridge {
   filteredEvents: ComputedRef<StreamEvent[]>
   collapsedSet: ComputedRef<Set<number>>
   allFilteredCollapsed: ComputedRef<boolean>
-  timelineExportText: ComputedRef<string>
+  timelineExportText: () => string
   statusTone: ComputedRef<StreamStatusTone>
   statusLabel: ComputedRef<string>
   showSuitePanel: ComputedRef<boolean>
@@ -186,8 +186,10 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
     () => filteredEvents.value.length > 0 && filteredEvents.value.every((item) => isEventCollapsed(item.sequence)),
   )
 
-  /** 缓存完整时间线导出文本，避免工具栏在每次无关重渲染时全量拼接事件数组。 */
-  const timelineExportText = computed(() => formatTimelineExport(events.value))
+  /** 仅在点击「导出时间线」时按需拼接导出文本，避免高频事件帧期间重复 O(N) 字符串拼接。 */
+  function timelineExportText(): string {
+    return formatTimelineExport(events.value)
+  }
 
   /** 批量折叠或展开当前筛选结果中的所有收发条目。 */
   function toggleAllEvents(): void {
@@ -684,6 +686,12 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
 
   /** 重新挂载到正在后台运行的手动 WebSocket 会话，恢复参数、补齐事件并续接长轮询。 */
   async function reattachManualSession(target: ActiveStreamItem, generation: number): Promise<void> {
+    if (historyReplay.isReadOnlyReplay.value) {
+      activeSessionId.value = target.id
+      workbenchRuns?.setActiveRun('websocket', target.id)
+      syncToStore()
+      return
+    }
     const sameSession = session.value?.id === target.id
     activeSessionId.value = target.id
     activeSuiteId.value = null
@@ -698,7 +706,7 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
       cursor.value = 0
       try {
         const inputs = await readStreamInputs(target.id)
-        if (unmounted || generation !== workspaceGeneration) return
+        if (unmounted || generation !== workspaceGeneration || historyReplay.isReadOnlyReplay.value) return
         historyReplay.applyReplayInputs(inputs)
       } catch {
         // 无法读取保存输入时保留地址并继续重连实时事件流。
@@ -711,7 +719,7 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
       let guard = 0
       while (hasMore && guard < 20) {
         const page = await readStream(target.id, cursor.value, 0)
-        if (unmounted || generation !== workspaceGeneration) return
+        if (unmounted || generation !== workspaceGeneration || historyReplay.isReadOnlyReplay.value) return
         session.value = page.session
         if (page.events.length) {
           events.value.push(...page.events)
@@ -722,7 +730,7 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
         if (!page.events.length) break
       }
     } catch {
-      if (unmounted || generation !== workspaceGeneration) return
+      if (unmounted || generation !== workspaceGeneration || historyReplay.isReadOnlyReplay.value) return
     }
 
     if (session.value && !session.value.finished) {

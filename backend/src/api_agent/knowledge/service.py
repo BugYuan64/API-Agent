@@ -166,10 +166,11 @@ class KnowledgeBaseService:
         if config.get("use_llm_endpoint", True):
             effective_url = fallback_url or custom_url
             if fallback_url:
-                # 仅当 custom_key 所属地址与生效地址同源（或未单独指定异源 custom_url）时才复用，
-                # 防止跨源泄露密钥。
+                # 仅当 custom_key 绑定源（custom_url 或 key_origin）与当前地址同源时才复用，
+                # 防止修改全局 LLM Base URL 后把旧 Embedding 密钥静默发往异源。
+                bound_origin = custom_url or _normalize_endpoint(config.get("key_origin"))
                 allow_custom_key = custom_key and (
-                    not custom_url or same_origin(custom_url, fallback_url)
+                    not bound_origin or same_origin(bound_origin, fallback_url)
                 )
                 effective_key = custom_key if allow_custom_key else fallback_key
             else:
@@ -281,21 +282,30 @@ class KnowledgeBaseService:
         current = self.store.read_config()
         next_url = _normalize_endpoint(payload.base_url)
 
+        fallback_url = _normalize_endpoint(llm_fallback.get("base_url") if llm_fallback else None)
         if payload.api_key is not None:
             next_key = payload.api_key.strip() or None
+            next_key_origin = (
+                ((fallback_url or next_url) if payload.use_llm_endpoint else next_url)
+                if next_key
+                else None
+            )
         else:
             # 只要自定义 base_url 跨源变更，一律清除旧密钥，防止后续切回自定义端点时误发往异源。
             current_url = _normalize_endpoint(current.get("base_url"))
             if current_url == next_url or same_origin(current_url, next_url):
                 next_key = current.get("api_key")
+                next_key_origin = current.get("key_origin") if next_key else None
             else:
                 next_key = None
+                next_key_origin = None
 
         updated = {
             "enabled": payload.enabled,
             "use_llm_endpoint": payload.use_llm_endpoint,
             "base_url": next_url,
             "api_key": next_key,
+            "key_origin": next_key_origin,
             "model": payload.model.strip(),
             "dimensions": payload.dimensions,
             "top_k": payload.top_k,
@@ -358,6 +368,13 @@ class KnowledgeBaseService:
                         "embedding_response_error",
                         f"向量模型接口返回 HTTP {response.status_code}，"
                         "请确认模型名与端点支持 /embeddings",
+                        status_code=502,
+                    )
+                raw_bytes = getattr(response, "content", None)
+                if isinstance(raw_bytes, (bytes, bytearray)) and len(raw_bytes) > 8 * 1024 * 1024:
+                    raise KnowledgeError(
+                        "embedding_invalid_response",
+                        "向量模型接口返回体积超出上限（8 MiB）",
                         status_code=502,
                     )
                 try:
