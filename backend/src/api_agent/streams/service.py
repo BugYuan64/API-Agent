@@ -4,6 +4,7 @@ import asyncio
 import base64
 from typing import Any
 
+import anyio
 import httpx
 
 from api_agent.infrastructure.orm import as_utc, new_id, utc_now
@@ -344,11 +345,11 @@ class StreamManager:
         stream = self.find(session_id)
         if stream is None:
             return None, [], False
+        wait_event = stream.notifier.snapshot()
         events = [event for event in stream.events if event.sequence > after]
         if not events and not stream.finished and wait_ms > 0:
-            stream.notify.clear()
             try:
-                await asyncio.wait_for(stream.notify.wait(), timeout=wait_ms / 1000)
+                await asyncio.wait_for(wait_event.wait(), timeout=wait_ms / 1000)
             except TimeoutError:
                 pass
             events = [event for event in stream.events if event.sequence > after]
@@ -396,8 +397,11 @@ class StreamManager:
             if limit is not None:
                 limit.cancel()
             stream.websocket = None
-            stream.notify.set()
-            await self._flush(stream, final=True)
+            stream.signal_change()
+            with anyio.CancelScope(shield=True):
+                if stream.close_task is not None and not stream.close_task.done():
+                    await asyncio.gather(stream.close_task, return_exceptions=True)
+                await self._flush(stream, final=True)
             self._retire_stream(stream)
 
     def _retire_stream(self, stream: ActiveStream) -> None:
@@ -505,9 +509,12 @@ class StreamManager:
                     if stream.finished:
                         return
                     if isinstance(message, bytes):
+                        # 仅对预览所需前缀做 base64 编码（49155 字节 → 65540 字符 > 64KiB），
+                        # 保留准确的 truncated 标志同时避免 8MiB 二进制帧产生 10.7MiB 临时字符串。
+                        preview_raw = message[:49155]
                         stream.append(
                             "binary",
-                            base64.b64encode(message).decode("ascii"),
+                            base64.b64encode(preview_raw).decode("ascii"),
                             raw_bytes=len(message),
                         )
                     else:
@@ -540,6 +547,8 @@ class StreamManager:
         finally:
             if stream.send_task is not None and not stream.send_task.done():
                 stream.send_task.cancel()
+                with anyio.CancelScope(shield=True):
+                    await asyncio.gather(stream.send_task, return_exceptions=True)
             try:
                 await connection.close()
             except Exception:  # noqa: BLE001 - 关闭阶段的异常不影响证据
@@ -555,6 +564,14 @@ class StreamManager:
         否则时间线会多出一条「Send failed: received 1000」噪声，掩盖真正的关闭原因。
         只有非关闭类的发送异常才记录。
         """
+
+        async def _record_send_error() -> None:
+            async with stream.event_lock:
+                if stream.finished:
+                    return
+                stream.append("error", "Send failed")
+            await self._flush(stream)
+
         try:
             for index, message in enumerate(payload.send):
                 if index and payload.send_interval_ms:
@@ -574,12 +591,12 @@ class StreamManager:
                         "stream_event_limit",
                     }:
                         return
-                    stream.append("error", f"Send failed: {str(error)[:200]}")
+                    await _record_send_error()
                     return
         except asyncio.CancelledError:
             raise
-        except Exception as error:  # noqa: BLE001 - 其余异常只记录，不掩盖读循环
-            stream.append("error", f"Send failed: {str(error)[:200]}")
+        except Exception:  # noqa: BLE001 - 其余异常只记录安全摘要，不掩盖读循环
+            await _record_send_error()
 
     def _limits_hit(self, stream: ActiveStream, payload: StreamStart) -> bool:
         """判断是否触发事件数或字节数上限。
@@ -595,10 +612,9 @@ class StreamManager:
     def _notify_status(self, stream: ActiveStream) -> None:
         """唤醒轮询等待者（状态变化时无需等待超时即可返回）。
 
-        实现：直接置位 ``notify``；等待方在 ``read`` 中先 clear 再 wait，
-        因此不会丢失这次信号。
+        实现：通过事件替换广播，避免多个并发长轮询读协程之间发生 clear 竞态。
         """
-        stream.notify.set()
+        stream.signal_change()
 
     def _close_connection_soon(self, stream: ActiveStream, connection) -> None:
         """在不阻塞调用方的前提下发起关闭。
@@ -616,8 +632,8 @@ class StreamManager:
             except (TimeoutError, asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
 
-        task = asyncio.create_task(close(), name=f"stream-close-{stream.id[:8]}")
-        stream.send_task = stream.send_task or task
+        if stream.close_task is None or stream.close_task.done():
+            stream.close_task = asyncio.create_task(close(), name=f"stream-close-{stream.id[:8]}")
 
     def _trim_history(self) -> None:
         """限制内存中保留的历史会话数量。

@@ -327,8 +327,7 @@ class ExecutionPlan(Input):
         if len(encoded.encode()) > 262_144:
             raise ValueError("plan_too_large")
         # 顶层非请求字段也不得包含花括号模板
-        _, top_invalid = find_placeholders(self.model_dump(exclude={"requests"}))
-        top_refs, _ = find_placeholders(self.model_dump(exclude={"requests"}))
+        top_refs, top_invalid = find_placeholders(self.model_dump(exclude={"requests"}))
         if top_invalid or top_refs:
             raise ValueError("unbound_variables_not_supported")
         return self

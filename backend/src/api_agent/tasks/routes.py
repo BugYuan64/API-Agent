@@ -3,12 +3,13 @@
 import asyncio
 
 from fastapi import APIRouter, Request
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 
 from api_agent.agent.routes import Session, agent_for, api_error, generation_agent_for
 from api_agent.agent.service import AgentError, AgentService, CallBudget
 from api_agent.infrastructure.api import ApiError, not_found
+from api_agent.infrastructure.live import ndjson_response
 from api_agent.tasks.chat import AssistantChat, ChatTurns, ReviewChat, review_frames
 from api_agent.tasks.generation import TestShortfall
 from api_agent.tasks.planning import TaskPlanningService
@@ -170,11 +171,7 @@ async def read_task(task_id: str, request: Request):
 async def live_task(task_id: str, request: Request):
     """Publish current wait state, SSE events, and summary updates without re-executing cases."""
     record = read_record(request, task_id)
-    return StreamingResponse(
-        request.app.state.tasks.observe(record),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
-    )
+    return ndjson_response(request.app.state.tasks.observe(record))
 
 
 async def assistant_response(
@@ -198,7 +195,7 @@ async def assistant_response(
         llm_fallback = {"base_url": agent.client.base_url, "api_key": agent.client.api_key}
     knowledge = getattr(request.app.state, "knowledge", None) if enable_assistant_tools else None
     await session.rollback()
-    return StreamingResponse(
+    return ndjson_response(
         review_frames(
             agent,
             record,
@@ -207,9 +204,7 @@ async def assistant_response(
             knowledge=knowledge,
             llm_fallback=llm_fallback,
             enable_assistant_tools=enable_assistant_tools,
-        ),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
+        )
     )
 
 

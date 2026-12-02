@@ -127,6 +127,7 @@ let modelRevision = 0
 let lastScrollTop = 0
 let dotTimer: number | undefined
 let observerAbort: AbortController | null = null
+let threadLoadAbort: AbortController | null = null
 let threadLoadGeneration = 0
 let unmounted = false
 
@@ -250,9 +251,12 @@ function persistConversation(key: string | undefined, messages: TaskChatMessage[
 async function loadServerThread(executionId: string, localFallback: TaskChatMessage[], generation: number) {
   if (typeof getAssistantThread !== 'function') return
   const scope = normalizedScope.value
+  threadLoadAbort?.abort()
+  const controller = typeof AbortController === 'function' ? new AbortController() : null
+  threadLoadAbort = controller
   try {
-    const thread = await getAssistantThread(scope, executionId)
-    if (unmounted || generation !== threadLoadGeneration || activeExecutionId !== executionId) return
+    const thread = await getAssistantThread(scope, executionId, controller?.signal)
+    if (unmounted || controller?.signal.aborted || generation !== threadLoadGeneration || activeExecutionId !== executionId) return
     const serverMessages = normalizeServerMessages(thread.messages ?? [])
     if (serverMessages.length > 0) {
       turns.value = serverMessages
@@ -270,6 +274,10 @@ async function loadServerThread(executionId: string, localFallback: TaskChatMess
     }
   } catch {
     // 服务端暂不可用或旧后端未提供线程路由时，保留本地只读回放。
+  } finally {
+    if (threadLoadAbort === controller) {
+      threadLoadAbort = null
+    }
   }
 }
 
@@ -428,6 +436,10 @@ onMounted(() => {
 onBeforeUnmount(() => {
   unmounted = true
   stopDotAnimation()
+  if (threadLoadAbort) {
+    threadLoadAbort.abort()
+    threadLoadAbort = null
+  }
   if (observerAbort) {
     observerAbort.abort()
     observerAbort = null
@@ -487,6 +499,7 @@ async function observeAssistantRun(
     isReconnect: boolean
   },
 ) {
+  if (unmounted) return
   if (observerAbort) observerAbort.abort()
   const controller = new AbortController()
   observerAbort = controller
@@ -666,12 +679,14 @@ async function runLegacyChat(params: {
       params.taskId,
       params.context,
       text => {
+        if (unmounted) return
         if (text) stopDotAnimation()
         partial.value = text
       },
       {
         currentTest: props.currentTest ?? null,
         onStatus: status => {
+          if (unmounted) return
           statusPhase.value = status.phase
           if (!partial.value && dotTimer === undefined) startDotAnimation()
         },
@@ -683,9 +698,10 @@ async function runLegacyChat(params: {
       { role: 'assistant', content: response },
     ]
     persistConversation(key, completed, true)
+    if (unmounted) return
     turns.value = completed
   } catch (failure) {
-    error.value = describeError(failure)
+    if (!unmounted) error.value = describeError(failure)
   } finally {
     stopDotAnimation()
     statusPhase.value = null
@@ -693,7 +709,7 @@ async function runLegacyChat(params: {
     liveBlocks.value = []
     sending.value = false
     emit('busy', false)
-    syncConversation()
+    if (!unmounted) syncConversation()
   }
 }
 
@@ -740,6 +756,7 @@ async function send() {
     emit('busy', false)
     return
   }
+  if (unmounted) return
 
   if (!hasServerAssistantApi) {
     await runLegacyChat({ executionId, taskId, previous, message, context })
@@ -759,6 +776,11 @@ async function send() {
       base_catalog: props.baseCatalog ?? null,
       ephemeral_api_key: props.ephemeralApiKey ?? null,
     })
+    if (unmounted) {
+      // 页面在启动响应返回前已卸载：记录运行句柄供切回后自动续接，绝不启动孤立观察流。
+      workbenchRuns?.setActiveAssistantRun(scope, started.run_id)
+      return
+    }
     await observeAssistantRun(started.run_id, {
       scope,
       initialHistoryId: started.history_id ?? executionId,
@@ -767,6 +789,7 @@ async function send() {
       isReconnect: false,
     })
   } catch (failure) {
+    if (unmounted) return
     if (isApiStatus(failure, [404, 405])) {
       await runLegacyChat({ executionId, taskId, previous, message, context })
       return

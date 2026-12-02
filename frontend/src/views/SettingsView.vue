@@ -255,12 +255,14 @@ function validTimeoutSeconds(): number | null {
 
 /** 经浏览器确认后发送空密钥清除已保存值，同时提交当前表单配置；失败提示，成功只回显密钥存在状态。 */
 async function clearApiKey() {
+  if (saving.value) return
   if (!confirm('确定要清空已在本地保存的 API Key 吗？')) return
   const timeout = validTimeoutSeconds()
   if (timeout === null) {
     useToastStore().push('warning', '响应超时时间需在 1 到 600 秒之间')
     return
   }
+  saving.value = true
   try {
     const updated = await updateLLMConfig({
       enabled: form.enabled,
@@ -275,6 +277,8 @@ async function clearApiKey() {
     useToastStore().push('info', '已清空 API Key', '已从本地数据库中清除保存的密钥')
   } catch (error) {
     useToastStore().push('danger', '清空密钥失败', describeError(error))
+  } finally {
+    saving.value = false
   }
 }
 
@@ -1519,16 +1523,6 @@ onMounted(() => {
   font-size: 11.5px;
   color: var(--text-tertiary);
   margin-top: 2px;
-}
-
-.spinning {
-  animation: spin 0.9s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
 }
 
 /* MCP 服务部分 */

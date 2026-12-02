@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -11,8 +10,11 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
+import anyio
+
+from api_agent.infrastructure.live import await_task_done, invoke_callback, merge_headers_ci
 from api_agent.infrastructure.orm import as_utc, new_id, utc_now
-from api_agent.infrastructure.targets import STREAM_SCHEMES, validate_target
+from api_agent.infrastructure.targets import STREAM_SCHEMES, TargetError, validate_target
 from api_agent.streams.client import WebSocketTestClient
 from api_agent.streams.models import StreamSessionRecord
 from api_agent.streams.repository import StreamRepository
@@ -32,20 +34,14 @@ async def _invoke_callback(callback, payload: dict[str, Any]) -> None:
     if callback is None:
         return
     try:
-        outcome = callback(payload)
-        if inspect.isawaitable(outcome):
-            await outcome
+        await invoke_callback(callback, payload)
     except Exception:  # noqa: BLE001 - 回调失败不得影响真实测试套件收尾
         logger.warning("Stream suite callback raised an exception", exc_info=True)
 
 
 async def _await_task_done(task: asyncio.Task) -> None:
     """等待后台任务结束，且当等待方被取消时不连带取消后台任务。"""
-    done = asyncio.Event()
-    task.add_done_callback(lambda _completed: done.set())
-    if task.done():
-        done.set()
-    await done.wait()
+    await await_task_done(task)
 
 
 def _case_tone(status: str) -> str:
@@ -264,6 +260,7 @@ class StreamSuiteRunner:
         self.settings = streams.settings
         self.active: dict[str, ActiveStreamSuite] = {}
         self.live: dict[str, LiveStreamSuite] = {}
+        self._reserved: set[str] = set()
         self._completed: dict[str, dict[str, Any]] = {}
 
     def is_active(self, suite_id: str) -> bool:
@@ -281,53 +278,70 @@ class StreamSuiteRunner:
         on_case_done=None,
     ) -> dict[str, Any]:
         """校验目标并启动一个后台多轮 WebSocket AI 套件，立即返回父会话摘要。"""
-        if len(self.active) >= MAX_CONCURRENT_SUITES:
+        if len(self.active) + len(self._reserved) >= MAX_CONCURRENT_SUITES:
             raise ValueError("stream_suite_limit")
 
         allowed_origins = self.settings.target_allowed_origins
         parsed, origin = validate_target(spec.url, allowed_origins, STREAM_SCHEMES)
         parent_url = _canonical_stream_url(parsed)
         for case in spec.cases:
-            if case.url:
-                validate_target(case.url, allowed_origins, STREAM_SCHEMES)
+            case_url = case.url or parent_url
+            validate_target(case_url, allowed_origins, STREAM_SCHEMES)
+            StreamStart(
+                kind="websocket",
+                url=case_url,
+                headers=merge_headers_ci(spec.headers, case.headers),
+                subprotocols=list(case.subprotocols or spec.subprotocols),
+                max_events=case.max_events,
+                max_duration_ms=case.max_duration_ms,
+                connect_timeout_ms=case.connect_timeout_ms,
+                ping_interval_ms=case.ping_interval_ms,
+                send=list(case.send),
+                send_interval_ms=case.send_interval_ms,
+                project_id=spec.project_id,
+            )
 
         suite_id = new_id()
         total_cases = spec.rounds * len(spec.cases)
         title = (spec.title or f"AI WebSocket 测试 · {parent_url}")[:200]
         badge = spec.badge or DEFAULT_AI_BADGE
 
-        record = await self.repo.create_parent_suite(
-            session_id=suite_id,
-            url=parent_url,
-            origin=origin,
-            headers=dict(spec.headers),
-            subprotocols=list(spec.subprotocols),
-            project_id=spec.project_id,
-            source="ai",
-            title=title,
-            badge=badge,
-            cooldown_ms=spec.cooldown_ms,
-            total_rounds=spec.rounds,
-            total_cases=total_cases,
-            cases_per_round=len(spec.cases),
-        )
+        self._reserved.add(suite_id)
+        try:
+            record = await self.repo.create_parent_suite(
+                session_id=suite_id,
+                url=parent_url,
+                origin=origin,
+                headers=dict(spec.headers),
+                subprotocols=list(spec.subprotocols),
+                project_id=spec.project_id,
+                source="ai",
+                title=title,
+                badge=badge,
+                cooldown_ms=spec.cooldown_ms,
+                total_rounds=spec.rounds,
+                total_cases=total_cases,
+                cases_per_round=len(spec.cases),
+            )
 
-        live = LiveStreamSuite(
-            suite_id=suite_id,
-            url=record.url,
-            title=record.title,
-            badge=record.badge,
-            total_rounds=spec.rounds,
-            total_cases=total_cases,
-            cooldown_ms=spec.cooldown_ms,
-            opened_at=record.opened_at or utc_now(),
-        )
-        self.live[suite_id] = live
-        task = asyncio.create_task(
-            self._run_suite(suite_id, spec, parent_url, live, on_case_done=on_case_done),
-            name=f"stream-suite-{suite_id[:8]}",
-        )
-        self.active[suite_id] = ActiveStreamSuite(suite_id=suite_id, task=task, live=live)
+            live = LiveStreamSuite(
+                suite_id=suite_id,
+                url=record.url,
+                title=record.title,
+                badge=record.badge,
+                total_rounds=spec.rounds,
+                total_cases=total_cases,
+                cooldown_ms=spec.cooldown_ms,
+                opened_at=record.opened_at or utc_now(),
+            )
+            self.live[suite_id] = live
+            task = asyncio.create_task(
+                self._run_suite(suite_id, spec, parent_url, live, on_case_done=on_case_done),
+                name=f"stream-suite-{suite_id[:8]}",
+            )
+            self.active[suite_id] = ActiveStreamSuite(suite_id=suite_id, task=task, live=live)
+        finally:
+            self._reserved.discard(suite_id)
         return live.status_snapshot()
 
     async def observe(self, suite_id: str) -> AsyncIterator[str]:
@@ -551,15 +565,20 @@ class StreamSuiteRunner:
         live.notify()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + (remaining / 1000.0)
+        last_notify = loop.time()
         while True:
             left_s = deadline - loop.time()
             if left_s <= 0:
                 break
             await asyncio.sleep(min(COOLDOWN_SLICE_SECONDS, left_s))
-            left_ms = max(0, int(round((deadline - loop.time()) * 1000)))
-            if left_ms != live.cooldown_remaining_ms:
+            now = loop.time()
+            left_ms = max(0, int(round((deadline - now) * 1000)))
+            if left_ms != live.cooldown_remaining_ms and (
+                now - last_notify >= 0.25 or left_ms == 0
+            ):
                 live.cooldown_remaining_ms = left_ms
                 live.notify()
+                last_notify = now
         live.stage = "executing"
         live.cooldown_remaining_ms = None
         live.notify()
@@ -598,7 +617,7 @@ class StreamSuiteRunner:
                     live.current_case_label = label
                     live.notify()
 
-                    merged_headers = {**spec.headers, **case.headers}
+                    merged_headers = merge_headers_ci(spec.headers, case.headers)
                     merged_subprotocols = list(case.subprotocols or spec.subprotocols)
                     payload = StreamStart(
                         kind="websocket",
@@ -613,15 +632,44 @@ class StreamSuiteRunner:
                         send_interval_ms=case.send_interval_ms,
                         project_id=spec.project_id,
                     )
-                    result = await client.execute(
-                        payload,
-                        persist_history=True,
-                        source="ai",
-                        parent_session_id=suite_id,
-                        round_index=round_idx,
-                        case_index=case_idx,
-                        case_label=label,
-                    )
+                    try:
+                        result = await client.execute(
+                            payload,
+                            persist_history=True,
+                            source="ai",
+                            parent_session_id=suite_id,
+                            round_index=round_idx,
+                            case_index=case_idx,
+                            case_label=label,
+                        )
+                    except (TargetError, ValueError) as exc:
+                        case_error_kind = str(exc) or "stream_failed"
+                        live.error_cases += 1
+                        case_link = {
+                            "type": "case_link",
+                            "scope": "websocket",
+                            "history_id": suite_id,
+                            "case_id": new_id(),
+                            "round": round_idx,
+                            "case_index": case_idx,
+                            "label": label,
+                            "status": "error",
+                            "tone": "danger",
+                            "event_count": 0,
+                            "sent_count": 0,
+                            "close_code": None,
+                            "stop_reason": case_error_kind,
+                            "error_kind": case_error_kind,
+                            "notes": [f"子用例未能启动：{case_error_kind}"],
+                        }
+                        live.case_links.append(case_link)
+                        live.completed_cases += 1
+                        executed += 1
+                        live.notify()
+                        await _invoke_callback(on_case_done, case_link)
+                        if executed < total_executions and spec.cooldown_ms > 0:
+                            await self._cooldown(live, spec.cooldown_ms)
+                        continue
                     child_session = result["session"]
                     child_events = result["events"]
                     case_status, tone, notes = _evaluate_case(case, child_session, child_events)
@@ -701,21 +749,22 @@ class StreamSuiteRunner:
             live.current_case_label = None
             live.cooldown_remaining_ms = None
             try:
-                updated = await self.repo.update_parent_suite(
-                    suite_id,
-                    status=final_status,
-                    summary=live.summary,
-                    stop_reason=stop_reason,
-                    error_kind=error_kind,
-                    error_message=error_message,
-                    event_count=total_events,
-                    byte_count=total_bytes,
-                    sent_count=total_sent,
-                    total_rounds=spec.rounds,
-                    closed_at=utc_now(),
-                )
-                if updated is not None and updated.summary is not None:
-                    live.summary = updated.summary
+                with anyio.CancelScope(shield=True):
+                    updated = await self.repo.update_parent_suite(
+                        suite_id,
+                        status=final_status,
+                        summary=live.summary,
+                        stop_reason=stop_reason,
+                        error_kind=error_kind,
+                        error_message=error_message,
+                        event_count=total_events,
+                        byte_count=total_bytes,
+                        sent_count=total_sent,
+                        total_rounds=spec.rounds,
+                        closed_at=utc_now(),
+                    )
+                    if updated is not None and updated.summary is not None:
+                        live.summary = updated.summary
             except Exception:  # noqa: BLE001
                 logger.warning("Failed to persist final parent suite %s", suite_id, exc_info=True)
             live.finished = True

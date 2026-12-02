@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from functools import lru_cache
 from itertools import chain
 from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
@@ -80,12 +81,17 @@ def with_operations(catalog):
     return endpoints
 
 
+@lru_cache(maxsize=512)
+def _compiled_route_pattern(route_template: str) -> re.Pattern[str]:
+    parts = re.split(r"(\{[^{}]+\})", route_template)
+    pattern = "".join(r"[^/{}]+" if part.startswith("{") else re.escape(part) for part in parts)
+    return re.compile(pattern)
+
+
 def matches_path(endpoint, path):
     """Match a concrete request against the endpoint's declared route template."""
     route_template = (endpoint.path_template or endpoint.path).split("?", 1)[0]
-    parts = re.split(r"(\{[^{}]+\})", route_template)
-    pattern = "".join(r"[^/{}]+" if part.startswith("{") else re.escape(part) for part in parts)
-    return re.fullmatch(pattern, urlsplit(path).path) is not None
+    return _compiled_route_pattern(route_template).fullmatch(urlsplit(path).path) is not None
 
 
 def same_operation(endpoint, case):

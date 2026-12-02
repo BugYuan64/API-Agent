@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import asyncio
 import copy
-import inspect
 import logging
 from collections.abc import AsyncIterator, Callable
 from datetime import datetime
@@ -26,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from api_agent.infrastructure.config import Settings
 from api_agent.infrastructure.database import Database
 from api_agent.infrastructure.history import sanitize_model_test_run
+from api_agent.infrastructure.live import await_task_done, invoke_callback
 from api_agent.infrastructure.orm import as_utc, new_id, utc_now
 from api_agent.infrastructure.privacy import Context
 from api_agent.llm import testing as llm_testing
@@ -460,11 +460,6 @@ class ModelTestRepository:
             await session.commit()
             return ids
 
-    async def clear_runs(self, *, exclude_ids: set[str] | None = None) -> int:
-        """清空终态模型探测历史记录并返回删除条数。"""
-        deleted = await self.clear_terminal_runs(exclude_ids=exclude_ids)
-        return len(deleted)
-
     async def recover(self) -> int:
         """启动恢复：将上一进程遗留的 ``queued`` / ``running`` 记录标记为 ``interrupted``。"""
         now = utc_now()
@@ -695,20 +690,14 @@ def _build_run_summary(
 
 async def _await_task_done(task: asyncio.Task[Any]) -> None:
     """事件驱动等待后台任务结束；调用方被取消时绝不取消后台任务本身。"""
-    done = asyncio.Event()
-    task.add_done_callback(lambda _completed: done.set())
-    if task.done():
-        done.set()
-    await done.wait()
+    await await_task_done(task)
 
 
 async def _invoke_callback(callback: Callable[..., Any] | None, payload: Any) -> None:
     if callback is None:
         return
     try:
-        outcome = callback(payload)
-        if inspect.isawaitable(outcome):
-            await outcome
+        await invoke_callback(callback, payload)
     except Exception:  # noqa: BLE001 - 外部回调异常不得中断后台探测任务
         logger.warning("Model test callback failed", exc_info=True)
 
@@ -722,6 +711,7 @@ class ModelTestManager:
         self.repo = ModelTestRepository(database)
         self.active: dict[str, asyncio.Task[Any]] = {}
         self.live: dict[str, LiveModelTestRun] = {}
+        self._reserved: set[str] = set()
         self._cancel_reasons: dict[str, str] = {}
 
     async def start_manual_run(
@@ -766,119 +756,124 @@ class ModelTestManager:
         *,
         on_case_done: Callable[[dict[str, Any]], Any] | None,
     ) -> dict[str, Any]:
-        if len(self.active) >= MAX_ACTIVE_RUNS:
+        if len(self.active) + len(self._reserved) >= MAX_ACTIVE_RUNS:
             raise ModelTestingConfigError(
                 "model_test_capacity_exceeded",
                 "当前并发执行的模型探测任务过多，请稍后再试",
             )
 
-        (
-            resolved_base_url,
-            resolved_api_key,
-            used_saved_key,
-            has_custom_api_key,
-        ) = await resolve_testing_credentials(
-            session,
-            self.settings,
-            base_url=payload.base_url,
-            api_key=payload.api_key,
-            use_saved_key=payload.use_saved_key,
-        )
-        resolved_protocol = detect_protocol(resolved_base_url, payload.protocol)
-        source = payload.source
-        badge = (
-            payload.badge
-            if payload.badge is not None
-            else (DEFAULT_AI_BADGE if source == "ai" else None)
-        )
-        title = payload.title or _default_run_title(
-            resolved_base_url,
-            payload.models,
-            source=source,
-            rounds=payload.rounds,
-        )
+        reservation_token = new_id()
+        self._reserved.add(reservation_token)
+        try:
+            (
+                resolved_base_url,
+                resolved_api_key,
+                used_saved_key,
+                has_custom_api_key,
+            ) = await resolve_testing_credentials(
+                session,
+                self.settings,
+                base_url=payload.base_url,
+                api_key=payload.api_key,
+                use_saved_key=payload.use_saved_key,
+            )
+            resolved_protocol = detect_protocol(resolved_base_url, payload.protocol)
+            source = payload.source
+            badge = (
+                payload.badge
+                if payload.badge is not None
+                else (DEFAULT_AI_BADGE if source == "ai" else None)
+            )
+            title = payload.title or _default_run_title(
+                resolved_base_url,
+                payload.models,
+                source=source,
+                rounds=payload.rounds,
+            )
 
-        discovered_map: dict[str, ModelProfile] = {}
-        for prof in payload.discovered_profiles or []:
-            if prof.id:
-                discovered_map[prof.id] = prof.model_copy(deep=True)
+            discovered_map: dict[str, ModelProfile] = {}
+            for prof in payload.discovered_profiles or []:
+                if prof.id:
+                    discovered_map[prof.id] = prof.model_copy(deep=True)
 
-        initial_profiles: dict[str, ModelProfile] = {}
-        for model_id in payload.models:
-            if model_id in discovered_map:
-                initial_profiles[model_id] = discovered_map[model_id].model_copy(deep=True)
-            else:
-                built = build_initial_profile(model_id, protocol=resolved_protocol)
-                if built is not None:
-                    initial_profiles[model_id] = built
+            initial_profiles: dict[str, ModelProfile] = {}
+            for model_id in payload.models:
+                if model_id in discovered_map:
+                    initial_profiles[model_id] = discovered_map[model_id].model_copy(deep=True)
+                else:
+                    built = build_initial_profile(model_id, protocol=resolved_protocol)
+                    if built is not None:
+                        initial_profiles[model_id] = built
 
-        initial_snapshot = [
-            initial_profiles[mid].model_dump(mode="json")
-            for mid in payload.models
-            if mid in initial_profiles
-        ]
-        extra_secrets = (resolved_api_key,) if resolved_api_key else ()
-        initial_detail = await self.repo.create_run(
-            base_url=resolved_base_url,
-            protocol=payload.protocol,
-            resolved_protocol=resolved_protocol,
-            used_saved_key=used_saved_key,
-            has_custom_api_key=has_custom_api_key,
-            timeout_seconds=payload.timeout_seconds,
-            concurrency=payload.concurrency,
-            checks=list(payload.checks),
-            target_models=list(payload.models),
-            cooldown_ms=payload.cooldown_ms,
-            total_rounds=payload.rounds,
-            title=title,
-            source=source,
-            badge=badge,
-            status="running",
-            discover_meta=payload.discover_meta,
-            models_snapshot=initial_snapshot,
-            started_at=utc_now(),
-            extra_secrets=extra_secrets,
-        )
-
-        run_id = initial_detail["id"]
-        live = LiveModelTestRun(initial_detail)
-        self.live[run_id] = live
-
-        # 仅在后台协程内部通过局部容器持有临时密钥，绝不挂到 self / live / DB。
-        ephemeral_key_box = [resolved_api_key]
-        resolved_api_key = ""
-
-        task = asyncio.create_task(
-            self._run_worker(
-                run_id=run_id,
-                live=live,
+            initial_snapshot = [
+                initial_profiles[mid].model_dump(mode="json")
+                for mid in payload.models
+                if mid in initial_profiles
+            ]
+            extra_secrets = (resolved_api_key,) if resolved_api_key else ()
+            initial_detail = await self.repo.create_run(
                 base_url=resolved_base_url,
-                ephemeral_key_box=ephemeral_key_box,
+                protocol=payload.protocol,
+                resolved_protocol=resolved_protocol,
                 used_saved_key=used_saved_key,
                 has_custom_api_key=has_custom_api_key,
-                resolved_protocol=resolved_protocol,
-                target_models=list(payload.models),
-                checks=list(payload.checks),
                 timeout_seconds=payload.timeout_seconds,
                 concurrency=payload.concurrency,
-                total_rounds=payload.rounds,
+                checks=list(payload.checks),
+                target_models=list(payload.models),
                 cooldown_ms=payload.cooldown_ms,
-                initial_profiles=initial_profiles,
-                on_case_done=on_case_done,
-            ),
-            name=f"model-test-{run_id[:8]}",
-        )
-        self.active[run_id] = task
+                total_rounds=payload.rounds,
+                title=title,
+                source=source,
+                badge=badge,
+                status="running",
+                discover_meta=payload.discover_meta,
+                models_snapshot=initial_snapshot,
+                started_at=utc_now(),
+                extra_secrets=extra_secrets,
+            )
 
-        def _on_task_done(_completed: asyncio.Task[Any]) -> None:
-            ephemeral_key_box[0] = ""
-            self.active.pop(run_id, None)
-            self.live.pop(run_id, None)
-            self._cancel_reasons.pop(run_id, None)
-            live.terminal = True
-            live.notify()
+            run_id = initial_detail["id"]
+            live = LiveModelTestRun(initial_detail)
+            self.live[run_id] = live
 
-        task.add_done_callback(_on_task_done)
+            # 仅在后台协程内部通过局部容器持有临时密钥，绝不挂到 self / live / DB。
+            ephemeral_key_box = [resolved_api_key]
+            resolved_api_key = ""
+
+            task = asyncio.create_task(
+                self._run_worker(
+                    run_id=run_id,
+                    live=live,
+                    base_url=resolved_base_url,
+                    ephemeral_key_box=ephemeral_key_box,
+                    used_saved_key=used_saved_key,
+                    has_custom_api_key=has_custom_api_key,
+                    resolved_protocol=resolved_protocol,
+                    target_models=list(payload.models),
+                    checks=list(payload.checks),
+                    timeout_seconds=payload.timeout_seconds,
+                    concurrency=payload.concurrency,
+                    total_rounds=payload.rounds,
+                    cooldown_ms=payload.cooldown_ms,
+                    initial_profiles=initial_profiles,
+                    on_case_done=on_case_done,
+                ),
+                name=f"model-test-{run_id[:8]}",
+            )
+            self.active[run_id] = task
+
+            def _on_task_done(_completed: asyncio.Task[Any]) -> None:
+                ephemeral_key_box[0] = ""
+                self.active.pop(run_id, None)
+                self.live.pop(run_id, None)
+                self._cancel_reasons.pop(run_id, None)
+                live.terminal = True
+                live.notify()
+
+            task.add_done_callback(_on_task_done)
+        finally:
+            self._reserved.discard(reservation_token)
         return initial_detail
 
     async def _cooldown(self, live: LiveModelTestRun, cooldown_ms: int) -> None:
@@ -890,15 +885,20 @@ class ModelTestManager:
         live.notify()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + (remaining / 1000.0)
+        last_notify = loop.time()
         while True:
             left_s = deadline - loop.time()
             if left_s <= 0:
                 break
             await asyncio.sleep(min(COOLDOWN_SLICE_SECONDS, left_s))
-            left_ms = max(0, int(round((deadline - loop.time()) * 1000)))
-            if left_ms != live.cooldown_remaining_ms:
+            now = loop.time()
+            left_ms = max(0, int(round((deadline - now) * 1000)))
+            if left_ms != live.cooldown_remaining_ms and (
+                now - last_notify >= 0.25 or left_ms == 0
+            ):
                 live.cooldown_remaining_ms = left_ms
                 live.notify()
+                last_notify = now
         live.cooldown_remaining_ms = None
         live.stage = "executing"
         live.notify()
@@ -946,7 +946,7 @@ class ModelTestManager:
                 for mid in target_models
                 if mid in latest_profiles
             ]
-            return secret_ctx.clean(raw) if secret_ctx.redactor.secrets else raw
+            return secret_ctx.clean(raw)
 
         try:
             async with llm_testing.httpx.AsyncClient(
@@ -1029,10 +1029,8 @@ class ModelTestManager:
                                 profile=profile,
                                 created_at=utc_now(),
                             )
-                            sub_case_dict = sub_case_model.model_dump(mode="json")
-                            if secret_ctx.redactor.secrets:
-                                sub_case_dict = secret_ctx.clean(sub_case_dict)
-                                profile = ModelProfile.model_validate(sub_case_dict["profile"])
+                            sub_case_dict = secret_ctx.clean(sub_case_model.model_dump(mode="json"))
+                            profile = ModelProfile.model_validate(sub_case_dict["profile"])
 
                             case_link = build_case_link_block(
                                 run_id=run_id,
@@ -1193,7 +1191,7 @@ class ModelTestManager:
             live.terminal = True
         except Exception as exc:  # noqa: BLE001 - 后台任务异常落库而非未处理崩溃
             raw_error = f"{type(exc).__name__}: {exc}"
-            clean_error = secret_ctx.text(raw_error) if secret_ctx.redactor.secrets else raw_error
+            clean_error = secret_ctx.text(raw_error)
             snapshot_dicts = _ordered_snapshot_dicts()
             summary_json, summary_text = _build_run_summary(
                 target_models=target_models,
@@ -1261,33 +1259,37 @@ class ModelTestManager:
 
         sent_cases = 0
         first = True
+        should_emit = True
         while True:
             changed = live.changed
-            frame = live.snapshot_frame(sent_cases=sent_cases)
-            sent_cases += len(frame["new_sub_cases"])
-            terminal = live.terminal or frame["status"] not in {"queued", "running"}
+            if should_emit:
+                frame = live.snapshot_frame(sent_cases=sent_cases)
+                sent_cases += len(frame["new_sub_cases"])
+                terminal = live.terminal or frame["status"] not in {"queued", "running"}
 
-            if terminal:
-                latest_run = await self.repo.get_run(run_id) or copy.deepcopy(live.record)
-                yield {
-                    "type": "done",
-                    **({"snapshot": True} if first else {}),
-                    **frame,
-                    "run": latest_run,
-                }
-                return
+                if terminal:
+                    latest_run = await self.repo.get_run(run_id) or copy.deepcopy(live.record)
+                    yield {
+                        "type": "done",
+                        **({"snapshot": True} if first else {}),
+                        **frame,
+                        "run": latest_run,
+                    }
+                    return
 
-            frame_type = "cooling_down" if frame["stage"] == "cooling_down" else "progress"
-            if first:
-                yield {"type": frame_type, "snapshot": True, **frame}
-                first = False
-            else:
-                yield {"type": frame_type, **frame}
+                frame_type = "cooling_down" if frame["stage"] == "cooling_down" else "progress"
+                if first:
+                    yield {"type": frame_type, "snapshot": True, **frame}
+                    first = False
+                else:
+                    yield {"type": frame_type, **frame}
 
             try:
                 await asyncio.wait_for(changed.wait(), timeout=heartbeat_seconds)
+                should_emit = True
             except TimeoutError:
                 yield {"type": "heartbeat"}
+                should_emit = False
                 continue
 
             if run_id not in self.live and not live.terminal:

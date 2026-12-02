@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
 
+from api_agent.infrastructure.live import EventNotifier
 from api_agent.infrastructure.orm import as_utc, utc_now
 from api_agent.infrastructure.outcomes import outcome_for
 
@@ -48,7 +49,7 @@ class ActiveStream:
     url: str
     status: Status = "connecting"
     events: deque[StreamEvent] = field(default_factory=lambda: deque(maxlen=4000))
-    notify: asyncio.Event = field(default_factory=asyncio.Event)
+    notifier: EventNotifier = field(default_factory=EventNotifier)
     task: asyncio.Task | None = None
     stop_reason: str | None = None
     error_kind: str | None = None
@@ -68,9 +69,14 @@ class ActiveStream:
     websocket: Any = None
     pending: list[StreamEvent] = field(default_factory=list)
     send_task: asyncio.Task | None = None
+    close_task: asyncio.Task | None = None
     max_events: int = 2000
     event_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     flush_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+
+    def signal_change(self) -> None:
+        """通过事件替换无丢失地唤醒全部长轮询等待者。"""
+        self.notifier.notify()
 
     @property
     def finished(self) -> bool:
@@ -119,7 +125,7 @@ class ActiveStream:
         # Receive bytes are accounted by the transport, including partial input.
         self.events.append(event)
         self.pending.append(event)
-        self.notify.set()
+        self.signal_change()
         return event
 
     def finish(self, status: Status, reason: str, *, error_kind: str | None = None):
@@ -135,7 +141,7 @@ class ActiveStream:
         if error_kind:
             self.error_kind = error_kind
         self.closed_at = utc_now()
-        self.notify.set()
+        self.signal_change()
 
 
 def serialize_event(event: StreamEvent, stream_id: str) -> dict:

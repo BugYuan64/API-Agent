@@ -33,6 +33,7 @@ async def open_client(settings: Settings):
         "TARGET_AUTH_ENV_VARS": json.dumps(settings.target_auth_env_vars),
         "POSTMAN_CLI_PATH": str(settings.postman_cli_path) if settings.postman_cli_path else "",
         "OMIT_RESPONSE_PAYLOAD": str(settings.omit_response_payload).lower(),
+        "RESPONSE_MAX_BYTES": str(settings.response_max_bytes),
         "TRUST_SYSTEM_PROXY": str(settings.trust_system_proxy).lower(),
         "PYTHONUNBUFFERED": "1",
         "PYTHONIOENCODING": "utf-8",

@@ -80,7 +80,10 @@ export function transitionTheme(theme: AppearanceTheme): void {
   }
   root.dataset.themeTransitioning = 'true'
   update()
-  globalThis.setTimeout(() => { delete root.dataset.themeTransitioning }, 760)
+  globalThis.setTimeout(() => {
+    if (revision !== themeTransitionRevision) return
+    delete root.dataset.themeTransitioning
+  }, 760)
 }
 
 /** 入口页在创建 Vue 应用前执行，与 HTML 预加载逻辑保持相同默认值。 */

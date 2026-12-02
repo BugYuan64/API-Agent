@@ -15,10 +15,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_agent.infrastructure.api import ApiError, LimitParam, OffsetParam, PageInfo, not_found
 from api_agent.infrastructure.database import session_for
+from api_agent.infrastructure.live import ndjson_response
 from api_agent.llm.client import (
     LLMAuthenticationError,
     LLMConfigError,
     LLMConnectionError,
+    LLMError,
     LLMResponseError,
     LLMTimeoutError,
 )
@@ -102,6 +104,7 @@ async def ping_llm(
         api_key=payload.api_key if payload else None,
         model=payload.model if payload else None,
     )
+    await session.rollback()
     if not client.base_url:
         raise ApiError(400, "llm_not_configured", "请先填写大模型服务接口 Base URL")
 
@@ -113,12 +116,19 @@ async def ping_llm(
             latency_ms=res["latency_ms"],
             message=f"连通成功，模型响应正常（'{res.get('model')}'）",
         )
-    except Exception as error:
+    except LLMError as error:
         elapsed = round((time.monotonic() - started) * 1000, 2)
         return LLMPingResponse(
             ok=False,
             latency_ms=elapsed,
             message=str(error) or type(error).__name__,
+        )
+    except Exception:
+        elapsed = round((time.monotonic() - started) * 1000, 2)
+        return LLMPingResponse(
+            ok=False,
+            latency_ms=elapsed,
+            message="模型连通性探测失败，请检查接口地址与网络配置",
         )
 
 
@@ -136,6 +146,7 @@ async def list_llm_models(
         base_url=payload.base_url if payload else None,
         api_key=payload.api_key if payload else None,
     )
+    await session.rollback()
     if not client.base_url:
         raise ApiError(400, "llm_not_configured", "请先填写大模型服务接口 Base URL")
 
@@ -147,12 +158,19 @@ async def list_llm_models(
             count=len(models),
             message=f"成功获取到 {len(models)} 个可用模型" if models else "服务未返回任何模型项",
         )
-    except Exception as error:
+    except LLMError as error:
         return LLMModelListResponse(
             ok=False,
             models=[],
             count=0,
             message=str(error) or type(error).__name__,
+        )
+    except Exception:
+        return LLMModelListResponse(
+            ok=False,
+            models=[],
+            count=0,
+            message="获取模型列表失败，请检查接口地址与网络配置",
         )
 
 
@@ -179,6 +197,7 @@ async def chat_completion(
     未配置返回 400，鉴权失败返回 401，超时返回 504，连接或响应错误返回 502。
     """
     client = await LLMSettingService(session, request.app.state.settings).get_client()
+    await session.rollback()
     if not client.is_configured:
         raise ApiError(
             400,
@@ -227,6 +246,7 @@ async def _resolve_testing_credentials(
         )
     except ModelTestingConfigError as error:
         raise ApiError(400, error.code, error.message) from None
+    await session.rollback()
     return target_url, resolved_key or None
 
 
@@ -302,22 +322,15 @@ async def probe_provider_models_stream(
                 concurrency=payload.concurrency,
             ):
                 yield json.dumps(frame, ensure_ascii=False) + "\n"
-        except Exception as exc:
+        except Exception:  # noqa: BLE001
             error_frame = {
                 "type": "error",
                 "code": "probe_stream_error",
-                "message": str(exc) or type(exc).__name__,
+                "message": "模型探测流执行失败，请检查目标地址与服务状态",
             }
             yield json.dumps(error_frame, ensure_ascii=False) + "\n"
 
-    return StreamingResponse(
-        stream_lines(),
-        media_type="application/x-ndjson",
-        headers={
-            "Cache-Control": "no-cache, no-transform",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return ndjson_response(stream_lines())
 
 
 @router.post("/model-testing/runs", response_model=ModelTestRunDetail, status_code=202)
@@ -404,22 +417,15 @@ async def stream_model_test_run_live(run_id: str, request: Request) -> Streaming
                 "message": "Model test run was not found",
             }
             yield json.dumps(error_frame, ensure_ascii=False) + "\n"
-        except Exception as exc:  # noqa: BLE001
+        except Exception:  # noqa: BLE001
             error_frame = {
                 "type": "error",
                 "code": "live_stream_error",
-                "message": str(exc) or type(exc).__name__,
+                "message": "模型探测实时进度流发生异常",
             }
             yield json.dumps(error_frame, ensure_ascii=False) + "\n"
 
-    return StreamingResponse(
-        stream_lines(),
-        media_type="application/x-ndjson",
-        headers={
-            "Cache-Control": "no-cache, no-transform",
-            "X-Accel-Buffering": "no",
-        },
-    )
+    return ndjson_response(stream_lines())
 
 
 @router.post("/model-testing/runs/{run_id}/cancel", response_model=ModelTestRunDetail)

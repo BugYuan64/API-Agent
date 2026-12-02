@@ -6,8 +6,9 @@ from datetime import datetime
 from sqlalchemy import delete, func, select, update
 
 from api_agent.infrastructure.database import Database
-from api_agent.infrastructure.history import sanitize_stream
+from api_agent.infrastructure.history import sanitize_stream, sanitize_stream_event
 from api_agent.infrastructure.orm import utc_now
+from api_agent.infrastructure.privacy import Context
 from api_agent.streams.models import StreamEventRecord, StreamSessionRecord
 from api_agent.streams.schemas import StreamStart
 from api_agent.streams.state import ActiveStream
@@ -226,9 +227,9 @@ class StreamRepository:
         after: int = 0,
         limit: int = 200,
     ) -> list[StreamEventRecord]:
-        """按游标 ``sequence > after`` 升序读取会话的事件时间线。"""
+        """按游标 ``sequence > after`` 升序读取并脱敏会话的事件时间线。"""
         async with self.database.session() as session:
-            return list(
+            events = list(
                 (
                     await session.scalars(
                         select(StreamEventRecord)
@@ -241,6 +242,9 @@ class StreamRepository:
                     )
                 ).all()
             )
+            for event in events:
+                sanitize_stream_event(event)
+            return events
 
     async def update_parent_suite(
         self,
@@ -378,24 +382,29 @@ class StreamRepository:
                     "closed_at",
                 )
             }
+            event_context = Context()
+            if values.get("close_reason"):
+                values["close_reason"] = event_context.text(values["close_reason"])
+            if values.get("error_message"):
+                values["error_message"] = event_context.text(values["error_message"])
+            records_to_add: list[StreamEventRecord] = []
+            for event in pending:
+                event_record = StreamEventRecord(
+                    session_id=stream.id,
+                    sequence=event.sequence,
+                    direction=event.direction,
+                    kind=event.kind,
+                    event_name=event.event_name,
+                    data=event.data,
+                    data_bytes=event.data_bytes,
+                    truncated=event.truncated,
+                    elapsed_ms=event.elapsed_ms,
+                )
+                sanitize_stream_event(event_record, context=event_context)
+                records_to_add.append(event_record)
             try:
                 async with self.database.session() as session:
-                    session.add_all(
-                        [
-                            StreamEventRecord(
-                                session_id=stream.id,
-                                sequence=event.sequence,
-                                direction=event.direction,
-                                kind=event.kind,
-                                event_name=event.event_name,
-                                data=event.data,
-                                data_bytes=event.data_bytes,
-                                truncated=event.truncated,
-                                elapsed_ms=event.elapsed_ms,
-                            )
-                            for event in pending
-                        ]
-                    )
+                    session.add_all(records_to_add)
                     await session.execute(
                         update(StreamSessionRecord)
                         .where(StreamSessionRecord.id == stream.id)

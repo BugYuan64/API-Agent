@@ -17,9 +17,8 @@ from api_agent.assistant.models import (
 from api_agent.infrastructure.database import Database
 from api_agent.infrastructure.logging import (
     REDACTED,
-    SENSITIVE_KEYS,
+    is_sensitive_field,
     is_sensitive_key,
-    normalize_key,
 )
 from api_agent.infrastructure.orm import as_utc, utc_now
 from api_agent.infrastructure.privacy import Context, is_sensitive_pointer
@@ -50,16 +49,8 @@ def _validate_history_id(history_id: str) -> str:
     return cleaned
 
 
-def _register_secret(context: Context, raw: str) -> None:
-    """登记长度 >= 4 且非占位符的明文秘密，避免重复清洗破坏幂等性。"""
-    if len(raw) >= 4 and raw not in _PLACEHOLDERS:
-        context.redactor.secrets = tuple(
-            sorted({*context.redactor.secrets, raw}, key=len, reverse=True)
-        )
-
-
-def _learn_nested_headers(node: Any, context: Context) -> None:
-    """递归发现嵌套头字典中的敏感原值与 Bearer 令牌并登记到上下文，用于抹除兄弟回显。"""
+def _collect_nested_headers(node: Any, discovered: set[str]) -> None:
+    """递归发现嵌套头字典中的敏感原值与 Bearer 令牌，统一批量登记以避免 O(k^2 log k) 重排。"""
     if isinstance(node, dict):
         for key, value in node.items():
             if str(key).lower() in _HEADER_DICT_KEYS and isinstance(value, dict):
@@ -68,17 +59,32 @@ def _learn_nested_headers(node: Any, context: Context) -> None:
                         items = header_val if isinstance(header_val, list) else [header_val]
                         for item in items:
                             text = str(item)
-                            _register_secret(context, text)
+                            if len(text) >= 4 and text not in _PLACEHOLDERS:
+                                discovered.add(text)
                             for match in _BEARER_SECRET.finditer(text):
-                                _register_secret(context, match.group(1))
+                                token = match.group(1)
+                                if len(token) >= 4 and token not in _PLACEHOLDERS:
+                                    discovered.add(token)
             else:
-                _learn_nested_headers(value, context)
+                _collect_nested_headers(value, discovered)
     elif isinstance(node, (list, tuple)):
         for item in node:
-            _learn_nested_headers(item, context)
-    elif isinstance(node, str):
+            _collect_nested_headers(item, discovered)
+    elif isinstance(node, str) and "bearer" in node.lower():
         for match in _BEARER_SECRET.finditer(node):
-            _register_secret(context, match.group(1))
+            token = match.group(1)
+            if len(token) >= 4 and token not in _PLACEHOLDERS:
+                discovered.add(token)
+
+
+def _learn_nested_headers(node: Any, context: Context) -> None:
+    """递归发现嵌套头字典中的敏感原值与 Bearer 令牌并一次性排序写入上下文。"""
+    discovered: set[str] = set()
+    _collect_nested_headers(node, discovered)
+    if discovered:
+        context.redactor.secrets = tuple(
+            sorted({*context.redactor.secrets, *discovered}, key=len, reverse=True)
+        )
 
 
 def _safe_headers(original: dict[str, Any], context: Context) -> dict[str, Any]:
@@ -113,7 +119,7 @@ def _clean_structured(node: Any, context: Context) -> Any:
             elif key_str.lower() in _HEADER_DICT_KEYS and isinstance(value, dict):
                 output[key_str] = _safe_headers(value, context)
             elif isinstance(value, (dict, list, tuple)):
-                if normalize_key(key_str) in SENSITIVE_KEYS:
+                if is_sensitive_field(key_str, value):
                     output[key_str] = REDACTED
                 else:
                     output[key_str] = _clean_structured(value, context)
@@ -140,15 +146,22 @@ def scrub_assistant_fields(
 
     context = Context()
     context.learn({"content": raw_content, "blocks": raw_blocks, "title": raw_title})
-    _learn_nested_headers(raw_blocks, context)
+    discovered: set[str] = set()
+    _collect_nested_headers(raw_blocks, discovered)
     for text_field in (raw_content, raw_title):
-        if text_field:
+        if text_field and "bearer" in text_field.lower():
             for match in _BEARER_SECRET.finditer(text_field):
-                _register_secret(context, match.group(1))
+                token = match.group(1)
+                if len(token) >= 4 and token not in _PLACEHOLDERS:
+                    discovered.add(token)
     for match in _LABELLED_PAIR.finditer(raw_content):
         key, value = match.group(1), match.group(2)
-        if is_sensitive_key(key):
-            _register_secret(context, value)
+        if is_sensitive_key(key) and len(value) >= 4 and value not in _PLACEHOLDERS:
+            discovered.add(value)
+    if discovered:
+        context.redactor.secrets = tuple(
+            sorted({*context.redactor.secrets, *discovered}, key=len, reverse=True)
+        )
 
     cleaned_content = context.text(raw_content) if raw_content else ""
     cleaned_blocks = _clean_structured(raw_blocks, context)
@@ -371,7 +384,10 @@ class AssistantThreadRepository:
                 )
                 dirty = True
 
-            for item in messages or []:
+            from datetime import timedelta
+
+            base_time = utc_now()
+            for idx, item in enumerate(messages or []):
                 if not isinstance(item, dict):
                     continue
                 item_role = str(item.get("role") or "assistant").strip()[:20] or "assistant"
@@ -394,6 +410,7 @@ class AssistantThreadRepository:
                         content=clean_content,
                         blocks_json=clean_blocks,
                         run_id=clean_run_id,
+                        created_at=base_time + timedelta(microseconds=idx),
                     )
                 )
                 dirty = True

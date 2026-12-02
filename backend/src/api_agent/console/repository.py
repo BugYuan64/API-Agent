@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
+from sqlalchemy.orm import defer
 
 from api_agent.console.models import ConsoleRequestRecord, ConsoleSubCaseRecord
 from api_agent.console.service import ConsoleRequest, ConsoleResult
@@ -356,6 +357,11 @@ class ConsoleRepository:
                 (
                     await session.scalars(
                         select(ConsoleRequestRecord)
+                        .options(
+                            defer(ConsoleRequestRecord.request_body),
+                            defer(ConsoleRequestRecord.redirects_json),
+                            defer(ConsoleRequestRecord.sse_json),
+                        )
                         .order_by(
                             ConsoleRequestRecord.created_at.desc(),
                             ConsoleRequestRecord.id.desc(),
@@ -380,7 +386,7 @@ class ConsoleRepository:
 
             items = []
             for item in records:
-                sanitize_console(item)
+                sanitize_console(item, summary_only=True)
                 items.append(_serialize_summary(item, sub_case_count=counts.get(item.id, 0)))
             return items, int(total or 0)
 

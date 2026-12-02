@@ -61,6 +61,7 @@ function nextRandomExpression(): RobotExpression {
 }
 
 function scheduleNext(): void {
+  if (typeof document !== 'undefined' && document.hidden) return
   const span = Math.max(0, props.maxIntervalMs - props.minIntervalMs)
   const delay = props.minIntervalMs + Math.floor(Math.random() * (span + 1))
   timer = window.setTimeout(() => {
@@ -71,16 +72,35 @@ function scheduleNext(): void {
 
 function cycleNow(): void {
   window.clearTimeout(timer)
+  timer = undefined
   nextRandomExpression()
   scheduleNext()
 }
 
+/** 后台标签页隐藏时暂停表情定时器，回到前台后恢复调度。 */
+function handleVisibilityChange(): void {
+  if (typeof document === 'undefined') return
+  if (document.hidden) {
+    window.clearTimeout(timer)
+    timer = undefined
+  } else if (timer === undefined) {
+    scheduleNext()
+  }
+}
+
 onMounted(() => {
   scheduleNext()
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', handleVisibilityChange)
+  }
 })
 
 onBeforeUnmount(() => {
   window.clearTimeout(timer)
+  timer = undefined
+  if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
+    document.removeEventListener('visibilitychange', handleVisibilityChange)
+  }
 })
 
 defineExpose({ expression, nextRandomExpression, EXPRESSIONS })

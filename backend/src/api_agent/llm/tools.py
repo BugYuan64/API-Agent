@@ -8,13 +8,14 @@
 
 from __future__ import annotations
 
-import inspect
+import copy
 from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_agent.infrastructure.config import Settings
+from api_agent.infrastructure.live import clamp_float, clamp_int, invoke_callback
 from api_agent.infrastructure.privacy import Context
 from api_agent.llm.schemas import FunctionDefinition, ToolDefinition
 from api_agent.llm.testing import discover_models
@@ -213,19 +214,11 @@ MODEL_TESTING_TOOL_DEFINITIONS: list[ToolDefinition] = [
 
 
 def _clamp_int(value: Any, *, default: int, low: int, high: int) -> int:
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return max(low, min(high, parsed))
+    return clamp_int(value, default, low, high)
 
 
 def _clamp_float(value: Any, *, default: float, low: float, high: float) -> float:
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return default
-    return max(low, min(high, parsed))
+    return clamp_float(value, default, low, high)
 
 
 def _normalize_protocol(raw: Any) -> ModelProtocol:
@@ -278,11 +271,7 @@ def _parse_discovered_profiles(raw: Any) -> list[ModelProfile] | None:
 
 
 async def _invoke_hook(callback: Callable[..., Any] | None, payload: Any) -> None:
-    if callback is None:
-        return
-    outcome = callback(payload)
-    if inspect.isawaitable(outcome):
-        await outcome
+    await invoke_callback(callback, payload)
 
 
 async def discover_model_testing_models(
@@ -322,6 +311,7 @@ async def discover_model_testing_models(
             "message": exc.message,
             "models": [],
         }
+    await session.rollback()
 
     try:
         response = await discover_models(
@@ -433,6 +423,7 @@ async def run_model_testing_ai_suite(
         }
 
     run_id = initial["id"]
+    await session.rollback()
     await _invoke_hook(
         on_run_bound,
         {
@@ -537,7 +528,14 @@ async def read_model_testing_sub_case(
             "run_id": clean_run_id,
             "case_id": clean_case_id,
         }
-    sub_case = await repo.get_sub_case(clean_run_id, clean_case_id)
+    sub_case = next(
+        (
+            copy.deepcopy(item)
+            for item in (run.get("sub_cases") or [])
+            if isinstance(item, dict) and item.get("case_id") == clean_case_id
+        ),
+        None,
+    )
     if sub_case is None:
         return {
             "ok": False,

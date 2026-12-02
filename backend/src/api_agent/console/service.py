@@ -172,6 +172,7 @@ async def _send(
             headers["Content-Type"] = defaults[payload.body_mode]
 
     started = time.monotonic()
+    deadline = started + payload.timeout_ms / 1000
     request_summary = {"method": payload.method, "url": url, "at": None}
     sse_options = (payload.sse_max_events, min(payload.sse_duration_ms, payload.timeout_ms))
     try:
@@ -192,6 +193,7 @@ async def _send(
                 sse_options=sse_options,
                 on_sse=on_sse,
                 follow_redirects=payload.follow_redirects,
+                deadline=deadline,
             )
             history = []
             hops: list[RedirectHop] = []
@@ -233,6 +235,7 @@ async def _send(
                     sse_options=sse_options,
                     on_sse=on_sse,
                     follow_redirects=True,
+                    deadline=deadline,
                 )
                 _origin = next_origin
             response.history = history

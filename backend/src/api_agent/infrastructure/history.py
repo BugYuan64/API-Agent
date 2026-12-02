@@ -21,27 +21,36 @@ from api_agent.execution.models import ExecutionRecord
 from api_agent.infrastructure.database import Database
 from api_agent.infrastructure.logging import (
     REDACTED,
-    SENSITIVE_KEYS,
+    is_sensitive_field,
     is_sensitive_key,
-    normalize_key,
 )
 from api_agent.infrastructure.privacy import Context, is_sensitive_pointer
 from api_agent.infrastructure.targets import redact_headers
 from api_agent.llm.models import ModelTestRunRecord
-from api_agent.streams.models import StreamSessionRecord
+from api_agent.streams.models import StreamEventRecord, StreamSessionRecord
 
 if TYPE_CHECKING:
     from api_agent.assistant.models import AssistantMessageRecord
 
 PREVIEW_LIMIT = 8 * 1024
-# 截断后的 JSON 文本里 ``"password": "value"`` 这样的键值对（含转义引号）。
-_LABELLED_PAIR = re.compile(r'"([A-Za-z_][A-Za-z0-9_]*)"\s*:\s*"((?:[^"\\]|\\.){4,})"')
+_MIGRATION_BATCH_SIZE = 200
+# 截断后的 JSON 文本里 ``"password": "value"`` / ``"x-auth-token": "value"`` 键值对（含转义引号）。
+_LABELLED_PAIR = re.compile(r'"([A-Za-z_][A-Za-z0-9_-]*)"\s*:\s*"((?:[^"\\]|\\.){4,})"')
 _BEARER_SECRET = re.compile(r"\bBearer\s+([^\s,;\"']+)", re.IGNORECASE)
 # 已脱敏的占位符不应再次被登记为"秘密"，否则重复清洗会改写占位符本身。
 _PLACEHOLDERS = {REDACTED, "[redacted]", "[PHONE]", "[EMAIL]"}
 # 历史接口对外使用的头占位符（与 ``redact_headers`` 契约一致，小写形态）。
 HEADER_PLACEHOLDERS = {"[redacted]", REDACTED}
 _HEADER_DICT_KEYS = frozenset({"headers", "request_headers", "response_headers"})
+
+
+def _merge_secrets(context: Context, discovered: set[str]) -> None:
+    """将本轮收集到的明文秘密一次性合并排序写入上下文，避免循环内 O(k^2 log k) 重排。"""
+    if not discovered:
+        return
+    merged = {*context.redactor.secrets, *discovered}
+    if len(merged) != len(context.redactor.secrets):
+        context.redactor.secrets = tuple(sorted(merged, key=len, reverse=True))
 
 
 def _safe_headers(original, *, context: Context) -> dict:
@@ -97,13 +106,13 @@ def _sanitize_body(text: str | None, mode: str, context: Context) -> str | None:
     cleaned = context.body(text, mode)
     if cleaned is None:
         return None
-    # 截断后的 JSON 无法整体解析，命名敏感值会漏学；补一轮键值扫描。
+    # 截断后的 JSON 无法整体解析，命名敏感值会漏学；补一轮键值扫描（忽略占位符保持幂等）。
+    discovered: set[str] = set()
     for match in _LABELLED_PAIR.finditer(text):
         key, value = match.group(1), match.group(2)
-        if is_sensitive_key(key) and len(value) >= 4:
-            context.redactor.secrets = tuple(
-                sorted({*context.redactor.secrets, value}, key=len, reverse=True)
-            )
+        if is_sensitive_key(key) and len(value) >= 4 and value not in _PLACEHOLDERS:
+            discovered.add(value)
+    _merge_secrets(context, discovered)
     if context.redactor.secrets:
         cleaned = context.text(cleaned)
     return cleaned or None
@@ -116,36 +125,35 @@ def _learn_header_secret(context: Context, value) -> None:
     自由文本里的常见词一并替换，既过度脱敏又破坏幂等（占位符本身再次被匹配）。
     已是占位符的值不重复登记，保证重复清洗返回“未改动”。
     """
+    discovered: set[str] = set()
     for item in value if isinstance(value, list) else [value]:
         text = str(item)
         if len(text) >= 4 and text not in _PLACEHOLDERS:
-            context.redactor.secrets = tuple(
-                sorted({*context.redactor.secrets, text}, key=len, reverse=True)
-            )
-        for match in _BEARER_SECRET.finditer(text):
-            token = match.group(1)
-            if len(token) >= 4 and token not in _PLACEHOLDERS:
-                context.redactor.secrets = tuple(
-                    sorted({*context.redactor.secrets, token}, key=len, reverse=True)
-                )
+            discovered.add(text)
+        if "bearer" in text.lower():
+            for match in _BEARER_SECRET.finditer(text):
+                token = match.group(1)
+                if len(token) >= 4 and token not in _PLACEHOLDERS:
+                    discovered.add(token)
+    _merge_secrets(context, discovered)
 
 
 def _learn_labelled_pairs(text: str | None, context: Context) -> None:
     """从可能被截断或混排的文本中扫描 ``"key": "value"`` 敏感值与 Bearer 令牌并登记。"""
     if not text:
         return
-    for match in _LABELLED_PAIR.finditer(text):
-        key, value = match.group(1), match.group(2)
-        if is_sensitive_key(key) and len(value) >= 4 and value not in _PLACEHOLDERS:
-            context.redactor.secrets = tuple(
-                sorted({*context.redactor.secrets, value}, key=len, reverse=True)
-            )
-    for match in _BEARER_SECRET.finditer(text):
-        token = match.group(1)
-        if len(token) >= 4 and token not in _PLACEHOLDERS:
-            context.redactor.secrets = tuple(
-                sorted({*context.redactor.secrets, token}, key=len, reverse=True)
-            )
+    discovered: set[str] = set()
+    if '"' in text and ":" in text:
+        for match in _LABELLED_PAIR.finditer(text):
+            key, value = match.group(1), match.group(2)
+            if is_sensitive_key(key) and len(value) >= 4 and value not in _PLACEHOLDERS:
+                discovered.add(value)
+    if "bearer" in text.lower():
+        for match in _BEARER_SECRET.finditer(text):
+            token = match.group(1)
+            if len(token) >= 4 and token not in _PLACEHOLDERS:
+                discovered.add(token)
+    _merge_secrets(context, discovered)
 
 
 def _learn_nested_headers(node, context: Context) -> None:
@@ -178,7 +186,7 @@ def _sanitize_json_payload(node, context: Context):
             elif key_str.lower() in _HEADER_DICT_KEYS and isinstance(value, dict):
                 output[key_str] = _safe_headers(value, context=context)
             elif isinstance(value, (dict, list, tuple)):
-                if normalize_key(key_str) in SENSITIVE_KEYS:
+                if is_sensitive_field(key_str, value):
                     output[key_str] = REDACTED
                 else:
                     output[key_str] = _sanitize_json_payload(value, context)
@@ -197,17 +205,24 @@ def sanitize_console(
     *,
     full_body: str | None = None,
     full_response: str | None = None,
+    summary_only: bool = False,
 ) -> bool:
     """就地清洗一条控制台历史，返回是否有字段被改写。
 
     参数：``full_body``/``full_response`` 是**截断前**的完整正文。
     预览会被切到 8 KiB，命名敏感字段（如 ``password``）可能正好落在切点之后；
     只用预览学习就会漏掉它，进而漏掉它在响应里的兄弟回显。
-    迁移旧行时没有完整原文，只能退化为“按预览学习”。
+    ``summary_only=True`` 供列表接口配合 ``defer(...)`` 跳过未加载的大字段
+    （``request_body``/``redirects_json``/``sse_json``），避免触发异步懒加载与无谓扫描。
     """
     context = Context()
-    request_body = full_body if full_body is not None else record.request_body
+    request_body = (
+        None if summary_only else (full_body if full_body is not None else record.request_body)
+    )
     body_source = request_body if request_body is not None else record.body_preview
+    response_source = full_response if full_response is not None else record.response_preview
+    raw_redirects = None if summary_only else record.redirects_json
+    raw_sse = None if summary_only else record.sse_json
     # 第一遍：学习全部明文字段中的敏感值（含 URL 查询串、请求头、响应体、错误消息）。
     # 敏感头的原值必须在 redact 之前学习，否则错误消息里对它的回显无从识别。
     context.learn(
@@ -215,14 +230,12 @@ def sanitize_console(
             "request_headers": record.request_headers or {},
             "response_headers": record.response_headers or {},
             "body": _jsonable(body_source),
-            "response": _jsonable(
-                full_response if full_response is not None else record.response_preview
-            ),
+            "response": _jsonable(response_source),
             "error_message": record.error_message,
             "title": record.title,
             "summary": record.summary,
-            "redirects_json": record.redirects_json,
-            "sse_json": record.sse_json,
+            "redirects_json": raw_redirects,
+            "sse_json": raw_sse,
         }
     )
     for name, value in (record.request_headers or {}).items():
@@ -231,48 +244,53 @@ def sanitize_console(
     for name, value in (record.response_headers or {}).items():
         if is_sensitive_key(name):
             _learn_header_secret(context, value)
-    _learn_nested_headers(record.redirects_json, context)
-    _learn_nested_headers(record.sse_json, context)
-    context.body(body_source or "", record.body_mode or "json")
-    if full_response:
-        context.body(full_response, "json")
-    if record.error_message:
-        # 错误消息里常带目标回显或旧头值，先当作自由文本学习一遍。
-        context.text(record.error_message)
-    for text_field in (record.title, record.summary, record.error_message):
+    if not summary_only:
+        _learn_nested_headers(raw_redirects, context)
+        _learn_nested_headers(raw_sse, context)
+    for text_field in (
+        body_source,
+        response_source,
+        record.title,
+        record.summary,
+        record.error_message,
+    ):
         _learn_labelled_pairs(text_field, context)
 
     url = context.text(record.url) if record.url else record.url
     headers = _safe_headers(record.request_headers, context=context)
     body = _sanitize_body(body_source, record.body_mode or "json", context)
     response_headers = _safe_headers(record.response_headers, context=context)
-    response_body = _sanitize_body(record.response_preview, "json", context)
+    # 始终先在截断前的完整响应正文上脱敏，再按 PREVIEW_LIMIT 截断，杜绝跨 8KiB 边界的凭据残片泄漏。
+    response_body = _sanitize_body(response_source, "json", context)
     error_message = context.text(record.error_message) if record.error_message else None
     title = context.text(record.title) if record.title else record.title
     summary = context.text(record.summary) if record.summary else record.summary
-    redirects_json = (
-        _sanitize_json_payload(record.redirects_json, context)
-        if record.redirects_json is not None
-        else None
-    )
-    sse_json = (
-        _sanitize_json_payload(record.sse_json, context) if record.sse_json is not None else None
-    )
 
-    changed = False
-    for field, value in (
+    updates: list[tuple[str, object]] = [
         ("url", url),
         ("request_headers", headers),
         ("body_preview", body[:PREVIEW_LIMIT] if body else None),
-        ("request_body", body if request_body is not None else None),
         ("response_headers", response_headers),
         ("response_preview", response_body[:PREVIEW_LIMIT] if response_body else None),
         ("error_message", error_message),
         ("title", title),
         ("summary", summary),
-        ("redirects_json", redirects_json),
-        ("sse_json", sse_json),
-    ):
+    ]
+    if not summary_only:
+        redirects_json = (
+            _sanitize_json_payload(raw_redirects, context) if raw_redirects is not None else None
+        )
+        sse_json = _sanitize_json_payload(raw_sse, context) if raw_sse is not None else None
+        updates.extend(
+            [
+                ("request_body", body if request_body is not None else None),
+                ("redirects_json", redirects_json),
+                ("sse_json", sse_json),
+            ]
+        )
+
+    changed = False
+    for field, value in updates:
         if getattr(record, field) != value:
             setattr(record, field, value)
             changed = True
@@ -311,10 +329,7 @@ def sanitize_console_sub_case(
     _learn_nested_headers(record.redirects_json, context)
     _learn_nested_headers(record.sse_json, context)
     _learn_nested_headers(record.assertion_summary, context)
-    context.body(body_source or "", record.body_mode or "json")
-    if full_response:
-        context.body(full_response, "json")
-    for text_field in (record.label, record.error_message):
+    for text_field in (body_source, response_source, record.label, record.error_message):
         _learn_labelled_pairs(text_field, context)
 
     label = context.text(record.label) if record.label else record.label
@@ -326,7 +341,7 @@ def sanitize_console_sub_case(
         if record.response_headers is not None
         else None
     )
-    cleaned_response = _sanitize_body(record.response_preview, "json", context)
+    cleaned_response = _sanitize_body(response_source, "json", context)
     error_message = context.text(record.error_message) if record.error_message else None
     redirects_json = (
         _sanitize_json_payload(record.redirects_json, context)
@@ -362,7 +377,7 @@ def sanitize_console_sub_case(
 
 
 def sanitize_stream(record: StreamSessionRecord) -> bool:
-    """清洗地址、头和预置消息，保护同一会话表单内的敏感值。"""
+    """清洗地址、头、关闭原因、断言备注和预置消息，保护同一会话表单内的敏感值。"""
     context = Context()
     context.learn(
         {
@@ -371,13 +386,22 @@ def sanitize_stream(record: StreamSessionRecord) -> bool:
             "case_label": record.case_label,
             "summary": record.summary,
             "error_message": record.error_message,
+            "close_reason": record.close_reason,
+            "settings": record.settings,
         }
     )
     for name, value in (record.request_headers or {}).items():
         if is_sensitive_key(name):
             _learn_header_secret(context, value)
-    for text_field in (record.title, record.case_label, record.summary, record.error_message):
+    for text_field in (
+        record.title,
+        record.case_label,
+        record.summary,
+        record.error_message,
+        record.close_reason,
+    ):
         _learn_labelled_pairs(text_field, context)
+    _learn_nested_headers(record.settings, context)
     scheduled = record.scheduled_messages
     if scheduled is not None:
         for message in scheduled:
@@ -386,9 +410,15 @@ def sanitize_stream(record: StreamSessionRecord) -> bool:
     url = context.text(record.url) if record.url else record.url
     headers = _safe_headers(record.request_headers, context=context)
     error_message = context.text(record.error_message) if record.error_message else None
+    close_reason = context.text(record.close_reason) if record.close_reason else record.close_reason
     title = context.text(record.title) if record.title else record.title
     case_label = context.text(record.case_label) if record.case_label else record.case_label
     summary = context.text(record.summary) if record.summary else record.summary
+    settings_val = record.settings
+    if isinstance(settings_val, dict) and "case_notes" in settings_val:
+        next_settings = dict(settings_val)
+        next_settings["case_notes"] = _sanitize_json_payload(settings_val["case_notes"], context)
+        settings_val = next_settings
 
     changed = False
     for field, value in (
@@ -396,10 +426,29 @@ def sanitize_stream(record: StreamSessionRecord) -> bool:
         ("request_headers", headers),
         ("scheduled_messages", scheduled),
         ("error_message", error_message),
+        ("close_reason", close_reason),
         ("title", title),
         ("case_label", case_label),
         ("summary", summary),
+        ("settings", settings_val),
     ):
+        if getattr(record, field) != value:
+            setattr(record, field, value)
+            changed = True
+    return changed
+
+
+def sanitize_stream_event(record: StreamEventRecord, *, context: Context | None = None) -> bool:
+    """清洗非二进制 WebSocket 事件的载荷与事件名，防止明文令牌或密码落入 stream_events。"""
+    active_ctx = context if context is not None else Context()
+    event_name = active_ctx.text(record.event_name) if record.event_name else record.event_name
+    data = record.data
+    if record.kind != "binary" and isinstance(data, str) and data:
+        _learn_labelled_pairs(data, active_ctx)
+        scrubbed = _sanitize_body(data, "json", active_ctx)
+        data = scrubbed if scrubbed is not None else ""
+    changed = False
+    for field, value in (("event_name", event_name), ("data", data)):
         if getattr(record, field) != value:
             setattr(record, field, value)
             changed = True
@@ -607,36 +656,50 @@ def sanitize_assistant_message(record: "AssistantMessageRecord") -> bool:
     return changed
 
 
-async def sanitize_history(database: Database) -> int:
-    """启动时迁移：把库里仍在的历史行就地清洗一次，返回被改写的行数。
+async def _sanitize_table_in_batches(session, model, sanitizer) -> int:
+    """按主键分页批量扫描并就地清洗单张历史表，避免启动时全表加载导致 O(DB) 峰值内存。"""
+    changed = 0
+    last_id: str | None = None
+    while True:
+        stmt = select(model).order_by(model.id.asc()).limit(_MIGRATION_BATCH_SIZE)
+        if last_id is not None:
+            stmt = stmt.where(model.id > last_id)
+        rows = (await session.scalars(stmt)).all()
+        if not rows:
+            break
+        batch_changed = 0
+        for row in rows:
+            if sanitizer(row):
+                batch_changed += 1
+        last_id = rows[-1].id
+        if batch_changed:
+            await session.commit()
+            changed += batch_changed
+        session.expunge_all()
+    return changed
 
-    实现：分别扫描控制台历史、子用例快照、长连接会话、计划执行记录、模型测试任务及助手消息表；
-    每行改动后统一提交。幂等性由内容比较保证——已清洗的行再次执行不会产生新改动，返回 0。
+
+async def sanitize_history(database: Database) -> int:
+    """启动时迁移：把库里仍在的历史行分批就地清洗一次，返回被改写的行数。
+
+    实现：按主键游标分批扫描控制台历史、子用例快照、长连接会话、长连接事件、计划执行记录、
+    模型测试任务及助手消息表；仅改动批次提交，避免大库启动时占用过高内存。
+    幂等性由内容比较保证——已清洗的行再次执行不会产生新改动，返回 0。
     """
     from api_agent.assistant.models import AssistantMessageRecord
 
     changed = 0
     async with database.session() as session:
-        for record in (await session.scalars(select(ConsoleRequestRecord))).all():
-            if sanitize_console(record):
-                changed += 1
-        for sub_case in (await session.scalars(select(ConsoleSubCaseRecord))).all():
-            if sanitize_console_sub_case(sub_case):
-                changed += 1
-        for stream in (await session.scalars(select(StreamSessionRecord))).all():
-            if sanitize_stream(stream):
-                changed += 1
-        for execution in (await session.scalars(select(ExecutionRecord))).all():
-            if sanitize_execution(execution):
-                changed += 1
-        for run in (await session.scalars(select(ModelTestRunRecord))).all():
-            if sanitize_model_test_run(run):
-                changed += 1
-        for message in (await session.scalars(select(AssistantMessageRecord))).all():
-            if sanitize_assistant_message(message):
-                changed += 1
-        if changed:
-            await session.commit()
+        for model, sanitizer in (
+            (ConsoleRequestRecord, sanitize_console),
+            (ConsoleSubCaseRecord, sanitize_console_sub_case),
+            (StreamSessionRecord, sanitize_stream),
+            (StreamEventRecord, sanitize_stream_event),
+            (ExecutionRecord, sanitize_execution),
+            (ModelTestRunRecord, sanitize_model_test_run),
+            (AssistantMessageRecord, sanitize_assistant_message),
+        ):
+            changed += await _sanitize_table_in_batches(session, model, sanitizer)
     return changed
 
 
@@ -650,4 +713,5 @@ __all__ = [
     "sanitize_history",
     "sanitize_model_test_run",
     "sanitize_stream",
+    "sanitize_stream_event",
 ]

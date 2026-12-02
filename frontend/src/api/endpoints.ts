@@ -3,7 +3,7 @@
  *  每个函数只做「拼路径 + 声明类型」，不处理加载态与错误展示——
  *  那是页面与 store 的职责。 */
 
-import { ApiError, readConsoleFrames, request } from './client'
+import { ApiError, readConsoleFrames, readNdjsonStream, request } from './client'
 import type {
   AgentDiagnosis,
   AgentRun,
@@ -64,51 +64,6 @@ import type {
   StreamSuiteStatus,
 } from './types'
 
-/** 逐行消费 application/x-ndjson 响应流，统一处理 UTF-8 分片、尾部缓冲与 reader 回收。 */
-async function readNdjsonStream<TFrame, TResult>(
-  response: Response,
-  incompleteMessage: string,
-  handleFrame: (frame: TFrame) => { done: true; value: TResult } | null,
-): Promise<TResult> {
-  const incomplete = () => new ApiError(0, 'incomplete_stream', incompleteMessage)
-  if (!response.body || !response.headers.get('content-type')?.startsWith('application/x-ndjson')) {
-    throw incomplete()
-  }
-  const reader = response.body.getReader()
-  const decoder = new TextDecoder()
-  let pending = ''
-
-  const consumeLine = (rawLine: string): { done: true; value: TResult } | null => {
-    const trimmed = rawLine.trim()
-    if (!trimmed) return null
-    const frame = JSON.parse(trimmed) as TFrame
-    return handleFrame(frame)
-  }
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read()
-      if (done) {
-        const trailing = pending + decoder.decode()
-        if (trailing.trim()) {
-          const outcome = consumeLine(trailing)
-          if (outcome?.done) return outcome.value
-        }
-        throw incomplete()
-      }
-      const lines = (pending + decoder.decode(value, { stream: true })).split('\n')
-      pending = lines.pop() ?? ''
-      for (const line of lines) {
-        const outcome = consumeLine(line)
-        if (outcome?.done) return outcome.value
-      }
-    }
-  } finally {
-    await reader.cancel().catch(() => {})
-    reader.releaseLock()
-  }
-}
-
 /** 逐段编码 FastAPI `:path` 路径参数，保留 `/` 分隔符同时安全转义 `:`, `?`, `#` 等字符。 */
 function encodePathParam(value: string): string {
   return value.split('/').map(encodeURIComponent).join('/')
@@ -130,28 +85,28 @@ export const createProject = (body: { name: string; description: string }) =>
 /** 读取指定项目的环境分页；不自动选择当前环境，项目不存在或管理失败由调用方处理。 */
 export const listEnvironments = (projectId: string, limit = 50, offset = 0) =>
   request<Paged<Environment>>(
-    `/api/projects/${projectId}/environments?limit=${limit}&offset=${offset}`,
+    `/api/projects/${encodeURIComponent(projectId)}/environments?limit=${limit}&offset=${offset}`,
   )
 
 /** 在指定项目下创建环境初始版本；输入含授权范围和认证引用，返回环境记录，校验失败抛 ApiError。 */
 export const createEnvironment = (projectId: string, body: EnvironmentInput) =>
-  request<Environment>(`/api/projects/${projectId}/environments`, { method: 'POST', body })
+  request<Environment>(`/api/projects/${encodeURIComponent(projectId)}/environments`, { method: 'POST', body })
 
 /** 读取环境的当前或指定版本配置；未给版本时由后端选择当前版本，读取失败抛 ApiError。 */
 export const getEnvironment = (environmentId: string, version?: number) =>
   request<Environment>(
-    `/api/environments/${environmentId}${version ? `?version=${version}` : ''}`,
+    `/api/environments/${encodeURIComponent(environmentId)}${version ? `?version=${version}` : ''}`,
   )
 
 /** 按环境 ID 读取全部版本快照；只读查询，不切换当前版本，失败抛 ApiError。 */
 export const environmentHistory = (environmentId: string) =>
-  request<EnvironmentHistory>(`/api/environments/${environmentId}/versions`)
+  request<EnvironmentHistory>(`/api/environments/${encodeURIComponent(environmentId)}/versions`)
 
 /** 带 expected_version 追加环境配置版本并返回更新记录；过期版本冲突由后端拒绝并抛 ApiError。 */
 export const updateEnvironment = (
   environmentId: string,
   body: Omit<EnvironmentInput, 'name'> & { expected_version: number },
-) => request<Environment>(`/api/environments/${environmentId}`, { method: 'PUT', body })
+) => request<Environment>(`/api/environments/${encodeURIComponent(environmentId)}`, { method: 'PUT', body })
 
 /* ---------- 控制台请求 ---------- */
 /** 发送一次目标请求，从同一管理响应逐条读取 SSE 事件及最终结果。 */
@@ -225,7 +180,7 @@ export const getConsoleSubCase = (recordId: string, caseId: string, signal?: Abo
 
 /** 按记录 ID 删除一条 HTTP 历史；成功返回空结果，失败抛 ApiError，由调用方同步列表。 */
 export const deleteConsoleHistory = (recordId: string) =>
-  request<null>(`/api/console/history/${recordId}`, { method: 'DELETE' })
+  request<null>(`/api/console/history/${encodeURIComponent(recordId)}`, { method: 'DELETE' })
 
 /** 清空 HTTP 请求历史；不影响长连接或计划执行记录，管理失败抛 ApiError。 */
 export const clearConsoleHistory = () =>
@@ -304,22 +259,22 @@ export const cancelStreamSuite = (suiteId: string) =>
 
 /** 删除一条长连接会话及其事件时间线；在跑的会话会先收尾，不存在时抛 ApiError。 */
 export const deleteStream = (sessionId: string) =>
-  request<null>(`/api/streams/${sessionId}`, { method: 'DELETE' })
+  request<null>(`/api/streams/${encodeURIComponent(sessionId)}`, { method: 'DELETE' })
 
 /** 从 after 游标增量读取会话事件，可使用 waitMs 长轮询并传 signal 取消；管理截止时间额外预留 15 秒，返回结束与是否仍有事件两个独立标记。 */
 export const readStream = (sessionId: string, after: number, waitMs = 1000, signal?: AbortSignal) =>
   request<StreamEventPage>(
-    `/api/streams/${sessionId}?after=${after}&wait_ms=${waitMs}`,
+    `/api/streams/${encodeURIComponent(sessionId)}?after=${after}&wait_ms=${waitMs}`,
     { signal, timeoutMs: waitMs + 15_000 },
   )
 
 /** 向指定会话提交一条消息并返回会话摘要；协议或会话状态不允许时由服务端拒绝并抛 ApiError。 */
 export const sendStreamMessage = (sessionId: string, message: string) =>
-  request<StreamSession>(`/api/streams/${sessionId}/send`, { method: 'POST', body: { message } })
+  request<StreamSession>(`/api/streams/${encodeURIComponent(sessionId)}/send`, { method: 'POST', body: { message } })
 
 /** 请求结束后端会话并返回更新摘要；不负责停止浏览器轮询，管理失败抛 ApiError。 */
 export const stopStream = (sessionId: string) =>
-  request<StreamSession>(`/api/streams/${sessionId}/stop`, { method: 'POST' })
+  request<StreamSession>(`/api/streams/${encodeURIComponent(sessionId)}/stop`, { method: 'POST' })
 
 
 /* ---------- 计划执行 ---------- */
@@ -347,7 +302,7 @@ export const listExecutions = (limit = 50, offset = 0) =>
 
 /** 删除一条执行历史；只删回看记录，不影响目标状态或 AI 编排证据，不存在时抛 ApiError。 */
 export const deleteExecution = (executionId: string) =>
-  request<null>(`/api/executions/${executionId}`, { method: 'DELETE' })
+  request<null>(`/api/executions/${encodeURIComponent(executionId)}`, { method: 'DELETE' })
 
 /* ---------- 大模型动态设置 ---------- */
 /** 读取模型设置与密钥存在标志；响应不包含已保存密钥明文，管理失败抛 ApiError。 */
@@ -427,54 +382,21 @@ export const probeProviderModelsStream = (
     body,
     timeoutMs: 600_000,
     signal,
-    readResponse: async response => {
-      const incomplete = () => new ApiError(0, 'incomplete_stream', '模型探测结果流提前结束')
-      if (!response.body || !response.headers.get('content-type')?.startsWith('application/x-ndjson')) {
-        throw incomplete()
-      }
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let pending = ''
-      let finalResult: ModelProbeResult | null = null
-
-      const consumeLine = (rawLine: string): ModelProbeResult | null => {
-        const trimmed = rawLine.trim()
-        if (!trimmed) return null
-        const frame = JSON.parse(trimmed) as ModelProbeStreamFrame
-        onFrame(frame)
-        if (frame.type === 'error') {
-          throw new ApiError(502, frame.code ?? 'probe_stream_error', frame.message ?? '模型探测流异常中断')
-        }
-        if (frame.type === 'done') {
-          finalResult = frame.result
-          return frame.result
-        }
-        return null
-      }
-
-      try {
-        while (true) {
-          const { value, done } = await reader.read()
-          if (done) {
-            if (pending.trim()) {
-              const trailing = consumeLine(pending)
-              if (trailing) return trailing
-            }
-            if (finalResult) return finalResult
-            throw incomplete()
+    readResponse: response =>
+      readNdjsonStream<ModelProbeStreamFrame, ModelProbeResult>(
+        response,
+        '模型探测结果流提前结束',
+        frame => {
+          onFrame(frame)
+          if (frame.type === 'error') {
+            throw new ApiError(502, frame.code ?? 'probe_stream_error', frame.message ?? '模型探测流异常中断')
           }
-          const lines = (pending + decoder.decode(value, { stream: true })).split('\n')
-          pending = lines.pop() ?? ''
-          for (const line of lines) {
-            const doneResult = consumeLine(line)
-            if (doneResult) return doneResult
+          if (frame.type === 'done') {
+            return { done: true, value: frame.result }
           }
-        }
-      } finally {
-        await reader.cancel().catch(() => {})
-        reader.releaseLock()
-      }
-    },
+          return null
+        },
+      ),
   })
 
 /** 启动持久化后台模型探测任务，立即返回 202 初始详情，跨页切换不中断执行。 */
@@ -644,24 +566,22 @@ export const startAgentRun = (body: AgentRunInput) =>
   request<AgentRun>('/api/agent/runs', { method: 'POST', body, timeoutMs: 30_000 })
 
 /** 按编排运行 ID 读取完整快照；不自动轮询或过滤迟到响应，管理失败抛 ApiError。 */
-export const getAgentRun = (runId: string) => request<AgentRun>(`/api/agent/runs/${runId}`)
+export const getAgentRun = (runId: string) =>
+  request<AgentRun>(`/api/agent/runs/${encodeURIComponent(runId)}`)
 
 /** 提交编排运行取消并返回最新状态；管理请求上限 30 秒，实际终态由后端裁定，失败抛 ApiError。 */
 export const cancelAgentRun = (runId: string) =>
-  request<AgentRun>(`/api/agent/runs/${runId}/cancel`, { method: 'POST', timeoutMs: 30_000 })
+  request<AgentRun>(`/api/agent/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST', timeoutMs: 30_000 })
 
 /** 删除一次编排运行的证据文件；运行中会以 409 拒绝，须先取消，失败抛 ApiError。 */
 export const deleteAgentRun = (runId: string) =>
-  request<null>(`/api/agent/runs/${runId}`, { method: 'DELETE' })
+  request<null>(`/api/agent/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' })
 
-/** 按编排 ID 读取 Markdown 报告原文；使用直接 fetch，不采用 JSON request 的超时与 ApiError 包装，非成功状态抛 Error。 */
-export const getAgentReport = async (runId: string): Promise<string> => {
-  const response = await fetch(`/api/agent/runs/${runId}/report`)
-  if (!response.ok) {
-    throw new Error(`report request failed: ${response.status}`)
-  }
-  return response.text()
-}
+/** 按编排 ID 读取 Markdown 报告原文；统一经 request 走超时与 ApiError 归一化。 */
+export const getAgentReport = (runId: string) =>
+  request<string>(`/api/agent/runs/${encodeURIComponent(runId)}/report`, {
+    readResponse: response => response.text(),
+  })
 
 /** 提交已有执行 ID 与契约进行显式 AI 诊断，返回证据和假设；管理链路上限 120 秒，不修改已保存执行结果，失败抛 ApiError。 */
 export const diagnoseExecution = (

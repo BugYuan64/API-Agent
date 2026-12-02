@@ -3,7 +3,6 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Query, Request, Response
-from fastapi.responses import StreamingResponse
 
 from api_agent.infrastructure.api import (
     ApiError,
@@ -14,6 +13,7 @@ from api_agent.infrastructure.api import (
     paginate,
 )
 from api_agent.infrastructure.history import sanitize_stream
+from api_agent.infrastructure.live import ndjson_response
 from api_agent.infrastructure.targets import TargetError
 from api_agent.streams.models import StreamSessionRecord
 from api_agent.streams.repository import StreamRepository
@@ -122,11 +122,7 @@ async def live_stream_suite(suite_id: str, request: Request):
         record = await repo.get_session(suite_id)
         if record is None:
             raise not_found("Stream suite")
-    return StreamingResponse(
-        suites.observe(suite_id),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
-    )
+    return ndjson_response(suites.observe(suite_id))
 
 
 @router.post("/suites/{suite_id}/cancel", response_model=StreamSuiteStatusResponse)

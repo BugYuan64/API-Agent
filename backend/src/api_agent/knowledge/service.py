@@ -79,22 +79,39 @@ def _tokenize_mixed(text: str) -> set[str]:
     return tokens
 
 
-def _lexical_score(query_tokens: set[str], query_lower: str, chunk: KnowledgeChunk) -> float:
-    if not query_tokens:
-        return 0.0
+def _precompute_chunk_tokens(
+    chunk: KnowledgeChunk,
+) -> tuple[frozenset[str], frozenset[str], frozenset[str], tuple[str, ...]]:
+    """预计算静态知识分块的三组词法 token 集合，避免每次检索重复执行分词正则。"""
     title_text = f"{chunk.category} {chunk.title} {chunk.section}".lower()
     keyword_text = " ".join(chunk.keywords).lower()
     body_text = chunk.content.lower()
+    return (
+        frozenset(_tokenize_mixed(title_text)),
+        frozenset(_tokenize_mixed(keyword_text)),
+        frozenset(_tokenize_mixed(body_text)),
+        tuple(kw.lower() for kw in chunk.keywords),
+    )
 
-    title_tokens = _tokenize_mixed(title_text)
-    keyword_tokens = _tokenize_mixed(keyword_text)
-    body_tokens = _tokenize_mixed(body_text)
+
+def _lexical_score(
+    query_tokens: set[str],
+    query_lower: str,
+    chunk: KnowledgeChunk,
+    precomputed: tuple[frozenset[str], frozenset[str], frozenset[str], tuple[str, ...]]
+    | None = None,
+) -> float:
+    if not query_tokens:
+        return 0.0
+    title_tokens, keyword_tokens, body_tokens, lower_keywords = (
+        precomputed if precomputed is not None else _precompute_chunk_tokens(chunk)
+    )
 
     title_overlap = len(query_tokens & title_tokens)
     keyword_overlap = len(query_tokens & keyword_tokens)
     body_overlap = len(query_tokens & body_tokens)
 
-    exact_keyword_bonus = sum(1.5 for kw in chunk.keywords if kw.lower() in query_lower)
+    exact_keyword_bonus = sum(1.5 for kw in lower_keywords if kw in query_lower)
     raw = title_overlap * 2.2 + keyword_overlap * 2.5 + body_overlap * 1.0 + exact_keyword_bonus
     denom = max(len(query_tokens) * 2.0, 1.0)
     return round(min(raw / denom, 1.0), 4)
@@ -108,7 +125,11 @@ class KnowledgeBaseService:
         self.store = KnowledgeStore(settings.artifact_dir / "knowledge")
         self._chunks = build_corpus_chunks()
         self._chunk_map = {item.chunk_id: item for item in self._chunks}
+        self._chunk_tokens = {
+            item.chunk_id: _precompute_chunk_tokens(item) for item in self._chunks
+        }
         self._corpus_hash = corpus_hash(self._chunks)
+        self._build_lock = asyncio.Lock()
 
     def close(self) -> None:
         """释放底层 Chroma 存储句柄。"""
@@ -144,7 +165,18 @@ class KnowledgeBaseService:
 
         if config.get("use_llm_endpoint", True):
             effective_url = fallback_url or custom_url
-            effective_key = custom_key or fallback_key
+            if fallback_url:
+                # 仅当 custom_key 所属地址与生效地址同源（或未单独指定异源 custom_url）时才复用，
+                # 防止跨源泄露密钥。
+                allow_custom_key = custom_key and (
+                    not custom_url or same_origin(custom_url, fallback_url)
+                )
+                effective_key = custom_key if allow_custom_key else fallback_key
+            else:
+                allow_fallback_key = fallback_key and (
+                    fallback_url and same_origin(fallback_url, custom_url)
+                )
+                effective_key = custom_key or (fallback_key if allow_fallback_key else None)
         else:
             effective_url = custom_url
             effective_key = custom_key
@@ -252,7 +284,9 @@ class KnowledgeBaseService:
         if payload.api_key is not None:
             next_key = payload.api_key.strip() or None
         else:
-            if payload.use_llm_endpoint or same_origin(current.get("base_url"), next_url):
+            # 只要自定义 base_url 跨源变更，一律清除旧密钥，防止后续切回自定义端点时误发往异源。
+            current_url = _normalize_endpoint(current.get("base_url"))
+            if current_url == next_url or same_origin(current_url, next_url):
                 next_key = current.get("api_key")
             else:
                 next_key = None
@@ -352,7 +386,10 @@ class KnowledgeBaseService:
                         not isinstance(vec, list)
                         or not vec
                         or not all(
-                            isinstance(x, (int, float)) and not isinstance(x, bool) for x in vec
+                            isinstance(x, (int, float))
+                            and not isinstance(x, bool)
+                            and math.isfinite(x)
+                            for x in vec
                         )
                     ):
                         raise KnowledgeError(
@@ -367,88 +404,94 @@ class KnowledgeBaseService:
         self, llm_fallback: dict[str, Any] | None = None
     ) -> KnowledgeBuildResponse:
         """为全部项目功能知识分块生成向量并持久化写入 Chroma 向量库。"""
-        config = self.store.read_config()
-        effective_url, effective_key, model = self._effective_connection(config, llm_fallback)
-        if not config.get("enabled", True):
-            raise KnowledgeError(
-                "embedding_disabled",
-                "向量知识库当前处于停用状态，请先启用后再构建",
-                status_code=400,
-            )
-        if not effective_url or not model:
-            raise KnowledgeError(
-                "embedding_not_configured",
-                "尚未配置向量模型（Embedding Model）或接口地址，请先保存配置后再构建向量知识库",
-                status_code=400,
-            )
+        async with self._build_lock:
+            config = await asyncio.to_thread(self.store.read_config)
+            effective_url, effective_key, model = self._effective_connection(config, llm_fallback)
+            if not config.get("enabled", True):
+                raise KnowledgeError(
+                    "embedding_disabled",
+                    "向量知识库当前处于停用状态，请先启用后再构建",
+                    status_code=400,
+                )
+            if not effective_url or not model:
+                raise KnowledgeError(
+                    "embedding_not_configured",
+                    "尚未配置向量模型（Embedding Model）或接口地址，请先保存配置后再构建向量知识库",
+                    status_code=400,
+                )
 
-        started = time.monotonic()
-        texts = [
-            f"{chunk.category} | {chunk.title} - {chunk.section}\n"
-            f"关键词：{', '.join(chunk.keywords)}\n{chunk.content}"
-            for chunk in self._chunks
-        ]
-        try:
-            vectors = await self.embed_texts(
-                texts,
-                base_url=effective_url,
-                api_key=effective_key,
-                model=model,
-                timeout_seconds=float(config.get("timeout_seconds", 30.0)),
-                dimensions=config.get("dimensions"),
-            )
-        except KnowledgeError as error:
-            config["last_error"] = error.message
-            self.store.save_config(config)
-            raise
+            started = time.monotonic()
+            texts = [
+                f"{chunk.category} | {chunk.title} - {chunk.section}\n"
+                f"关键词：{', '.join(chunk.keywords)}\n{chunk.content}"
+                for chunk in self._chunks
+            ]
+            try:
+                vectors = await self.embed_texts(
+                    texts,
+                    base_url=effective_url,
+                    api_key=effective_key,
+                    model=model,
+                    timeout_seconds=float(config.get("timeout_seconds", 30.0)),
+                    dimensions=config.get("dimensions"),
+                )
+            except KnowledgeError as error:
+                # 重新读取最新配置后再写 last_error，避免覆盖构建期间并发保存的新配置。
+                latest_cfg = await asyncio.to_thread(self.store.read_config)
+                latest_cfg["last_error"] = error.message
+                await asyncio.to_thread(self.store.save_config, latest_cfg)
+                raise
 
-        dims = len(vectors[0]) if vectors else 0
-        if dims <= 0 or any(len(vec) != dims for vec in vectors):
-            raise KnowledgeError(
-                "embedding_dimension_mismatch",
-                "向量接口返回的维度不一致，构建已取消",
-                status_code=502,
-            )
+            dims = len(vectors[0]) if vectors else 0
+            if dims <= 0 or any(len(vec) != dims for vec in vectors):
+                raise KnowledgeError(
+                    "embedding_dimension_mismatch",
+                    "向量接口返回的维度不一致，构建已取消",
+                    status_code=502,
+                )
 
-        built_at = datetime.now(UTC).isoformat()
-        entries = [
-            {
-                "chunk_id": chunk.chunk_id,
-                "doc_id": chunk.doc_id,
-                "category": chunk.category,
-                "title": chunk.title,
-                "section": chunk.section,
-                "keywords": list(chunk.keywords),
-                "content": chunk.content,
-                "vector": vector,
+            built_at = datetime.now(UTC).isoformat()
+            entries = [
+                {
+                    "chunk_id": chunk.chunk_id,
+                    "doc_id": chunk.doc_id,
+                    "category": chunk.category,
+                    "title": chunk.title,
+                    "section": chunk.section,
+                    "keywords": list(chunk.keywords),
+                    "content": chunk.content,
+                    "vector": vector,
+                }
+                for chunk, vector in zip(self._chunks, vectors, strict=True)
+            ]
+            meta = {
+                "corpus_hash": self._corpus_hash,
+                "embedding_model": model,
+                "embedding_dimensions": dims,
+                "built_at": built_at,
             }
-            for chunk, vector in zip(self._chunks, vectors, strict=True)
-        ]
-        meta = {
-            "corpus_hash": self._corpus_hash,
-            "embedding_model": model,
-            "embedding_dimensions": dims,
-            "built_at": built_at,
-        }
-        await asyncio.to_thread(self.store.replace_vectors, entries, meta)
-        config["last_error"] = None
-        self.store.save_config(config)
+            await asyncio.to_thread(self.store.replace_vectors, entries, meta)
+            latest_cfg = await asyncio.to_thread(self.store.read_config)
+            latest_cfg["last_error"] = None
+            await asyncio.to_thread(self.store.save_config, latest_cfg)
 
-        elapsed_ms = round((time.monotonic() - started) * 1000, 2)
-        return KnowledgeBuildResponse(
-            ok=True,
-            status="ready",
-            vector_store=VECTOR_STORE_NAME,
-            collection_name=COLLECTION_NAME,
-            chunk_count=len(self._chunks),
-            vector_count=len(entries),
-            embedding_model=model,
-            embedding_dimensions=dims,
-            corpus_hash=self._corpus_hash,
-            built_at=built_at,
-            duration_ms=elapsed_ms,
-            message=f"已使用 {model} 将 {len(entries)} 条知识块写入 Chroma 向量库（维度 {dims}）",
-        )
+            elapsed_ms = round((time.monotonic() - started) * 1000, 2)
+            return KnowledgeBuildResponse(
+                ok=True,
+                status="ready",
+                vector_store=VECTOR_STORE_NAME,
+                collection_name=COLLECTION_NAME,
+                chunk_count=len(self._chunks),
+                vector_count=len(entries),
+                embedding_model=model,
+                embedding_dimensions=dims,
+                corpus_hash=self._corpus_hash,
+                built_at=built_at,
+                duration_ms=elapsed_ms,
+                message=(
+                    f"已使用 {model} 将 {len(entries)} 条知识块写入 Chroma 向量库（维度 {dims}）"
+                ),
+            )
 
     async def search(
         self,
@@ -462,7 +505,7 @@ class KnowledgeBaseService:
         if not cleaned:
             return KnowledgeSearchResponse(query="", mode="lexical_fallback", hits=[])
 
-        config = self.store.read_config()
+        config = await asyncio.to_thread(self.store.read_config)
         limit = max(1, min(top_k or int(config.get("top_k", 4)), 10))
         index_meta = await asyncio.to_thread(self.store.read_index_meta)
         status, _mode, _count, _dims, _built_at = self._evaluate_index(
@@ -496,7 +539,9 @@ class KnowledgeBaseService:
                         if chunk is None:
                             continue
                         cosine = item["similarity"]
-                        lex = _lexical_score(query_tokens, query_lower, chunk)
+                        lex = _lexical_score(
+                            query_tokens, query_lower, chunk, self._chunk_tokens.get(chunk.chunk_id)
+                        )
                         hybrid = round(cosine * 0.85 + lex * 0.15, 4)
                         scored.append((hybrid, chunk))
                     if scored:
@@ -507,7 +552,9 @@ class KnowledgeBaseService:
 
         if not scored:
             for chunk in self._chunks:
-                score = _lexical_score(query_tokens, query_lower, chunk)
+                score = _lexical_score(
+                    query_tokens, query_lower, chunk, self._chunk_tokens.get(chunk.chunk_id)
+                )
                 if score > 0:
                     scored.append((score, chunk))
 

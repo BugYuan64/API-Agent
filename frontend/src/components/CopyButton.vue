@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 复制按钮：接收待复制文本和反馈文案，依赖浏览器剪贴板与临时 textarea 回退。点击后短暂显示已复制状态；回退通道也异常时会向调用环境传播。 */
 
-import { computed, ref } from 'vue'
+import { computed, onBeforeUnmount, ref } from 'vue'
 import { Check, Copy } from 'lucide-vue-next'
 
 const props = withDefaults(
@@ -39,10 +39,14 @@ async function copy() {
 
 /** 按当前复制反馈状态选择复制或勾选图标；不读取剪贴板确认实际内容。 */
 const icon = computed(() => (copied.value ? Check : Copy))
+
+onBeforeUnmount(() => {
+  window.clearTimeout(timer)
+})
 </script>
 
 <template>
-  <button class="btn btn-ghost btn-sm copy-button" @click="copy">
+  <button type="button" class="btn btn-ghost btn-sm copy-button" @click="copy">
     <component :is="icon" :size="13" />
     <span>{{ copied ? copiedLabel : label }}</span>
   </button>

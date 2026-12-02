@@ -1,12 +1,15 @@
 """按项目保存不可变源码快照与可恢复文档任务，文件名只接受规范 UUID。"""
 
 import json
+import logging
 import os
 import tempfile
 import uuid
 from pathlib import Path
 
 from api_agent.infrastructure.orm import new_id, utc_now
+
+logger = logging.getLogger("api_agent")
 
 
 class DocumentStore:
@@ -48,9 +51,14 @@ class DocumentStore:
             return json.load(handle)
 
     def list(self, project_id: str, kind: str) -> list[dict]:
-        """稳定返回项目全部版本，校验每个文件的目录边界。"""
+        """稳定返回项目全部版本，校验每个文件的目录边界并跳过损坏/非规范文件。"""
         directory = self.path(project_id, kind, new_id()).parent
-        records = [self.read(project_id, kind, path.stem) for path in directory.glob("*.json")]
+        records = []
+        for path in directory.glob("*.json"):
+            try:
+                records.append(self.read(project_id, kind, path.stem))
+            except (ValueError, OSError):
+                logger.warning("Skipping invalid project artifact: %s", path.name)
         return sorted(records, key=lambda row: (row["created_at"], row["id"]), reverse=True)
 
     def import_source(self, project_id: str, snapshot) -> dict:
@@ -61,11 +69,15 @@ class DocumentStore:
         return record
 
     def recover(self):
-        """重启时把未结束文档任务标记中断，保留已生成条目及覆盖进度。"""
+        """重启时把未结束文档任务标记中断，保留已生成条目及覆盖进度；损坏文件记日志跳过。"""
         for path in self.root.glob("*/documents/*.json"):
             project_id = path.parent.parent.name
-            record = self.read(project_id, "documents", path.stem)
-            if record["status"] in {"queued", "running"}:
+            try:
+                record = self.read(project_id, "documents", path.stem)
+            except (ValueError, OSError):
+                logger.warning("Skipping corrupt project document during recovery: %s", path.name)
+                continue
+            if record.get("status") in {"queued", "running"}:
                 record.update(
                     status="interrupted",
                     error="服务重启导致生成中断，请重新生成。已完成结果可导出。",

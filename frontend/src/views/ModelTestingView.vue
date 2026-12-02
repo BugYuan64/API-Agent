@@ -250,6 +250,7 @@ let observerAbort: AbortController | null = null
 let observerGeneration = 0
 let historyReadAbort: AbortController | null = null
 let historyReadGeneration = 0
+let caseSelectGeneration = 0
 let unmounted = false
 
 const discoverMeta = ref<Omit<ModelDiscoverResult, 'models'> | null>(
@@ -508,18 +509,35 @@ const activeModel = computed(() => {
   return models.value.find((item) => item.id === activeModelId.value) ?? null
 })
 
+const readonlyObservationJson = computed(() =>
+  JSON.stringify(readonlyReplay.value?.subCase?.observation ?? {}, null, 2),
+)
+
+const activeModelRawMetadataJson = computed(() =>
+  JSON.stringify(activeModel.value?.raw_metadata ?? {}, null, 2) || '{}',
+)
+
 const stats = computed(() => {
-  const available = models.value.filter((m) => m.availability.status === 'available').length
-  const unavailable = models.value.filter((m) => ['unavailable', 'error'].includes(m.availability.status)).length
-  const toolSupported = models.value.filter((m) => m.tool_calling.status === 'supported').length
-  const multimodal = models.value.filter((m) =>
-    m.input_modalities.some((mod) => mod.modality !== 'text' && isModalityPositive(mod)),
-  ).length
+  let available = 0
+  let unavailable = 0
+  let toolSupported = 0
+  let multimodal = 0
+  for (const m of models.value) {
+    const avail = m.availability.status
+    if (avail === 'available') available += 1
+    else if (avail === 'unavailable' || avail === 'error') unavailable += 1
+    if (m.tool_calling.status === 'supported') toolSupported += 1
+    if (m.input_modalities.some((mod) => mod.modality !== 'text' && isModalityPositive(mod))) {
+      multimodal += 1
+    }
+  }
   return { total: models.value.length, available, unavailable, toolSupported, multimodal }
 })
 
+const selectedIdSet = computed(() => new Set(selectedIds.value))
+
 const allFilteredSelected = computed(
-  () => filteredModels.value.length > 0 && filteredModels.value.every((item) => selectedIds.value.includes(item.id)),
+  () => filteredModels.value.length > 0 && filteredModels.value.every((item) => selectedIdSet.value.has(item.id)),
 )
 
 /** 供底部 AI 助手小Y使用的实时脱敏上下文（绝不包含明文 apiKey）。 */
@@ -803,6 +821,7 @@ function confirmClearAll() {
  * 并保留当前 Base URL/协议/探测项/仅内存密钥供用户直接修改后重新探测。
  */
 function retestCurrent() {
+  caseSelectGeneration += 1
   historyReadAbort?.abort()
   historyReadAbort = null
   detachLocalObserver()
@@ -854,7 +873,7 @@ async function discover() {
       api_key: form.apiKey.trim() || undefined,
       use_saved_key: reuseSavedKeyActive.value,
       protocol: form.protocol,
-      timeout_seconds: form.timeoutSeconds,
+      timeout_seconds: effectiveTimeoutSeconds.value,
     })
     const { models: list, ...meta } = result
     if (!hasPersistentRunApi) {
@@ -1107,7 +1126,7 @@ function applyLiveFrame(runId: string, frame: ModelTestLiveFrame) {
 
 /** 订阅后台持久化模型探测流；客户端断开仅关闭观察连接，绝不取消后台任务。 */
 async function attachRunObserver(runId: string, options: { notifyCompletion?: boolean } = {}) {
-  if (typeof followModelTestRun !== 'function' || !runId) return
+  if (unmounted || typeof followModelTestRun !== 'function' || !runId) return
   detachLocalObserver()
   const generation = ++observerGeneration
   const controller = typeof AbortController === 'function' ? new AbortController() : undefined
@@ -1436,9 +1455,11 @@ async function runProbe(targetIds: string[]) {
       workbenchRuns?.setActiveRun('model_testing', created.id)
       workbenchRuns?.setActiveHistory('model_testing', created.id)
       syncToStore()
+      if (unmounted) return
       void loadHistory()
       await attachRunObserver(created.id, { notifyCompletion: true })
     } catch (error) {
+      if (unmounted) return
       liveRunning.value = false
       liveStage.value = 'idle'
       probingStates.value = {}
@@ -1498,6 +1519,7 @@ async function runProbe(targetIds: string[]) {
 /** 选中左侧历史记录，加载完整能力矩阵并在任务仍运行时自动续接实时流。 */
 async function selectHistory(id: string, options: { preserveReplay?: boolean } = {}) {
   if (typeof getModelTestRun !== 'function' || !id) return
+  caseSelectGeneration += 1
   historyReadAbort?.abort()
   const controller = typeof AbortController === 'function' ? new AbortController() : undefined
   historyReadAbort = controller ?? null
@@ -1657,6 +1679,7 @@ async function handleSelectCase(block: CaseLinkBlock) {
   const historyId = block.history_id
   const caseId = block.case_id
   if (!historyId || !caseId) return
+  const generation = ++caseSelectGeneration
 
   let matched: ModelTestSubCaseSnapshot | null = null
   if (currentRun.value?.id === historyId) {
@@ -1666,24 +1689,25 @@ async function handleSelectCase(block: CaseLinkBlock) {
     try {
       matched = await getModelTestSubCase(historyId, caseId)
     } catch (error) {
+      if (generation !== caseSelectGeneration || unmounted) return
       toast.push('danger', '读取子用例快照失败', describeError(error))
       return
     }
   }
+  if (generation !== caseSelectGeneration || unmounted) return
   if (currentRun.value?.id !== historyId && typeof getModelTestRun === 'function') {
     try {
       const parentRun = await getModelTestRun(historyId)
-      if (!unmounted) {
-        currentRun.value = parentRun
-        if (!matched) {
-          matched = parentRun.sub_cases?.find((item) => item.case_id === caseId) ?? null
-        }
+      if (generation !== caseSelectGeneration || unmounted) return
+      currentRun.value = parentRun
+      if (!matched) {
+        matched = parentRun.sub_cases?.find((item) => item.case_id === caseId) ?? null
       }
     } catch {
       // 子用例本身已取回时仍可独立进入只读回放。
     }
   }
-  if (!matched || unmounted) return
+  if (!matched || generation !== caseSelectGeneration || unmounted) return
   enterSubCaseReadonlyReplay(historyId, matched, block.label)
 }
 
@@ -1874,6 +1898,7 @@ onMounted(() => {
 /** 切页卸载时仅中止本地流观察器并保存内存态，绝不取消后台正在执行的模型探测任务。 */
 onBeforeUnmount(() => {
   unmounted = true
+  caseSelectGeneration += 1
   if (observerAbort) {
     observerAbort.abort()
     observerAbort = null
@@ -1882,6 +1907,11 @@ onBeforeUnmount(() => {
     historyReadAbort.abort()
     historyReadAbort = null
   }
+  // 仅中止兼容旧版前端流式回退的本地请求，不影响持久化后台探测任务。
+  for (const controller of activeControllers.values()) {
+    controller.abort()
+  }
+  activeControllers.clear()
   syncToStore()
 })
 </script>
@@ -2341,7 +2371,7 @@ onBeforeUnmount(() => {
                     <td class="col-check" @click.stop>
                       <input
                         type="checkbox"
-                        :checked="selectedIds.includes(item.id)"
+                        :checked="selectedIdSet.has(item.id)"
                         :disabled="isReadOnlyReplay"
                         :aria-label="`选择 ${item.id}`"
                         @change="toggleSelection(item.id)"
@@ -2560,7 +2590,7 @@ onBeforeUnmount(() => {
               </div>
               <div class="detail-box detail-raw">
                 <h3>观测快照</h3>
-                <pre class="mono raw-json">{{ JSON.stringify(readonlyReplay.subCase.observation ?? {}, null, 2) }}</pre>
+                <pre class="mono raw-json">{{ readonlyObservationJson }}</pre>
               </div>
             </div>
           </section>
@@ -2639,7 +2669,7 @@ onBeforeUnmount(() => {
 
               <div class="detail-box detail-raw">
                 <h3>/models 原始元数据</h3>
-                <pre class="mono raw-json">{{ JSON.stringify(activeModel.raw_metadata, null, 2) || '{}' }}</pre>
+                <pre class="mono raw-json">{{ activeModelRawMetadataJson }}</pre>
               </div>
             </div>
           </section>
@@ -3521,7 +3551,7 @@ onBeforeUnmount(() => {
 
 .btn-accent.btn-loading {
   background: var(--accent);
-  color: #ffffff;
+  color: var(--text-on-accent);
 }
 
 .row-probe-btn {

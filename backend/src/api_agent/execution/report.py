@@ -18,6 +18,7 @@ from api_agent.execution.schemas import (
 )
 from api_agent.execution.variables import extract_from_response, is_rule_sensitive
 from api_agent.infrastructure.json_pointer import resolve as evaluate_pointer
+from api_agent.infrastructure.live import reject_non_finite_json
 from api_agent.infrastructure.logging import REDACTED
 from api_agent.infrastructure.outcomes import outcome_for
 from api_agent.infrastructure.privacy import Context
@@ -44,7 +45,19 @@ def decode_stream(stream) -> tuple[str | None, int, bool]:
         data = _decode_base64(stream["data"])
     elif isinstance(stream, str):
         decoded = _decode_base64(stream, strict=True)
-        data = decoded if decoded is not None else stream.encode("utf-8", "replace")
+        # 仅当解码结果为严格 UTF-8 且不含不可打印控制字符时才按 base64 采信，
+        # 避免把 "true"/"null"/"pong"/"OKAY" 等 4 倍数长度明文误解为乱码字节。
+        use_decoded = False
+        if decoded is not None:
+            try:
+                decoded_text = decoded.decode("utf-8")
+                use_decoded = all(
+                    ch in {"\t", "\r", "\n"} or (ord(ch) >= 32 and ord(ch) != 127)
+                    for ch in decoded_text
+                )
+            except UnicodeDecodeError:
+                use_decoded = False
+        data = decoded if use_decoded and decoded is not None else stream.encode("utf-8", "replace")
     else:
         return None, 0, True
     text = data.decode("utf-8", "replace")
@@ -153,7 +166,9 @@ def normalize_report(
     result.observed_attempts = len(observed)
     result.unknown_requests = len(expected) - len(observed)
     executions = []
-    secret_pool = set(secrets or ())
+    plan_context = Context(secrets or ())
+    plan_context.learn(plan.model_dump())
+    secret_pool = set(plan_context.redactor.secrets)
     for case in plan.requests:
         item = CaseResult(id=case.id, assertions=unevaluated_assertions(case))
         executions.append(item)
@@ -218,7 +233,7 @@ def normalize_report(
         has_parsed_json = False
         if not raw_capture.omitted and isinstance(raw_capture.body, str) and raw_capture.body:
             try:
-                parsed_json = json.loads(raw_capture.body)
+                parsed_json = json.loads(raw_capture.body, parse_constant=reject_non_finite_json)
                 has_parsed_json = True
             except ValueError:
                 pass
@@ -237,7 +252,6 @@ def normalize_report(
             extracted_by_name = {rec["name"]: rec for rec in raw_extracted}
 
         context = Context(secret_pool)
-        context.learn(plan.model_dump())
         if has_parsed_json:
             context.learn(parsed_json)
 

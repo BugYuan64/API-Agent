@@ -83,16 +83,16 @@ const emit = defineEmits<{
 const listRef = ref<HTMLElement | null>(null)
 defineExpose({ listRef })
 
-/** 行内删除：阻止冒泡，否则点击会连带触发整行的 select。 */
+/** 行内删除：阻止冒泡，否则点击会连带触发整行的 select；避免 Vue 3 同时触发 prop 回调与同名事件导致双发。 */
 function requestDelete(id: string): void {
-  emit('delete', id)
-  props.onDelete?.(id)
+  if (props.onDelete) props.onDelete(id)
+  else emit('delete', id)
 }
 
 /** 清空全部：只读回调存在性决定是否渲染，点击统一从这里发出。 */
 function requestClear(): void {
-  emit('clear')
-  props.onClear?.()
+  if (props.onClear) props.onClear()
+  else emit('clear')
 }
 
 /** 合并 badges 与向后兼容的单字段 badge，去除空白与重复标签。 */

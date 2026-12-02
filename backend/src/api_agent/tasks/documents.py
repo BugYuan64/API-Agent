@@ -41,6 +41,14 @@ class DocumentLoader(yaml.SafeLoader):
         return super().compose_node(parent, index)
 
 
+# OpenAPI/JSON Schema 无原生日期类型；保留 YAML 未加引号的 ISO 日期为字符串，
+# 避免 json.dumps 因 datetime.date 抛 TypeError 导致本地识别误退回大模型。
+DocumentLoader.add_constructor(
+    "tag:yaml.org,2002:timestamp",
+    lambda loader, node: loader.construct_scalar(node),
+)
+
+
 def sample(schema, root, depth=0):
     """Build a bounded example from local schema references; never fetch external references."""
     if not isinstance(schema, dict) or depth > 12:

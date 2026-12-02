@@ -304,12 +304,21 @@ function restoreFromStore(): boolean {
 // 在 setup 阶段若已有跨页保留的状态，立即同步回填以避免 TaskChat 首次渲染抖动。
 restoreFromStore()
 
-/** 响应体展示：JSON 自动美化，其它类型原样展示。 */
+/** 响应体展示：单次 JSON 解析并美化，其它类型原样展示。 */
 const responseBodyText = computed(() => {
   const body = result.value?.response?.body
   if (body == null) return ''
-  return looksLikeJson(body) ? prettyJson(body) : body
+  const trimmed = body.trim()
+  if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return body
+  try {
+    return JSON.stringify(JSON.parse(trimmed), null, 2)
+  } catch {
+    return body
+  }
 })
+
+/** 缓存当前请求体是否为合法 JSON，避免无关重渲染重复解析大段正文。 */
+const bodyLooksLikeJson = computed(() => looksLikeJson(form.body))
 
 /** 实时事件和最终结果共用同一列表，流结束时保留正文滚动容器。 */
 const responseEvents = computed(() => result.value?.response?.sse?.events ?? liveEvents.value)
@@ -949,7 +958,14 @@ async function send() {
 
   try {
     const summary = await startConsoleRun(payload)
-    if (controller.signal.aborted || unmounted || generation !== sendGeneration) return
+    if (controller.signal.aborted || unmounted || generation !== sendGeneration) {
+      if (activeRequest === controller) {
+        activeRequest = undefined
+        sending.value = false
+        syncStoreState()
+      }
+      return
+    }
     activeRequest = undefined
     activeRunId.value = summary.id
     activeRunProgress.value = summary
@@ -964,7 +980,12 @@ async function send() {
       await sendViaLiveRequest(payload, controller, generation)
       return
     }
-    if (controller.signal.aborted || activeRequest !== controller || responseCleared.value) return
+    if (activeRequest === controller) {
+      activeRequest = undefined
+      sending.value = false
+      syncStoreState()
+    }
+    if (controller.signal.aborted || responseCleared.value || unmounted) return
     localFailure.value = presentManagementError(
       error instanceof ApiError ? error.code : '',
       error instanceof ApiError ? error.status : 0,
@@ -974,11 +995,6 @@ async function send() {
       localFailure.value.title,
       describeError(error),
     )
-    if (activeRequest === controller) {
-      activeRequest = undefined
-      sending.value = false
-      syncStoreState()
-    }
   }
 }
 
@@ -1043,6 +1059,7 @@ function clearResponse() {
 function retestCurrent() {
   sendGeneration++
   detachBackgroundObserver()
+  activeRequest?.abort()
   activeRequest = undefined
   sending.value = false
   historyRead?.abort()
@@ -1069,6 +1086,7 @@ function retestCurrent() {
 function newTest() {
   sendGeneration++
   detachBackgroundObserver()
+  activeRequest?.abort()
   activeRequest = undefined
   sending.value = false
   historyRead?.abort()
@@ -1640,7 +1658,7 @@ onMounted(() => {
             </button>
             <div class="tabs-fill" />
             <button
-              v-if="looksLikeJson(form.body)"
+              v-if="bodyLooksLikeJson"
               class="btn btn-ghost btn-sm"
               :disabled="isReadOnlyReplay"
               @click="formatBody"
@@ -2594,16 +2612,6 @@ onMounted(() => {
   font-family: var(--font-mono);
   color: var(--text-tertiary);
   word-break: break-all;
-}
-
-.spinning {
-  animation: spin 0.9s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
 }
 
 @media (max-width: 1180px) {

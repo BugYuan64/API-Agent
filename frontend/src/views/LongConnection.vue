@@ -59,8 +59,6 @@ import {
   formatBytes,
   formatDuration,
   formatRelative,
-  looksLikeJson,
-  prettyJson,
 } from '@/lib/format'
 import { useToastStore } from '@/stores/toasts'
 import { useWorkbenchRunsStore } from '@/stores/workbenchRuns'
@@ -143,6 +141,8 @@ const {
   rows: headerRows,
   headers: activeHeaders,
   count: headerCount,
+  add: addHeaderRow,
+  remove: removeHeaderRow,
 } = useHeaderRows()
 
 // 可取消的长轮询与 AI 套件观察流控制器：卸载页面仅停本地读取，绝不终止后台会话/套件。
@@ -362,9 +362,11 @@ function exitReadonlyReplay(): void {
   workbenchRuns?.exitReadonlyReplay('websocket')
 }
 
+const collapsedSet = computed(() => new Set(collapsedSequences.value))
+
 /** 判断指定序号的事件条目是否处于折叠态。 */
 function isEventCollapsed(sequence: number): boolean {
-  return collapsedSequences.value.includes(sequence)
+  return collapsedSet.value.has(sequence)
 }
 
 /** 切换单条收/发事件的展开与折叠状态。 */
@@ -379,6 +381,13 @@ function toggleEvent(sequence: number): void {
 /** 当前筛选结果是否全部处于折叠态，用于切换“全部折叠/全部展开”按钮。 */
 const allFilteredCollapsed = computed(
   () => filteredEvents.value.length > 0 && filteredEvents.value.every((item) => isEventCollapsed(item.sequence)),
+)
+
+/** 缓存完整时间线导出文本，避免工具栏在每次无关重渲染时全量拼接事件数组。 */
+const timelineExportText = computed(() =>
+  events.value
+    .map((event) => `[${event.sequence}] ${event.direction} ${eventLabel(event)}: ${event.data ?? ''}`)
+    .join('\n'),
 )
 
 /** 批量折叠或展开当前筛选结果中的所有收发条目。 */
@@ -424,6 +433,8 @@ const streamPolling = usePolling({
   onResult: (page) => {
     const targetId = pollingSessionId
     if (!targetId || !session.value || session.value.id !== targetId) return
+    const prevStatus = session.value.status
+    const prevEventCount = session.value.event_count
     session.value = page.session
     if (page.events.length) {
       events.value.push(...page.events)
@@ -436,7 +447,7 @@ const streamPolling = usePolling({
       }
       syncToStore()
       void loadHistory()
-    } else {
+    } else if (page.events.length > 0 || prevStatus !== page.session.status || prevEventCount !== page.session.event_count) {
       syncToStore()
     }
   },
@@ -1335,11 +1346,28 @@ function eventLabel(event: StreamEvent): string {
   return labels[event.kind] ?? event.kind
 }
 
-/** 生成事件正文展示：二进制显示截断的 base64 预览，合法 JSON 美化，其余原样保留。 */
+const eventBodyCache = new WeakMap<StreamEvent, string>()
+
+/** 生成事件正文展示：二进制显示截断的 base64 预览，合法 JSON 单次解析美化并按事件对象缓存。 */
 function eventBody(event: StreamEvent): string {
+  const cached = eventBodyCache.get(event)
+  if (cached !== undefined) return cached
   const data = event.data ?? ''
-  if (event.kind === 'binary') return `base64: ${data.slice(0, 600)}`
-  return looksLikeJson(data) ? prettyJson(data) : data
+  let formatted = data
+  if (event.kind === 'binary') {
+    formatted = `base64: ${data.slice(0, 600)}`
+  } else {
+    const trimmed = data.trim()
+    if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+      try {
+        formatted = JSON.stringify(JSON.parse(trimmed), null, 2)
+      } catch {
+        formatted = data
+      }
+    }
+  }
+  eventBodyCache.set(event, formatted)
+  return formatted
 }
 
 /** 折叠态在标题栏展示单行内容摘要，便于快速识别每条收发消息。 */
@@ -1567,16 +1595,17 @@ onBeforeUnmount(() => {
               <input v-model="row.name" class="input mono" placeholder="名称" spellcheck="false" :disabled="isReadOnlyReplay" />
               <input v-model="row.value" class="input mono" placeholder="值" spellcheck="false" :disabled="isReadOnlyReplay" />
               <button
+                type="button"
                 class="btn btn-ghost btn-icon btn-sm"
                 title="删除"
                 :disabled="isReadOnlyReplay"
-                @click="headerRows.splice(index, 1)"
+                @click="removeHeaderRow(index)"
               >
                 ×
               </button>
             </div>
           </div>
-          <button class="btn btn-sm add-header-btn" :disabled="isReadOnlyReplay" @click="headerRows.push({ name: '', value: '' })">
+          <button type="button" class="btn btn-sm add-header-btn" :disabled="isReadOnlyReplay" @click="addHeaderRow()">
             + 添加
           </button>
         </div>
@@ -1769,7 +1798,7 @@ onBeforeUnmount(() => {
         </button>
         <CopyButton
           v-if="events.length"
-          :text="events.map((event) => `[${event.sequence}] ${event.direction} ${eventLabel(event)}: ${event.data ?? ''}`).join('\n')"
+          :text="timelineExportText"
           label="导出时间线"
         />
         <ResponseDetails :key="session?.id" :load="loadResponseDetails" :disabled="!session || connecting || restoringHistory"
@@ -2694,16 +2723,6 @@ onBeforeUnmount(() => {
 
 .foot-fill {
   flex: 1;
-}
-
-.spinning {
-  animation: spin 0.9s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
 }
 
 </style>

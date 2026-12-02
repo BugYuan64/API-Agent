@@ -1,3 +1,8 @@
+<script lang="ts">
+/** 跨实例共享的滚动锁引用计数，防止多个弹窗同时存在或卸载时互相解除背景滚动锁。 */
+let openModalLockCount = 0
+</script>
+
 <script setup lang="ts">
 /** 受控弹窗组件：接收 open、标题和按钮配置，输出打开状态变更、取消与确认事件。依赖 Vue 生命周期及 DOM 监听，负责 Esc、遮罩关闭和滚动锁定；保存校验由父级负责。 */
 
@@ -46,10 +51,25 @@ function onKeydown(event: KeyboardEvent): void {
   if (event.key === 'Escape') close()
 }
 
-/** 打开时禁止背景滚动，避免滚轮带动下方长表单。 */
+/** 当前弹窗实例是否持有背景滚动锁。 */
+let holdingScrollLock = false
+
+/** 打开时按引用计数锁定背景滚动，避免多弹窗并发时互相过早解除锁定。 */
 function lockScroll(open: boolean): void {
   if (typeof document === 'undefined') return
-  document.body.style.overflow = open ? 'hidden' : ''
+  if (open) {
+    if (!holdingScrollLock) {
+      holdingScrollLock = true
+      openModalLockCount += 1
+    }
+    document.body.style.overflow = 'hidden'
+  } else if (holdingScrollLock) {
+    holdingScrollLock = false
+    openModalLockCount = Math.max(0, openModalLockCount - 1)
+    if (openModalLockCount === 0) {
+      document.body.style.overflow = ''
+    }
+  }
 }
 
 /** 按 open 同步滚动锁与 Esc 监听，立即执行以覆盖初始打开状态；关闭时移除监听。 */
@@ -57,8 +77,10 @@ watch(
   () => props.open,
   (open) => {
     lockScroll(open)
-    if (open) window.addEventListener('keydown', onKeydown)
-    else window.removeEventListener('keydown', onKeydown)
+    if (typeof window !== 'undefined') {
+      if (open) window.addEventListener('keydown', onKeydown)
+      else window.removeEventListener('keydown', onKeydown)
+    }
   },
   { immediate: true },
 )
@@ -66,7 +88,9 @@ watch(
 /** 组件销毁时解除背景滚动锁和键盘监听，避免路由切换后留下全局副作用。 */
 onBeforeUnmount(() => {
   lockScroll(false)
-  window.removeEventListener('keydown', onKeydown)
+  if (typeof window !== 'undefined') {
+    window.removeEventListener('keydown', onKeydown)
+  }
 })
 </script>
 

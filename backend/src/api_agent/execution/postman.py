@@ -176,7 +176,9 @@ class PostmanRunner:
         实现：要求路径是普通文件；Windows 上额外要求扩展名为 ``.exe``，
         因为命令行方式无法可靠地执行 .cmd/.ps1 包装脚本。
         """
-        return self.executable.is_file() and (os.name != "nt" or self.executable.suffix == ".exe")
+        return self.executable.is_file() and (
+            os.name != "nt" or self.executable.suffix.lower() == ".exe"
+        )
 
     async def status(self) -> dict:
         """探测 CLI 是否可用及其版本号（不登录、不发目标请求）。
@@ -189,7 +191,9 @@ class PostmanRunner:
         if not self.available():
             return {"available": False, "error_kind": "cli_unavailable"}
         self.temp_root.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=self.temp_root) as directory:
+        with tempfile.TemporaryDirectory(
+            dir=self.temp_root, ignore_cleanup_errors=True
+        ) as directory:
             process = None
             job = None
             try:
@@ -202,7 +206,10 @@ class PostmanRunner:
                     stderr=subprocess.DEVNULL,
                     start_new_session=os.name != "nt",
                 )
-                job = process_job(process.pid)
+                try:
+                    job = process_job(process.pid)
+                except Exception:  # noqa: BLE001 - 短命子进程可能在绑定 Job 前已退出
+                    job = None
                 output, _ = await asyncio.wait_for(process.communicate(), timeout=15)
                 version = re.search(rb"\b\d+\.\d+\.\d+\b", output[:1024])
                 if process.returncode == 0 and version:
@@ -227,7 +234,9 @@ class PostmanRunner:
         secrets: set[str] | None = None,
     ) -> tuple[RunResult, dict | None]:
         """在独立临时目录中运行一次 Postman CLI 集合，返回归一化结果与原始报告。"""
-        with tempfile.TemporaryDirectory(dir=self.temp_root) as directory:
+        with tempfile.TemporaryDirectory(
+            dir=self.temp_root, ignore_cleanup_errors=True
+        ) as directory:
             workspace = Path(directory)
             collection_path = workspace / "collection.json"
             report_path = workspace / "report.json"
@@ -274,11 +283,16 @@ class PostmanRunner:
                     stderr=subprocess.DEVNULL,
                     start_new_session=os.name != "nt",
                 )
-                job = process_job(process.pid)
+                try:
+                    job = process_job(process.pid)
+                except Exception:  # noqa: BLE001 - 短命子进程可能在绑定 Job 前已退出
+                    job = None
                 await asyncio.wait_for(process.wait(), max(0.1, timeout_ms / 1000))
                 if not report_path.is_file() or report_path.stat().st_size > 20 * 1024 * 1024:
                     return empty_result(plan, "error", "report_unavailable"), None
-                report = json.loads(report_path.read_text(encoding="utf-8"))
+                report = await asyncio.to_thread(
+                    lambda: json.loads(report_path.read_text(encoding="utf-8"))
+                )
                 if not isinstance(report, dict):
                     raise ValueError
                 return (

@@ -125,7 +125,8 @@ class LiveAssistantRun:
     tool: str | None = None
     started_at: str = field(default_factory=lambda: utc_now().isoformat())
     child_run_id: str | None = None
-    frames: list[dict[str, Any]] = field(default_factory=list)
+    frames: list[tuple[int, dict[str, Any]]] = field(default_factory=list)
+    next_seq: int = 0
     finished: bool = False
     changed: asyncio.Event = field(default_factory=asyncio.Event)
 
@@ -139,7 +140,7 @@ class LiveAssistantRun:
         self.changed = asyncio.Event()
 
     def append_frame(self, frame: dict[str, Any]) -> None:
-        """向有序帧缓冲追加一帧并更新当前运行摘要。"""
+        """向有序帧缓冲追加一帧并合并相邻累计 text 快照，防止 O(N^2) 内存膨胀。"""
         kind = frame.get("type")
         if kind == "status":
             self.phase = frame.get("phase")
@@ -148,7 +149,12 @@ class LiveAssistantRun:
             bound_id = frame.get("history_id")
             if isinstance(bound_id, str) and bound_id.strip():
                 self.history_id = bound_id.strip()
-        self.frames.append(frame)
+        self.next_seq += 1
+        entry = (self.next_seq, frame)
+        if kind == "text" and self.frames and self.frames[-1][1].get("type") == "text":
+            self.frames[-1] = entry
+        else:
+            self.frames.append(entry)
         self.notify()
 
     def active_item(self) -> dict[str, Any]:
@@ -447,8 +453,10 @@ class AssistantRunManager:
             if key in seen_block_keys:
                 return
             seen_block_keys.add(key)
-            collected_blocks.append(block)
-            live.append_frame({"type": "case_link", "block": block})
+            active_agent = ctx.agent if ctx is not None else agent
+            safe_block = active_agent.context.clean(block) if active_agent is not None else block
+            collected_blocks.append(safe_block)
+            live.append_frame({"type": "case_link", "block": safe_block})
 
         async def _handle_run_bound(bound_payload: dict[str, Any]) -> None:
             nonlocal bound_history_id, bound_title
@@ -771,11 +779,11 @@ class AssistantRunManager:
         cursor = 0
         while True:
             changed = live.changed
-            batch = live.frames[cursor:]
-            cursor += len(batch)
-            for frame in batch:
+            batch = [(seq, frame) for seq, frame in live.frames if seq > cursor]
+            for seq, frame in batch:
+                cursor = seq
                 yield json.dumps(frame, ensure_ascii=False, default=_json_default) + "\n"
-            if live.finished and cursor >= len(live.frames):
+            if live.finished and (not live.frames or cursor >= live.frames[-1][0]):
                 return
             try:
                 await asyncio.wait_for(changed.wait(), timeout=heartbeat_seconds)

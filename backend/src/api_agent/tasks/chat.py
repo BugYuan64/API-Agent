@@ -272,8 +272,10 @@ async def review_frames(
                 kb_block = ""
                 if knowledge is not None and latest_question:
                     try:
+                        # 仅向外部 Embedding/检索接口发送脱敏后的用户提问，防凭据外泄。
+                        safe_question = agent.context.text(latest_question)
                         search_res = await knowledge.search(
-                            latest_question, llm_fallback=llm_fallback
+                            safe_question, llm_fallback=llm_fallback
                         )
                         kb_block = knowledge.format_prompt_context(search_res)
                     except Exception:
@@ -374,6 +376,8 @@ async def review_frames(
                     "code": "model_timeout" if isinstance(error, TimeoutError) else str(error),
                 }
             )
+        except Exception:  # noqa: BLE001 - 意外异常立刻推终态错误帧，避免消费端空等 10 秒心跳
+            await queue.put({"type": "error", "code": "chat_internal_error"})
 
     task = asyncio.create_task(reply())
     try:

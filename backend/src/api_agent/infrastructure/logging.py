@@ -6,10 +6,14 @@ import re
 from collections.abc import Iterable
 from copy import copy
 from datetime import UTC, datetime
+from functools import lru_cache
 
 from api_agent.infrastructure.config import Settings
 
 REDACTED = "[REDACTED]"
+_REDACTION_PLACEHOLDERS = frozenset({REDACTED, "[redacted]", "[PHONE]", "[EMAIL]"})
+_NON_SECRET_BOOL_PREFIXES = ("has", "is")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]")
 SENSITIVE_KEYS = {
     "authorization",
     "proxyauthorization",
@@ -26,6 +30,12 @@ SENSITIVE_KEYS = {
     "refreshtoken",
     "llmapikey",
 }
+_SENSITIVE_SUFFIXES = tuple(key for key in SENSITIVE_KEYS if len(key) >= 5)
+
+
+@lru_cache(maxsize=1024)
+def _normalize_key_str(name: str) -> str:
+    return _NON_ALNUM_RE.sub("", name.lower())
 
 
 def normalize_key(name) -> str:
@@ -35,7 +45,15 @@ def normalize_key(name) -> str:
     但语义都是凭据；归一化后统一比对 ``SENSITIVE_KEYS``，
     避免每个调用点各写一遍 ``re.sub``。
     """
-    return re.sub(r"[^a-z0-9]", "", str(name).lower())
+    return _normalize_key_str(name if isinstance(name, str) else str(name))
+
+
+@lru_cache(maxsize=1024)
+def _is_sensitive_key_str(name: str) -> bool:
+    normalized = _normalize_key_str(name)
+    if normalized in SENSITIVE_KEYS:
+        return True
+    return any(normalized.endswith(key) for key in _SENSITIVE_SUFFIXES)
 
 
 def is_sensitive_key(name) -> bool:
@@ -45,10 +63,24 @@ def is_sensitive_key(name) -> bool:
     使 ``X-Auth-Token``→``xauthtoken``、``X-Access-Token``→``xaccesstoken``
     也能命中，同时不误伤 ``X-Trace``、``X-Request-Id`` 这类排障头。
     """
-    normalized = normalize_key(name)
-    if normalized in SENSITIVE_KEYS:
-        return True
-    return any(normalized.endswith(key) for key in SENSITIVE_KEYS if len(key) >= 5)
+    return _is_sensitive_key_str(name if isinstance(name, str) else str(name))
+
+
+def is_sensitive_field(name, value=None) -> bool:
+    """判断结构化字段 ``(name, value)`` 是否需要按敏感键整值脱敏。
+
+    实现：复用 ``is_sensitive_key`` 覆盖 ``x-auth-token``/``client_secret`` 等词尾键，
+    同时豁免形如 ``has_api_key: true``/``has_custom_api_key: false`` 的布尔存在性标记，
+    防止把非秘密配置元数据误覆写为 ``[REDACTED]``。
+    """
+    key_str = name if isinstance(name, str) else str(name)
+    if not _is_sensitive_key_str(key_str):
+        return False
+    if isinstance(value, bool):
+        normalized = _normalize_key_str(key_str)
+        if normalized not in SENSITIVE_KEYS and normalized.startswith(_NON_SECRET_BOOL_PREFIXES):
+            return False
+    return True
 
 
 HEADER_CREDENTIAL = re.compile(
@@ -68,7 +100,7 @@ ASSIGNED_CREDENTIAL = re.compile(
     r"(?P<q>[\"']?)(?P<pre>\s*)(?P<sep>[:=])(?P<post>\s*)"
     r"(?:\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|[^\s,;&=]+)"
 )
-URL_CREDENTIAL = re.compile(r"(https?://)[^\s/@]+(?::[^\s/@]*)?@", re.IGNORECASE)
+URL_CREDENTIAL = re.compile(r"((?:https?|wss?)://)[^\s/@]+(?::[^\s/@]*)?@", re.IGNORECASE)
 BEARER_CREDENTIAL = re.compile(r"\bBearer\s+[^\s,;\"']+", re.IGNORECASE)
 
 
@@ -78,17 +110,29 @@ class RedactingJsonFormatter(logging.Formatter):
     作用：日志要可机读（便于排查），但绝不能出现 token、Cookie、连接串密码。
     实现：三层脱敏——①已知明文密钥的表驱动替换（``self.secrets``）；
     ②正则识别 ``Authorization: xxx``、``api_key=xxx``、``https://u:p@host``、``Bearer xxx``；
-    ③按键名归一化后命中 ``SENSITIVE_KEYS`` 的字典值整段替换成 ``[REDACTED]``。
+    ③按键名归一化后命中 ``is_sensitive_field`` 的字典值整段替换成 ``[REDACTED]``。
     """
 
     def __init__(self, *, secrets: Iterable[str] = ()):
         """记录需要精确匹配删除的明文密钥。
 
-        实现：过滤掉空值后按长度降序排序——
+        实现：过滤掉短串（< 4 字符）与脱敏占位符，按长度降序排序——
         先替换长串可避免“短密钥是长密钥子串”时只删掉一半、留下残片。
         """
         super().__init__()
-        self.secrets = tuple(sorted((value for value in secrets if value), key=len, reverse=True))
+        self.secrets = tuple(
+            sorted(
+                {
+                    value
+                    for value in secrets
+                    if isinstance(value, str)
+                    and len(value) >= 4
+                    and value not in _REDACTION_PLACEHOLDERS
+                },
+                key=len,
+                reverse=True,
+            )
+        )
 
     def redact_text(self, value: str) -> str:
         """对一段文本做脱敏，必要时先按 JSON 结构递归处理。
@@ -135,7 +179,7 @@ class RedactingJsonFormatter(logging.Formatter):
             for key, item in value.items():
                 name = str(key)
                 result[self.redact_text(name)] = (
-                    REDACTED if normalize_key(name) in SENSITIVE_KEYS else self.redact(item)
+                    REDACTED if is_sensitive_field(name, item) else self.redact(item)
                 )
             return result
         if isinstance(value, (list, tuple)):

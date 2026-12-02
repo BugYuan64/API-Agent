@@ -1,5 +1,6 @@
 """AI 助手小Y 向量知识库管理与检索 HTTP 接口。"""
 
+import asyncio
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -31,7 +32,8 @@ async def _llm_fallback(session: AsyncSession, request: Request) -> dict[str, st
 async def get_knowledge_status(session: Session, request: Request) -> KnowledgeStatusResponse:
     """查看小Y 向量知识库语料准备度、向量模型配置与索引构建状态。"""
     fallback = await _llm_fallback(session, request)
-    return request.app.state.knowledge.get_status(fallback)
+    await session.rollback()
+    return await asyncio.to_thread(request.app.state.knowledge.get_status, fallback)
 
 
 @router.put("/config", response_model=KnowledgeStatusResponse)
@@ -40,7 +42,8 @@ async def update_knowledge_config(
 ) -> KnowledgeStatusResponse:
     """保存向量模型（Embedding）配置，密钥脱敏存储不回显明文。"""
     fallback = await _llm_fallback(session, request)
-    return request.app.state.knowledge.update_config(payload, fallback)
+    await session.rollback()
+    return await asyncio.to_thread(request.app.state.knowledge.update_config, payload, fallback)
 
 
 @router.post("/build", response_model=KnowledgeBuildResponse)
@@ -69,4 +72,4 @@ async def search_knowledge(
 @router.get("/chunks", response_model=list[KnowledgeChunkPreview])
 async def list_knowledge_chunks(request: Request) -> list[KnowledgeChunkPreview]:
     """列出全部已准备的项目功能知识分块及向量化状态。"""
-    return request.app.state.knowledge.list_chunks()
+    return await asyncio.to_thread(request.app.state.knowledge.list_chunks)

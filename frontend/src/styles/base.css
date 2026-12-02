@@ -159,6 +159,13 @@
   background: var(--bg-subtle);
 }
 
+.switch {
+  width: 15px;
+  height: 15px;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
 /* ---------- 标签与徽标 ---------- */
 .tag {
   display: inline-flex;
@@ -223,7 +230,11 @@
   font-variant-numeric: tabular-nums;
 }
 
-.tag-neutral { border-color: var(--border-subtle); }
+.tag-neutral {
+  border-color: var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+}
 
 .outcome-card {
   --outcome-ink: var(--text-secondary);
@@ -352,12 +363,6 @@ pre {
   to {
     transform: rotate(360deg);
   }
-}
-
-/* 中性徽标（此前 SettingsView 用了未定义的 tag-neutral，退化成默认样式） */
-.tag-neutral {
-  background: var(--bg-subtle);
-  color: var(--text-secondary);
 }
 
 /* ---------- 标签页 ---------- */

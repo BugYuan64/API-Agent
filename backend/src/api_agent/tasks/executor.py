@@ -6,6 +6,7 @@ from urllib.parse import quote
 
 from api_agent.console.service import ConsoleRequest, HttpTestClient
 from api_agent.console.sse import SseProgress
+from api_agent.execution.checks import json_equal
 from api_agent.execution.variables import (
     PLACEHOLDER_RE,
     extract_from_response,
@@ -108,6 +109,8 @@ def evaluate(check, evidence, *, expected_override=None, has_override=False):
             passed = isinstance(expected, str) and expected in actual
         elif check.kind == "event_count":
             passed = type(expected) is int and actual >= expected
+        elif check.kind == "json_equals":
+            passed = json_equal(actual, expected)
         else:
             passed = type(actual) is type(expected) and actual == expected
     truncated = response.get("body_truncated", False) or (response.get("sse") or {}).get(
@@ -307,11 +310,14 @@ class CaseExecutor:
             status = "passed"
             reason = None
 
+        raw_response_body = (evidence.get("response") or {}).get("body")
         output: dict[str, Any] = {
             "status": status,
             "assertions": assertions,
             "evidence": TaskEvidence.compact(evidence),
         }
+        if isinstance(raw_response_body, str) and raw_response_body:
+            output["_full_response_body"] = raw_response_body
         if reason:
             output["reason"] = reason
         if extracted_records:

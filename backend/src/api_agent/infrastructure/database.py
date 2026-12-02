@@ -48,15 +48,17 @@ class Database:
 
         @event.listens_for(self.engine.sync_engine, "connect")
         def configure_sqlite(dbapi_connection, _connection_record):
-            """为每个新建的 SQLite 连接打开外键约束并设置忙等待超时。
+            """为每个新建的 SQLite 连接打开外键约束、WAL 并发日志与忙等待超时。
 
-            实现：直接拿 DBAPI 游标执行两条 PRAGMA。
-            ``foreign_keys=ON`` 让 ``ondelete=RESTRICT/CASCADE`` 真正生效
-            （SQLite 默认不校验外键）；``busy_timeout=5000`` 让并发写锁冲突时
-            最多等待 5 秒再报 "database is locked"。
+            实现：直接拿 DBAPI 游标执行 PRAGMA。
+            ``foreign_keys=ON`` 让 ``ondelete=RESTRICT/CASCADE`` 真正生效；
+            ``journal_mode=WAL`` 与 ``synchronous=NORMAL`` 允许读写并发并降低提交落盘延迟；
+            ``busy_timeout=5000`` 让并发写锁冲突时最多等待 5 秒再报 "database is locked"。
             """
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
             cursor.execute("PRAGMA busy_timeout=5000")
             cursor.close()
 

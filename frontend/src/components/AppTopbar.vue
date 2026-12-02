@@ -202,16 +202,6 @@ onMounted(refresh)
 
 .status > .btn-icon { width: 27px; height: 27px; }
 
-.spinning {
-  animation: spin 0.9s linear infinite;
-}
-
-@keyframes spin {
-  to {
-    transform: rotate(360deg);
-  }
-}
-
 @media (max-width: 800px) {
   .topbar { padding: 0 12px; gap: 8px; }
   .crumb-root, .crumb-sep { display: none; }

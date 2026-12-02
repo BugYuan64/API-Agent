@@ -6,12 +6,16 @@
 
 import hashlib
 import json
+import logging
 import os
+import tempfile
 import uuid
 from pathlib import Path
 
 from api_agent.agent.report import render_report
 from api_agent.infrastructure.privacy import Context
+
+logger = logging.getLogger("api_agent")
 
 
 class AgentStore:
@@ -44,12 +48,17 @@ class AgentStore:
         safe["id"] = path.stem
         safe["snapshot"] = record["snapshot"]
         self.root.mkdir(parents=True, exist_ok=True)
-        temporary = path.with_suffix(".tmp")
-        with temporary.open("w", encoding="utf-8") as handle:
-            json.dump(safe, handle, ensure_ascii=False, allow_nan=False)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
+        descriptor, temporary = tempfile.mkstemp(
+            dir=self.root, prefix=f".{path.stem}-", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                json.dump(safe, handle, ensure_ascii=False, allow_nan=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
 
     def read(self, run_id: str) -> dict:
         """Read by canonical filename, recovering IDs altered by older privacy filtering."""
@@ -77,14 +86,14 @@ class AgentStore:
         return True
 
     def recover(self):
-        """把目录内 queued/running 记录标记为中断，并保守结算在途预算。
-
-        未完成模型调用改为 unknown，HTTP 预留计入未知请求；不重放请求，
-        损坏记录或保存失败直接上抛供启动流程处理。
-        """
+        """把目录内 queued/running 记录标记为中断，保守结算在途预算；损坏文件跳过。"""
         for path in self.root.glob("*.json"):
-            record = self.read(path.stem)
-            if record["status"] not in {"queued", "running"}:
+            try:
+                record = self.read(path.stem)
+            except (ValueError, OSError):
+                logger.warning("Skipping corrupt agent artifact during recovery: %s", path.name)
+                continue
+            if record.get("status") not in {"queued", "running"}:
                 continue
             record.update(status="interrupted", stop_reason="interrupted", report_status="partial")
             for kind in ("target_http", "model_call"):

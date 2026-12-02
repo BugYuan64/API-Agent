@@ -2,14 +2,15 @@
 
 import asyncio
 import hashlib
-import inspect
 import json
+import logging
 import uuid
 from copy import deepcopy
 from datetime import UTC, datetime
 
-from api_agent.agent.service import AgentError, AgentService, CallBudget
+from api_agent.agent.service import AgentError, CallBudget
 from api_agent.agent.store import AgentStore
+from api_agent.infrastructure.live import await_task_done, invoke_callback
 from api_agent.infrastructure.logging import REDACTED
 from api_agent.infrastructure.privacy import TEMPLATE_ONLY_SECRET
 from api_agent.infrastructure.targets import validate_target
@@ -17,6 +18,8 @@ from api_agent.tasks.documents import NativeCaseGenerator
 from api_agent.tasks.evidence import TaskEvidence
 from api_agent.tasks.executor import CaseExecutor
 from api_agent.tasks.schemas import Case, TaskRunMetadata
+
+logger = logging.getLogger("api_agent")
 
 DEFAULT_AI_BADGE = "AI 测试"
 COOLDOWN_SLICE_SECONDS = 0.1
@@ -26,24 +29,6 @@ _TRANSIENT_SUMMARY_ERRORS = frozenset({"model_connection_failed", "model_respons
 
 class TaskActiveError(RuntimeError):
     """Raised when attempting to delete a task that is still queued or running."""
-
-
-async def resolve_task_agent(
-    session,
-    settings,
-    *,
-    for_generation: bool = False,
-    allow_unconfigured: bool = True,
-) -> AgentService:
-    """Resolve an AgentService from session/settings without coupling to FastAPI Request."""
-    from api_agent.llm.service import LLMSettingService
-
-    client = await LLMSettingService(session, settings).get_client(for_generation=for_generation)
-    if not client.is_configured:
-        if not allow_unconfigured:
-            raise AgentError("model_not_configured")
-        return AgentService(settings, None)
-    return AgentService(settings, client)
 
 
 def task_list_item(record: dict) -> dict:
@@ -164,6 +149,7 @@ async def summarize_results(agent, results, warnings, publish=None):
     """Summarize all results in bounded chunks, then combine every chunk's commentary."""
     chunks = []
     batch = []
+    batch_bytes = 2  # "[]"
     for result in results:
         compact = deepcopy({key: value for key, value in result.items() if key != "evidence"})
         for assertion in compact.get("assertions", []):
@@ -171,10 +157,14 @@ async def summarize_results(agent, results, warnings, publish=None):
                 encoded = json.dumps(assertion[key], ensure_ascii=False)
                 if len(encoded.encode()) > 2000:
                     assertion[key] = {"preview": encoded[:500], "truncated": True}
-        if batch and len(json.dumps([*batch, compact], ensure_ascii=False).encode()) > 48000:
+        item_bytes = len(json.dumps(compact, ensure_ascii=False).encode())
+        # O(N) 增量字节估算，避免每条结果重复序列化整个 batch。
+        if batch and batch_bytes + item_bytes + 2 > 48000:
             chunks.append(batch)
             batch = []
+            batch_bytes = 2
         batch.append(compact)
+        batch_bytes += item_bytes + (2 if len(batch) > 1 else 0)
     if batch:
         chunks.append(batch)
     if publish and len(chunks) <= 1:
@@ -245,18 +235,12 @@ class LiveTask:
 
 async def _invoke_progress(callback, frame: dict) -> None:
     """Invoke a sync or async progress callback cleanly."""
-    outcome = callback(frame)
-    if inspect.isawaitable(outcome):
-        await outcome
+    await invoke_callback(callback, frame)
 
 
 async def _await_task_done(task: asyncio.Task) -> None:
     """Await background task completion without cancelling it if the waiter is cancelled."""
-    done = asyncio.Event()
-    task.add_done_callback(lambda _completed: done.set())
-    if task.done():
-        done.set()
-    await done.wait()
+    await await_task_done(task)
 
 
 class TaskManager:
@@ -276,8 +260,12 @@ class TaskManager:
     def recover(self):
         """Mark interrupted tasks without replaying requests after a process restart."""
         for path in self.store.root.glob("*.json"):
-            record = self.store.read(path.stem)
-            if record["status"] in {"queued", "running"}:
+            try:
+                record = self.store.read(path.stem)
+            except (ValueError, OSError):
+                logger.warning("Skipping corrupt task artifact during recovery: %s", path.name)
+                continue
+            if record.get("status") in {"queued", "running"}:
                 record.pop("active_stream", None)
                 record["cooldown_remaining_ms"] = None
                 self._mark_incomplete(record)
@@ -295,8 +283,16 @@ class TaskManager:
             self.store.root.glob("*.json"),
             key=lambda path: path.stat().st_mtime,
             reverse=True,
-        )[:bounded]
-        return [task_list_item(self.store.read(path.stem)) for path in paths]
+        )
+        items = []
+        for path in paths:
+            if len(items) >= bounded:
+                break
+            try:
+                items.append(task_list_item(self.store.read(path.stem)))
+            except (ValueError, OSError):
+                logger.warning("Skipping corrupt task artifact during list: %s", path.name)
+        return items
 
     def get_task(self, task_id: str) -> dict:
         """Read a persisted task record; raise FileNotFoundError or ValueError when absent."""
@@ -308,6 +304,7 @@ class TaskManager:
         if task_id in self.active or record.get("status") in {"queued", "running"}:
             raise TaskActiveError("task_active")
         self.store.delete(task_id)
+        self._ephemeral_headers.pop(task_id, None)
 
     async def wait_for_completion(self, task_id: str, on_progress=None) -> dict:
         """Await a task's terminal record without polling loops or cancelling the worker."""
@@ -540,20 +537,25 @@ class TaskManager:
         """Follow a run over NDJSON. Reopening starts with its current bounded state."""
         live = self.live.get(record["id"]) or LiveTask(record)
         sent = 0
+        should_emit = True
         while True:
             changed = live.changed
-            frame = live.frame(sent)
-            sent += len(frame["results"])
-            terminal = frame["status"] not in {"queued", "running"}
-            yield json.dumps({"type": "progress", **frame}, ensure_ascii=False) + "\n"
-            if terminal:
-                return
+            if should_emit:
+                frame = live.frame(sent)
+                sent += len(frame["results"])
+                terminal = frame["status"] not in {"queued", "running"}
+                yield json.dumps({"type": "progress", **frame}, ensure_ascii=False) + "\n"
+                if terminal:
+                    return
             try:
                 await asyncio.wait_for(changed.wait(), timeout=10)
+                should_emit = True
             except TimeoutError:
                 yield '{"type":"heartbeat"}\n'
+                should_emit = False
             if record["id"] not in self.live and live.record["status"] in {"queued", "running"}:
                 live = LiveTask(self.store.read(record["id"]))
+                should_emit = True
 
     async def _cooldown(self, record: dict, live: LiveTask, cooldown_ms: int) -> None:
         """Pause between rounds in short interruptible slices for prompt cancellation."""
@@ -565,15 +567,20 @@ class TaskManager:
         live.notify()
         loop = asyncio.get_running_loop()
         deadline = loop.time() + (remaining / 1000.0)
+        last_notify = loop.time()
         while True:
             left_s = deadline - loop.time()
             if left_s <= 0:
                 break
             await asyncio.sleep(min(COOLDOWN_SLICE_SECONDS, left_s))
-            left_ms = max(0, int(round((deadline - loop.time()) * 1000)))
-            if left_ms != record.get("cooldown_remaining_ms"):
+            now = loop.time()
+            left_ms = max(0, int(round((deadline - now) * 1000)))
+            if left_ms != record.get("cooldown_remaining_ms") and (
+                now - last_notify >= 0.25 or left_ms == 0
+            ):
                 record["cooldown_remaining_ms"] = left_ms
                 live.notify()
+                last_notify = now
         record["stage"] = "executing"
         record["cooldown_remaining_ms"] = None
         self.store.save(record)
@@ -596,15 +603,19 @@ class TaskManager:
             if event is None:
                 record["active_stream"] = "sse"
                 self.store.save(record)
-            else:
-                live.events_seen += 1
-                if len(live.events) < 40:
-                    # Replace the list on append so a frame remains coherent across yields.
-                    clean = agent.context.clean(
-                        {"event": event["event"], "data": TaskEvidence.redact_body(event["data"])}
-                    )
-                    live.events = [*live.events, {**clean, "data": clean["data"][:1000]}]
-            live.notify()
+                live.notify()
+                return
+            live.events_seen += 1
+            if len(live.events) < 40:
+                # Replace the list on append so a frame remains coherent across yields.
+                clean = agent.context.clean(
+                    {"event": event["event"], "data": TaskEvidence.redact_body(event["data"])}
+                )
+                live.events = [*live.events, {**clean, "data": clean["data"][:1000]}]
+                live.notify()
+            elif live.events_seen % 25 == 0:
+                # 预览满 40 条后节流通知 events_seen 里程碑，避免每帧重发 40 KiB 静态事件列表。
+                live.notify()
 
         async def publish_summary(text):
             """Expose model commentary while keeping the summary snapshot consistent on reload."""
@@ -671,9 +682,20 @@ class TaskManager:
                             source=case.source,
                             protocol=case.protocol,
                         )
+                        full_response_body = result.pop("_full_response_body", None)
+                        if isinstance(full_response_body, str) and full_response_body:
+                            # 先在截断前的完整响应正文上学习敏感字段，避免跨 16KiB 边界泄漏明文。
+                            scrubbed_full = agent.context.body(full_response_body)
+                            response = (result.get("evidence") or {}).get("response")
+                            if response is not None and scrubbed_full is not None:
+                                if len(scrubbed_full) > 16000:
+                                    response["body"] = scrubbed_full[:16000]
+                                    response["body_truncated"] = True
+                                else:
+                                    response["body"] = scrubbed_full
                         agent.context.learn(result)
                         response = (result.get("evidence") or {}).get("response")
-                        if response and response.get("body"):
+                        if response and response.get("body") and not full_response_body:
                             response["body"] = agent.context.body(response["body"])
                         record["results"].append(agent.context.clean(result))
                         record.pop("active_stream", None)

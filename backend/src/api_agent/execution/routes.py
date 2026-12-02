@@ -1,5 +1,6 @@
 """Endpoints that run plans through the existing Postman execution engine."""
 
+import asyncio
 import hashlib
 import json
 from typing import Annotated
@@ -29,17 +30,25 @@ router = APIRouter(prefix="/api/executions", tags=["executions"])
 Session = Annotated[AsyncSession, Depends(session_for)]
 
 
+def _plan_digest(clean_plan: dict) -> str:
+    """按规范键顺序计算已脱敏计划的 SHA-256 指纹。"""
+    encoded = json.dumps(clean_plan, sort_keys=True, ensure_ascii=True).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def freeze_plan(plan: ExecutionPlan) -> tuple[dict, str]:
     """把计划固化成（脱敏副本, SHA-256 指纹）。
 
     作用：诊断必须依据“实际执行的那份计划”。计划里可能带 ``auth_ref``
-    引用的变量名与负向用例的样例值，因此先过一遍统一脱敏再入库。
+    引用的变量名与负向用例的样例值，因此先学习敏感值再过一遍统一脱敏后入库。
     实现：脱敏后按 ``sort_keys`` 规范化序列化再取哈希——
     相同内容得到相同指纹，且不受键顺序影响。
     """
-    clean = Context().clean(plan.model_dump(mode="json"))
-    encoded = json.dumps(clean, sort_keys=True, ensure_ascii=True).encode()
-    return clean, hashlib.sha256(encoded).hexdigest()
+    raw = plan.model_dump(mode="json")
+    ctx = Context()
+    ctx.learn(raw)
+    clean = ctx.clean(raw)
+    return clean, _plan_digest(clean)
 
 
 def _service(request: Request) -> ExecutionService:
@@ -72,8 +81,11 @@ async def run_plan(
         driver = service.resolve_engine(payload.engine)
     except PlanError as error:
         raise ApiError(400, str(error), "Execution plan was rejected") from None
-    if payload.project_id is not None and await session.get(Project, payload.project_id) is None:
-        raise not_found("Project")
+    if payload.project_id is not None:
+        if await session.get(Project, payload.project_id) is None:
+            raise not_found("Project")
+        # 校验后立即释放读事务，防止外部目标 HTTP/Postman CLI 执行期间持有 SQLite 锁。
+        await session.rollback()
     # 复用已校验的计划，避免对同一载荷二次序列化与全量扫描。
     result = await service.run_plan(plan, driver)
     # 冻结本次真正执行的那份脱敏计划：后续诊断只能依据它，
@@ -93,7 +105,8 @@ async def run_plan(
         plan=frozen_plan,
         plan_sha256=plan_digest,
     )
-    sanitize_execution(record)
+    if sanitize_execution(record) and isinstance(record.plan, dict):
+        record.plan_sha256 = _plan_digest(record.plan)
     session.add(record)
     await session.commit()
     response.headers["Location"] = f"/api/executions/{record.id}"
@@ -145,13 +158,17 @@ async def list_engines(request: Request):
     实现：逐个调用驱动的 ``status()``；单个驱动内部异常不影响其他驱动的报告。
     """
     service = _service(request)
-    items = []
-    for name, driver in service.engines.items():
+
+    async def _probe(name: str, driver):
         try:
             status = await driver.status()
         except Exception:  # noqa: BLE001 - 单个驱动异常不能拖垮整个列表
             status = {"available": False, "error_kind": "status_check_failed"}
-        items.append({"id": name, **status, "engine": driver.name})
+        return {"id": name, **status, "engine": driver.name}
+
+    items = list(
+        await asyncio.gather(*(_probe(name, driver) for name, driver in service.engines.items()))
+    )
     return {"items": items, "default": "native"}
 
 

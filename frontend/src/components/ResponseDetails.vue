@@ -30,6 +30,8 @@ function close() {
 }
 
 async function show() {
+  pending?.abort()
+  pending = undefined
   open.value = true
   loading.value = false
   loaded.value = null

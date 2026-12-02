@@ -18,6 +18,26 @@ export default defineConfig(({ mode }) => {
         '/health': { target: backend, changeOrigin: false },
       },
     },
-    build: { outDir: 'dist', emptyOutDir: true },
+    build: {
+      outDir: 'dist',
+      emptyOutDir: true,
+      rollupOptions: {
+        output: {
+          // 合并高频共享框架依赖与极小碎片块，减少首屏与路由切换请求瀑布。
+          experimentalMinChunkSize: 8192,
+          manualChunks(id) {
+            if (id.includes('node_modules')) {
+              if (id.includes('lucide-vue-next') || id.includes('@iconify')) {
+                return 'vendor-icons'
+              }
+              if (id.includes('/vue/') || id.includes('\\vue\\') || id.includes('@vue/') || id.includes('vue-router') || id.includes('pinia')) {
+                return 'vendor-vue'
+              }
+            }
+            return undefined
+          },
+        },
+      },
+    },
   }
 })

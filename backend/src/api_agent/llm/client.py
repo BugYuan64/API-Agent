@@ -164,13 +164,15 @@ class OpenAIClient:
 
     async def stream_text(self, request: ChatCompletionRequest):
         """Yield only OpenAI SSE text deltas and reject incomplete model output."""
-        payload = {
+        payload: dict[str, Any] = {
             "model": request.model or self.model,
             "messages": self._format_messages(request.messages),
             "stream": True,
-            "max_tokens": request.max_tokens,
-            "temperature": request.temperature,
         }
+        if request.max_tokens is not None:
+            payload["max_tokens"] = request.max_tokens
+        if request.temperature is not None:
+            payload["temperature"] = request.temperature
         finished = False
         try:
             async with httpx.AsyncClient(
@@ -233,22 +235,24 @@ class OpenAIClient:
 
         finished = False
         has_text = False
-        tool_buffers: dict[int, dict[str, str]] = {}
+        tool_buffers: dict[int, dict[str, Any]] = {}
 
         def _finalize_tools() -> list[ToolCall]:
             calls: list[ToolCall] = []
             for idx in sorted(tool_buffers):
                 entry = tool_buffers[idx]
-                name = entry.get("name", "").strip()
+                name = "".join(entry.get("name", ())).strip()
                 if not name:
                     continue
-                raw_args = entry.get("arguments", "").strip()
+                raw_args = "".join(entry.get("arguments", ())).strip()
                 parsed_args: dict[str, Any] = {}
                 if raw_args:
                     try:
                         decoded = json.loads(raw_args)
                         if isinstance(decoded, dict):
                             parsed_args = decoded
+                        else:
+                            parsed_args = {"_raw": raw_args[:500]}
                     except ValueError:
                         parsed_args = {"_raw": raw_args[:500]}
                 calls.append(
@@ -299,9 +303,7 @@ class OpenAIClient:
                             continue
                         data = line[5:].strip()
                         if data == "[DONE]":
-                            if tool_buffers:
-                                yield {"type": "tool_calls", "tool_calls": _finalize_tools()}
-                            return
+                            break
                         try:
                             chunk = json.loads(data)
                             choices = chunk["choices"]
@@ -327,16 +329,16 @@ class OpenAIClient:
                                 if not isinstance(idx, int):
                                     idx = 0
                                 buf = tool_buffers.setdefault(
-                                    idx, {"id": "", "name": "", "arguments": ""}
+                                    idx, {"id": "", "name": [], "arguments": []}
                                 )
                                 if isinstance(tc_delta.get("id"), str) and tc_delta["id"]:
                                     buf["id"] = tc_delta["id"]
                                 fn = tc_delta.get("function")
                                 if isinstance(fn, dict):
                                     if isinstance(fn.get("name"), str) and fn["name"]:
-                                        buf["name"] += fn["name"]
+                                        buf["name"].append(fn["name"])
                                     if isinstance(fn.get("arguments"), str):
-                                        buf["arguments"] += fn["arguments"]
+                                        buf["arguments"].append(fn["arguments"])
 
                         if isinstance(text_piece, str) and text_piece:
                             has_text = True

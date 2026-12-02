@@ -66,33 +66,66 @@ type ConsoleFrame = ConsoleSseProgress
   | { type: 'result'; result: ConsoleResult }
   | { type: 'error'; status: number; error: { code: string; message: string; request_id?: string } }
 
-/** 从管理响应逐行解码，完整的 SSE 事件立即交给页面，最终帧携带已保存的结果。 */
-export async function readConsoleFrames(response: Response, onProgress: (frame: ConsoleSseProgress) => void) {
-  const incomplete = () => new ApiError(0, 'incomplete_stream', '管理响应流未返回完整结果')
-  if (!response.body || !response.headers.get('content-type')?.startsWith('application/x-ndjson')) throw incomplete()
+/** 逐行消费 application/x-ndjson 响应流，统一处理 UTF-8 分片、尾部缓冲与 reader 回收。 */
+export async function readNdjsonStream<TFrame, TResult>(
+  response: Response,
+  incompleteMessage: string,
+  handleFrame: (frame: TFrame) => { done: true; value: TResult } | null,
+): Promise<TResult> {
+  const incomplete = () => new ApiError(0, 'incomplete_stream', incompleteMessage)
+  if (!response.body || !response.headers.get('content-type')?.startsWith('application/x-ndjson')) {
+    throw incomplete()
+  }
   const reader = response.body.getReader()
   const decoder = new TextDecoder()
   let pending = ''
+
+  const consumeLine = (rawLine: string): { done: true; value: TResult } | null => {
+    const trimmed = rawLine.trim()
+    if (!trimmed) return null
+    let frame: TFrame
+    try {
+      frame = JSON.parse(trimmed) as TFrame
+    } catch {
+      throw incomplete()
+    }
+    return handleFrame(frame)
+  }
+
   try {
     while (true) {
       const { value, done } = await reader.read()
-      if (done) throw incomplete()
+      if (done) {
+        const trailing = pending + decoder.decode()
+        if (trailing.trim()) {
+          const outcome = consumeLine(trailing)
+          if (outcome?.done) return outcome.value
+        }
+        throw incomplete()
+      }
       const lines = (pending + decoder.decode(value, { stream: true })).split('\n')
       pending = lines.pop() ?? ''
       for (const line of lines) {
-        if (!line) continue
-        const frame: ConsoleFrame = JSON.parse(line)
-        if (frame.type === 'result') return frame.result
-        if (frame.type === 'error') {
-          throw new ApiError(frame.status, frame.error.code, frame.error.message, [], frame.error.request_id)
-        }
-        if (frame.type === 'sse_start' || frame.type === 'sse_event') onProgress(frame)
+        const outcome = consumeLine(line)
+        if (outcome?.done) return outcome.value
       }
     }
   } finally {
     await reader.cancel().catch(() => {})
     reader.releaseLock()
   }
+}
+
+/** 从管理响应逐行解码，完整的 SSE 事件立即交给页面，最终帧携带已保存的结果。 */
+export function readConsoleFrames(response: Response, onProgress: (frame: ConsoleSseProgress) => void) {
+  return readNdjsonStream<ConsoleFrame, ConsoleResult>(response, '管理响应流未返回完整结果', frame => {
+    if (frame.type === 'result') return { done: true, value: frame.result }
+    if (frame.type === 'error') {
+      throw new ApiError(frame.status, frame.error.code, frame.error.message, [], frame.error.request_id)
+    }
+    if (frame.type === 'sse_start' || frame.type === 'sse_event') onProgress(frame)
+    return null
+  })
 }
 
 /** 将 path 和请求选项发送为管理 API 请求并返回类型化响应。调用方取消或截止时间覆盖响应体读取，非 2xx 和网络失败均抛 ApiError；finally 释放定时器和外部取消监听。 */

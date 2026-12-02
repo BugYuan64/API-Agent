@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
 import time
@@ -11,6 +10,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit
+
+import anyio
 
 from api_agent.console.repository import ConsoleRepository
 from api_agent.console.schemas import ConsoleAiCaseSpec, ConsoleAiSuiteSpec
@@ -20,6 +21,7 @@ from api_agent.infrastructure.api import error_response
 from api_agent.infrastructure.config import Settings
 from api_agent.infrastructure.database import Database
 from api_agent.infrastructure.history import PREVIEW_LIMIT
+from api_agent.infrastructure.live import await_task_done, invoke_callback, merge_headers_ci
 from api_agent.infrastructure.orm import new_id, utc_now
 from api_agent.infrastructure.outcomes import outcome_for
 from api_agent.infrastructure.targets import TargetError, validate_target
@@ -43,20 +45,14 @@ def _encode_frame(frame: dict[str, Any]) -> bytes:
 
 async def _await_task_done(task: asyncio.Task) -> None:
     """Wait for a background task to finish without cancelling it if the waiter cancels."""
-    done = asyncio.Event()
-    task.add_done_callback(lambda _completed: done.set())
-    if task.done():
-        done.set()
-    await done.wait()
+    await await_task_done(task)
 
 
 async def _invoke_callback(callback, payload: dict[str, Any]) -> None:
     if callback is None:
         return
     try:
-        outcome = callback(payload)
-        if inspect.isawaitable(outcome):
-            await outcome
+        await invoke_callback(callback, payload)
     except Exception:  # noqa: BLE001 - 外部回调异常不得中断测试落库与收尾
         logger.warning("Console run callback raised an error", exc_info=True)
 
@@ -263,6 +259,7 @@ class ConsoleRunManager:
         self.http = HttpTestClient(settings)
         self.active: dict[str, ActiveConsoleRun] = {}
         self.live: dict[str, LiveConsoleRun] = {}
+        self._reserved: set[str] = set()
         self.max_active_runs = MAX_ACTIVE_RUNS
 
     async def start_single(
@@ -297,66 +294,70 @@ class ConsoleRunManager:
         defer_persist: bool = False,
     ) -> tuple[dict[str, Any], LiveConsoleRun]:
         """启动后台单次请求并同时返回内存 LiveConsoleRun 句柄（供即时流直接订阅）。"""
-        if len(self.active) >= self.max_active_runs:
+        if len(self.active) + len(self._reserved) >= self.max_active_runs:
             raise ValueError("console_run_limit")
         parsed, _origin = validate_target(payload.url, self.settings.target_allowed_origins)
         canonical_url = build_url(parsed)
         run_id = new_id()
+        # 在首个 await 之前原子预占并发名额，防止并发请求绕过上限。
+        self._reserved.add(run_id)
+        try:
+            if defer_persist:
+                created_at = utc_now()
+            else:
+                created = await self.repo.create_run(
+                    record_id=run_id,
+                    method=payload.method,
+                    url=canonical_url,
+                    body_mode=payload.body_mode,
+                    request_headers=payload.headers,
+                    request_body=payload.body,
+                    source=source,
+                    title=title,
+                    badge=badge,
+                    status="running",
+                    total_rounds=1,
+                    cooldown_ms=500,
+                    project_id=project_id,
+                )
+                created_at = created["created_at"]
 
-        if defer_persist:
-            created_at = utc_now()
-        else:
-            created = await self.repo.create_run(
-                record_id=run_id,
+            live = LiveConsoleRun(
+                run_id=run_id,
+                kind="single",
+                source=source,
+                title=title,
+                badge=badge,
                 method=payload.method,
                 url=canonical_url,
-                body_mode=payload.body_mode,
-                request_headers=payload.headers,
-                request_body=payload.body,
-                source=source,
-                title=title,
-                badge=badge,
-                status="running",
                 total_rounds=1,
+                total_cases=1,
                 cooldown_ms=500,
-                project_id=project_id,
+                created_at=created_at,
             )
-            created_at = created["created_at"]
-
-        live = LiveConsoleRun(
-            run_id=run_id,
-            kind="single",
-            source=source,
-            title=title,
-            badge=badge,
-            method=payload.method,
-            url=canonical_url,
-            total_rounds=1,
-            total_cases=1,
-            cooldown_ms=500,
-            created_at=created_at,
-        )
-        self.live[run_id] = live
-        task = asyncio.create_task(
-            self._run_single(
-                run_id,
-                payload,
-                live,
+            self.live[run_id] = live
+            task = asyncio.create_task(
+                self._run_single(
+                    run_id,
+                    payload,
+                    live,
+                    defer_persist=defer_persist,
+                    source=source,
+                    title=title,
+                    badge=badge,
+                    project_id=project_id,
+                ),
+                name=f"console-run-{run_id[:8]}",
+            )
+            self.active[run_id] = ActiveConsoleRun(
+                id=run_id,
+                kind="single",
+                task=task,
+                live=live,
                 defer_persist=defer_persist,
-                source=source,
-                title=title,
-                badge=badge,
-                project_id=project_id,
-            ),
-            name=f"console-run-{run_id[:8]}",
-        )
-        self.active[run_id] = ActiveConsoleRun(
-            id=run_id,
-            kind="single",
-            task=task,
-            live=live,
-            defer_persist=defer_persist,
-        )
+            )
+        finally:
+            self._reserved.discard(run_id)
         return live.summary_dict(), live
 
     async def start_ai_suite(
@@ -366,7 +367,7 @@ class ConsoleRunManager:
         on_case_done=None,
     ) -> dict[str, Any]:
         """启动 AI 多轮接口测试套件：落库单条带标注的父记录，循环执行子用例并支持可中断冷却。"""
-        if len(self.active) >= self.max_active_runs:
+        if len(self.active) + len(self._reserved) >= self.max_active_runs:
             raise ValueError("console_run_limit")
 
         resolved_cases = self._resolve_suite_cases(spec)
@@ -390,46 +391,50 @@ class ConsoleRunManager:
         title = (spec.title or "").strip() or f"AI 接口测试（{len(schedule)} 条）"
         badge = spec.badge if spec.badge is not None else DEFAULT_AI_BADGE
         run_id = new_id()
-        created = await self.repo.create_run(
-            record_id=run_id,
-            method=first.request.method,
-            url=first.canonical_url,
-            body_mode=first.request.body_mode,
-            request_headers=first.request.headers,
-            request_body=first.request.body,
-            source="ai",
-            title=title,
-            badge=badge,
-            status="running",
-            total_rounds=total_rounds,
-            cooldown_ms=spec.cooldown_ms,
-            project_id=spec.project_id,
-        )
-        live = LiveConsoleRun(
-            run_id=run_id,
-            kind="ai_suite",
-            source="ai",
-            title=title,
-            badge=badge,
-            method=first.request.method,
-            url=first.canonical_url,
-            total_rounds=total_rounds,
-            total_cases=len(schedule),
-            cooldown_ms=spec.cooldown_ms,
-            created_at=created["created_at"],
-        )
-        self.live[run_id] = live
-        task = asyncio.create_task(
-            self._run_ai_suite(run_id, spec, schedule, live, on_case_done=on_case_done),
-            name=f"console-ai-suite-{run_id[:8]}",
-        )
-        self.active[run_id] = ActiveConsoleRun(
-            id=run_id,
-            kind="ai_suite",
-            task=task,
-            live=live,
-            defer_persist=False,
-        )
+        self._reserved.add(run_id)
+        try:
+            created = await self.repo.create_run(
+                record_id=run_id,
+                method=first.request.method,
+                url=first.canonical_url,
+                body_mode=first.request.body_mode,
+                request_headers=first.request.headers,
+                request_body=first.request.body,
+                source="ai",
+                title=title,
+                badge=badge,
+                status="running",
+                total_rounds=total_rounds,
+                cooldown_ms=spec.cooldown_ms,
+                project_id=spec.project_id,
+            )
+            live = LiveConsoleRun(
+                run_id=run_id,
+                kind="ai_suite",
+                source="ai",
+                title=title,
+                badge=badge,
+                method=first.request.method,
+                url=first.canonical_url,
+                total_rounds=total_rounds,
+                total_cases=len(schedule),
+                cooldown_ms=spec.cooldown_ms,
+                created_at=created["created_at"],
+            )
+            self.live[run_id] = live
+            task = asyncio.create_task(
+                self._run_ai_suite(run_id, spec, schedule, live, on_case_done=on_case_done),
+                name=f"console-ai-suite-{run_id[:8]}",
+            )
+            self.active[run_id] = ActiveConsoleRun(
+                id=run_id,
+                kind="ai_suite",
+                task=task,
+                live=live,
+                defer_persist=False,
+            )
+        finally:
+            self._reserved.discard(run_id)
         return live.summary_dict()
 
     def _resolve_suite_cases(self, spec: ConsoleAiSuiteSpec) -> list[_ResolvedSuiteCase]:
@@ -454,7 +459,7 @@ class ConsoleRunManager:
             raw_url = urljoin(base_url, raw_url)
 
         method = item.method or spec.method
-        merged_headers = {**spec.headers, **item.headers}
+        merged_headers = merge_headers_ci(spec.headers, item.headers)
         body = item.body
         body_mode = item.body_mode
         if body_mode is None:
@@ -585,20 +590,21 @@ class ConsoleRunManager:
         except asyncio.CancelledError:
             elapsed = round((time.monotonic() - started) * 1000, 2)
             cancel_msg = outcome_for("cancelled").message
-            await self._persist_terminal_failure(
-                run_id,
-                payload,
-                defer_persist=defer_persist,
-                source=source,
-                title=title,
-                badge=badge,
-                project_id=project_id,
-                status="cancelled",
-                error_kind="cancelled",
-                error_message=cancel_msg,
-                elapsed_ms=elapsed,
-                canonical_url=live.url,
-            )
+            with anyio.CancelScope(shield=True):
+                await self._persist_terminal_failure(
+                    run_id,
+                    payload,
+                    defer_persist=defer_persist,
+                    source=source,
+                    title=title,
+                    badge=badge,
+                    project_id=project_id,
+                    status="cancelled",
+                    error_kind="cancelled",
+                    error_message=cancel_msg,
+                    elapsed_ms=elapsed,
+                    canonical_url=live.url,
+                )
             live.status = "cancelled"
             live.stage = "finished"
             live.ok = False
@@ -774,7 +780,20 @@ class ConsoleRunManager:
                 live.stage = "executing"
                 live.cooldown_remaining_ms = None
 
-                result = await self.http.execute(item.request)
+                try:
+                    result = await self.http.execute(item.request)
+                except TargetError as error:
+                    result = ConsoleResult(
+                        ok=False,
+                        request={
+                            "method": item.request.method,
+                            "url": item.canonical_url,
+                            "at": None,
+                        },
+                        error_kind=str(error),
+                        error_message="Target rejected by local target policy",
+                        elapsed_ms=0.0,
+                    )
                 last_result = result
                 assertion_summary = _evaluate_case_assertions(item, result)
 
@@ -905,15 +924,16 @@ class ConsoleRunManager:
                 f"测试已取消：已完成 {len(case_links)}/{len(schedule)} 条用例"
                 f"（通过 {ok_count}，异常 {failed_count}，传输失败 {error_count}）。"
             )
-            final_record = await self.repo.finalize_run(
-                run_id,
-                status="cancelled",
-                ok=False,
-                elapsed_ms=total_elapsed,
-                error_kind="cancelled",
-                error_message=outcome_for("cancelled").message,
-                summary=summary,
-            )
+            with anyio.CancelScope(shield=True):
+                final_record = await self.repo.finalize_run(
+                    run_id,
+                    status="cancelled",
+                    ok=False,
+                    elapsed_ms=total_elapsed,
+                    error_kind="cancelled",
+                    error_message=outcome_for("cancelled").message,
+                    summary=summary,
+                )
             live.status = "cancelled"
             live.stage = "finished"
             live.ok = False
@@ -1068,7 +1088,29 @@ class ConsoleRunManager:
             # 若任务在首条指令前即被取消，未能进入 _run_* 的 except/finally，补做收尾。
             if run_id in self.active:
                 detail = await self.repo.get_detail(run_id)
-                if detail is not None and detail["status"] in {"running", "queued"}:
+                if detail is None and active.defer_persist:
+                    await self.repo.create_run(
+                        record_id=run_id,
+                        method=active.live.method,
+                        url=active.live.url,
+                        body_mode="none",
+                        request_headers={},
+                        request_body=None,
+                        source=active.live.source,
+                        title=active.live.title,
+                        badge=active.live.badge,
+                        status="cancelled",
+                        total_rounds=1,
+                        cooldown_ms=active.live.cooldown_ms,
+                    )
+                    await self.repo.finalize_run(
+                        run_id,
+                        status="cancelled",
+                        ok=False,
+                        error_kind="cancelled",
+                        error_message=outcome_for("cancelled").message,
+                    )
+                elif detail is not None and detail["status"] in {"running", "queued"}:
                     await self.repo.finalize_run(
                         run_id,
                         status="cancelled",

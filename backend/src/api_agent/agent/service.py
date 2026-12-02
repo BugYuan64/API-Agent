@@ -296,8 +296,10 @@ class AgentService:
                 if len(content.encode()) > 262_144:
                     raise ValueError("output_too_large")
                 content = content.strip()
-                if content.startswith("```json\n") and content.endswith("```"):
-                    content = content[8:-3].strip()
+                if content.startswith("```") and content.endswith("```"):
+                    first_nl = content.find("\n")
+                    if first_nl != -1:
+                        content = content[first_nl + 1 : -3].strip()
                 output = output_type.model_validate_json(content)
                 decoded = json.dumps(output.model_dump(), ensure_ascii=False)
                 if any(secret in decoded for secret in self.context.redactor.secrets):

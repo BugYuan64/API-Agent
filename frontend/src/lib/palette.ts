@@ -102,7 +102,9 @@ export function savePalette(theme: PaletteTheme, palette: Record<string, string>
   ))
   all[theme] = valid
   try { window.localStorage.setItem(PALETTE_STORAGE_KEY, JSON.stringify(all)) } catch { /* Current colors remain active for this session. */ }
-  if (document.documentElement.dataset.theme === theme) applyPalette(theme, palette)
+  if (document.documentElement.dataset.theme === theme) {
+    applyPalette(theme, { ...DEFAULT_PALETTES[theme], ...valid })
+  }
 }
 
 /** Reset only the active theme to the canonical palette. */

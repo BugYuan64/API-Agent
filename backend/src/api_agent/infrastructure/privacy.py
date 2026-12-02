@@ -8,9 +8,8 @@ from api_agent.infrastructure.json_pointer import is_sensitive
 from api_agent.infrastructure.logging import (
     ASSIGNED_CREDENTIAL,
     REDACTED,
-    SENSITIVE_KEYS,
     RedactingJsonFormatter,
-    normalize_key,
+    is_sensitive_field,
 )
 
 SCHEMA_KEYS = {"type", "$ref", "properties", "allOf", "anyOf", "oneOf"}
@@ -70,7 +69,7 @@ class Context:
         def collect(node):
             """收集敏感字段中的字符串，忽略短值与已有占位符，避免污染后续替换规则。"""
             if isinstance(node, str) and len(node) >= 4:
-                if node not in {REDACTED, "[PHONE]", "[EMAIL]"}:
+                if node not in {REDACTED, "[redacted]", "[PHONE]", "[EMAIL]"}:
                     secrets.add(node)
             elif isinstance(node, dict):
                 for item in node.values():
@@ -84,14 +83,13 @@ class Context:
             if isinstance(node, dict):
                 sensitive_assertion = is_sensitive_pointer(node.get("pointer"))
                 for key, item in node.items():
-                    normalized = normalize_key(key)
                     if key == "contract":
                         visit(_parse_json(item))
                     elif (sensitive_schema and key in SCHEMA_SAMPLES) or (
                         sensitive_assertion and key in ASSERTION_VALUES
                     ):
                         collect(item)
-                    elif normalized in SENSITIVE_KEYS:
+                    elif is_sensitive_field(key, item):
                         if isinstance(item, dict) and SCHEMA_KEYS & item.keys():
                             visit(item, True)
                         elif isinstance(item, str) and TEMPLATE_ONLY_SECRET.fullmatch(item):
@@ -143,9 +141,9 @@ class Context:
                 ):
                     output[key] = REDACTED
                     continue
-                normalized = normalize_key(key)
+                sensitive_field = is_sensitive_field(key, item)
                 is_schema = schema and isinstance(item, dict) and bool(SCHEMA_KEYS & item.keys())
-                if normalized in SENSITIVE_KEYS and not is_schema:
+                if sensitive_field and not is_schema:
                     if isinstance(item, str) and TEMPLATE_ONLY_SECRET.fullmatch(item):
                         output[str(key)] = item
                     else:
@@ -154,8 +152,7 @@ class Context:
                     output[str(key)] = self.clean(
                         item,
                         schema=schema,
-                        sensitive_schema=sensitive_schema
-                        or (normalized in SENSITIVE_KEYS and is_schema),
+                        sensitive_schema=sensitive_schema or (sensitive_field and is_schema),
                     )
             return output
         if isinstance(value, (list, tuple)):

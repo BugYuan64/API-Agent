@@ -1,7 +1,6 @@
 """Endpoints for console HTTP requests, background runs, sub-case replay, and history."""
 
 import json
-from contextlib import aclosing
 
 from fastapi import APIRouter, Request, Response
 from fastapi.responses import StreamingResponse
@@ -24,6 +23,7 @@ from api_agent.infrastructure.api import (
     not_found,
     paginate,
 )
+from api_agent.infrastructure.live import ClosingStreamingResponse
 from api_agent.infrastructure.targets import TargetError
 
 router = APIRouter(prefix="/api/console", tags=["console"])
@@ -43,12 +43,7 @@ def ndjson_line(kind: str, **payload) -> bytes:
     return (json.dumps({"type": kind, **payload}, ensure_ascii=False) + "\n").encode()
 
 
-class ConsoleStreamingResponse(StreamingResponse):
-    """Close the observer iterator when sending a frame fails or the browser disconnects."""
-
-    async def stream_response(self, send) -> None:
-        async with aclosing(self.body_iterator):
-            await super().stream_response(send)
+ConsoleStreamingResponse = ClosingStreamingResponse
 
 
 @router.post(

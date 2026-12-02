@@ -210,16 +210,31 @@ def build_protocol_headers(
     return headers
 
 
-def build_headers(api_key: str | None) -> dict[str, str]:
-    """兼容入口：构造 OpenAI 兼容协议的最小 JSON 请求头。"""
-    return build_protocol_headers("openai", api_key)
+def _trim_metadata_value(value: Any, *, depth: int = 0) -> Any:
+    """对第三方模型元字段值执行深度与体积限制，避免超大或恶意嵌套膨胀历史快照。"""
+    if depth >= 4:
+        return None
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        return value[:500]
+    if isinstance(value, list):
+        return [_trim_metadata_value(item, depth=depth + 1) for item in value[:32]]
+    if isinstance(value, dict):
+        return {
+            str(k)[:100]: _trim_metadata_value(v, depth=depth + 1)
+            for k, v in list(value.items())[:32]
+        }
+    return str(value)[:500]
 
 
 def extract_safe_metadata(raw_item: Any) -> dict[str, Any]:
-    """仅保留白名单内的公开模型元字段，过滤掉潜在的私有或异常超长内容。"""
+    """仅保留白名单内的公开模型元字段，并限制嵌套深度与单项体积。"""
     if not isinstance(raw_item, dict):
         return {}
-    return {key: raw_item[key] for key in SAFE_METADATA_KEYS if key in raw_item}
+    return {
+        key: _trim_metadata_value(raw_item[key]) for key in SAFE_METADATA_KEYS if key in raw_item
+    }
 
 
 def _collect_modality_hints(raw_item: dict[str, Any], field: str) -> list[str]:
@@ -1549,6 +1564,8 @@ async def probe_single_model(
             profile.structured_output = CapabilityResult(
                 status="error", source="probed", detail=detail
             )
+        elif "input_modalities" in check_set:
+            profile.availability = CapabilityResult(status="error", source="probed", detail=detail)
     return profile
 
 

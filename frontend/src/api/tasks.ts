@@ -1,5 +1,5 @@
 /** Typed document-task API; transport failures use the shared management client. */
-import { ApiError, request } from './client'
+import { ApiError, readNdjsonStream, request } from './client'
 import type { CaseLinkBlock, ConsoleSseEvent, PageScope } from './types'
 
 export interface TaskDocument {
@@ -190,45 +190,30 @@ export function chatWithAssistant(
   if (options?.currentTest) body.current_test = options.currentTest
   return request<string>('/api/tasks/chat', {
     method: 'POST', body, timeoutMs: 130_000,
-    readResponse: async response => {
-      const incomplete = () => new ApiError(0, 'incomplete_stream', 'AI 回复未完整返回')
-      if (!response.body || !response.headers.get('content-type')?.startsWith('application/x-ndjson')) throw incomplete()
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let pending = ''
-      try {
-        while (true) {
-          const { value, done } = await reader.read()
-          if (done) throw incomplete()
-          const lines = (pending + decoder.decode(value, { stream: true })).split('\n')
-          pending = lines.pop() ?? ''
-          for (const line of lines) {
-            if (!line) continue
-            const frame = JSON.parse(line) as {
-              type: string
-              text?: string
-              code?: string
-              phase?: string
-              message?: string
-              tool?: string
-            }
-            if (frame.type === 'error') throw new ApiError(502, frame.code ?? 'chat_failed', `AI 回复失败（${frame.code ?? '未知错误'}）`)
-            if (frame.type === 'status') {
-              options?.onStatus?.({
-                phase: normalizeStatusPhase(frame.phase),
-                message: frame.message,
-                tool: frame.tool,
-              })
-            }
-            if (frame.type === 'text') onText(frame.text ?? '')
-            if (frame.type === 'done') return frame.text ?? ''
-          }
+    readResponse: response =>
+      readNdjsonStream<
+        {
+          type: string
+          text?: string
+          code?: string
+          phase?: string
+          message?: string
+          tool?: string
+        },
+        string
+      >(response, 'AI 回复未完整返回', frame => {
+        if (frame.type === 'error') throw new ApiError(502, frame.code ?? 'chat_failed', `AI 回复失败（${frame.code ?? '未知错误'}）`)
+        if (frame.type === 'status') {
+          options?.onStatus?.({
+            phase: normalizeStatusPhase(frame.phase),
+            message: frame.message,
+            tool: frame.tool,
+          })
         }
-      } finally {
-        await reader.cancel().catch(() => {})
-        reader.releaseLock()
-      }
-    },
+        if (frame.type === 'text') onText(frame.text ?? '')
+        if (frame.type === 'done') return { done: true, value: frame.text ?? '' }
+        return null
+      }),
   }).catch((error: unknown) => {
     if (error instanceof ApiError && error.status === 405) {
       throw new ApiError(405, 'assistant_route_unavailable',
@@ -265,32 +250,19 @@ export const readTask = (id: string, signal?: AbortSignal) => request<TaskRecord
 export const followTask = (id: string, signal: AbortSignal, onFrame: (frame: TaskProgressFrame, first: boolean) => void) =>
   request<void>('/api/tasks/' + encodeURIComponent(id) + '/live', {
     signal, timeoutMs: 3_660_000,
-    readResponse: async response => {
-      const incomplete = () => new ApiError(0, 'incomplete_stream', '用例进度流提前结束')
-      if (!response.body || !response.headers.get('content-type')?.startsWith('application/x-ndjson')) throw incomplete()
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let pending = ''
+    readResponse: response => {
       let first = true
-      try {
-        while (true) {
-          const { value, done } = await reader.read()
-          if (done) throw incomplete()
-          const lines = (pending + decoder.decode(value, { stream: true })).split('\n')
-          pending = lines.pop() ?? ''
-          for (const line of lines) {
-            if (!line) continue
-            const frame = JSON.parse(line) as TaskProgressFrame | { type: 'heartbeat' }
-            if (frame.type !== 'progress') continue
-            onFrame(frame, first)
-            first = false
-            if (!['queued', 'running'].includes(frame.status)) return
-          }
-        }
-      } finally {
-        await reader.cancel().catch(() => {})
-        reader.releaseLock()
-      }
+      return readNdjsonStream<TaskProgressFrame | { type: 'heartbeat' }, void>(
+        response,
+        '用例进度流提前结束',
+        frame => {
+          if (frame.type !== 'progress') return null
+          onFrame(frame, first)
+          first = false
+          if (!['queued', 'running'].includes(frame.status)) return { done: true, value: undefined }
+          return null
+        },
+      )
     },
   })
 /** List persisted task history after refresh. */

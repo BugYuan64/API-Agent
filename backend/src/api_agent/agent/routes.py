@@ -50,6 +50,8 @@ async def configured_agent(
     """Resolve the effective client once and reject unconfigured agents."""
     settings = request.app.state.settings
     client = await LLMSettingService(session, settings).get_client(for_generation=for_generation)
+    # 读取配置后立即释放 SQLite 读事务，避免后续耗时模型调用持有数据库锁。
+    await session.rollback()
     if not client.is_configured:
         raise ApiError(503, "model_not_configured", "请先配置并启用大模型服务")
     return AgentService(settings, client)
@@ -139,6 +141,7 @@ async def diagnose_execution(
             409, "execution_result_unavailable", "该执行记录的结果结构不完整，请重新执行"
         ) from None
     request = DiagnoseRequest(contract=payload.contract, plan=plan, result=run_result)
+    await session.rollback()
     try:
         return await agent.diagnose(request)
     except (AgentError, PlanError) as error:
@@ -208,12 +211,13 @@ async def delete_run(run_id: str, request: Request):
     在写同一个文件，此时删除会与写入竞争，也会让用户误以为任务被取消了；
     这种情况返回 409 并要求先取消。终态才真的删文件，不存在或 ID 非法返回 404。
     """
-    store = request.app.state.agents.store
+    agents = request.app.state.agents
+    store = agents.store
     try:
         record = store.read(run_id)
     except (ValueError, FileNotFoundError):
         raise not_found("Agent run") from None
-    if record.get("status") in {"queued", "running"}:
+    if run_id in agents.tasks or record.get("status") in {"queued", "running"}:
         raise ApiError(409, "agent_run_active", "Cancel the run before deleting it")
     if not store.delete(run_id):
         raise not_found("Agent run")

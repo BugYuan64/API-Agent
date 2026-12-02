@@ -3,52 +3,75 @@
 import { computed } from 'vue'
 
 const props = defineProps<{ text?: string | null }>()
-type ReportBlock = { kind: 'heading' | 'paragraph' | 'list' | 'code'; lines: string[] }
-const blocks = computed(() => {
-  const output: ReportBlock[] = []
+type InlinePart = { kind: 'strong' | 'code' | 'span'; text: string }
+type ReportBlock =
+  | { kind: 'heading'; text: string }
+  | { kind: 'paragraph'; parts: InlinePart[] }
+  | { kind: 'list'; items: InlinePart[][] }
+  | { kind: 'code'; code: string }
+
+/** Preserve common inline emphasis without injecting model-provided HTML. */
+function inline(line: string): InlinePart[] {
+  return line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).filter(Boolean).map(part => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return { kind: 'strong', text: part.slice(2, -2) }
+    }
+    if (part.startsWith('`') && part.endsWith('`') && part.length > 2) {
+      return { kind: 'code', text: part.slice(1, -1) }
+    }
+    return { kind: 'span', text: part }
+  })
+}
+
+const blocks = computed<ReportBlock[]>(() => {
+  const rawBlocks: { kind: 'heading' | 'paragraph' | 'list' | 'code'; lines: string[] }[] = []
   let inCode = false
   for (const raw of (props.text ?? '').split(/\r?\n/)) {
     const line = raw.trim()
     if (line.startsWith('```')) {
       inCode = !inCode
-      if (inCode) output.push({ kind: 'code', lines: [] })
+      if (inCode) rawBlocks.push({ kind: 'code', lines: [] })
     } else if (inCode) {
-      output.at(-1)?.lines.push(raw)
+      rawBlocks.at(-1)?.lines.push(raw)
     } else if (line.startsWith('# ') || /^#{2,6}\s/.test(line)) {
-      output.push({ kind: 'heading', lines: [line.replace(/^#+\s+/, '')] })
+      rawBlocks.push({ kind: 'heading', lines: [line.replace(/^#+\s+/, '')] })
     } else if (/^(?:[-*+] |\d+\. )/.test(line)) {
       const item = line.replace(/^(?:[-*+] |\d+\. )/, '')
-      const previous = output.at(-1)
+      const previous = rawBlocks.at(-1)
       if (previous?.kind === 'list') previous.lines.push(item)
-      else output.push({ kind: 'list', lines: [item] })
+      else rawBlocks.push({ kind: 'list', lines: [item] })
     } else if (line) {
-      output.push({ kind: 'paragraph', lines: [line] })
-    } else if (output.at(-1)?.kind === 'list') {
-      output.push({ kind: 'paragraph', lines: [] })
+      rawBlocks.push({ kind: 'paragraph', lines: [line] })
+    } else if (rawBlocks.at(-1)?.kind === 'list') {
+      rawBlocks.push({ kind: 'paragraph', lines: [] })
     }
   }
-  return output.filter(block => block.lines.length)
+  const output: ReportBlock[] = []
+  for (const block of rawBlocks) {
+    if (!block.lines.length) continue
+    if (block.kind === 'heading') {
+      output.push({ kind: 'heading', text: block.lines[0] })
+    } else if (block.kind === 'code') {
+      output.push({ kind: 'code', code: block.lines.join('\n') })
+    } else if (block.kind === 'list') {
+      output.push({ kind: 'list', items: block.lines.map(inline) })
+    } else {
+      output.push({ kind: 'paragraph', parts: inline(block.lines[0]) })
+    }
+  }
+  return output
 })
-
-/** Preserve common inline emphasis without injecting model-provided HTML. */
-function inline(line: string) {
-  return line.split(/(\*\*[^*]+\*\*|`[^`]+`)/g).map(part => ({
-    kind: part.startsWith('**') && part.endsWith('**') && part.length > 4 ? 'strong'
-      : part.startsWith('`') && part.endsWith('`') && part.length > 2 ? 'code' : 'span',
-    text: part,
-  }))
-}
 </script>
 
 <template>
   <div class="ai-markdown">
     <template v-for="(block, index) in blocks" :key="index">
-      <h3 v-if="block.kind === 'heading'">{{ block.lines[0] }}</h3>
+      <h3 v-if="block.kind === 'heading'">{{ block.text }}</h3>
       <ul v-else-if="block.kind === 'list'">
-        <li v-for="(line, lineIndex) in block.lines" :key="lineIndex"><component v-for="(part, partIndex) in inline(line)" :key="partIndex" :is="part.kind">{{ part.kind === 'strong' ? part.text.slice(2, -2) : part.kind === 'code' ? part.text.slice(1, -1) : part.text }}</component></li>
+        <li v-for="(parts, lineIndex) in block.items" :key="lineIndex"><component v-for="(part, partIndex) in parts" :key="partIndex" :is="part.kind">{{ part.text }}</component></li>
       </ul>
-      <pre v-else-if="block.kind === 'code'"><code>{{ block.lines.join('\n') }}</code></pre>
-      <p v-else><component v-for="(part, partIndex) in inline(block.lines[0])" :key="partIndex" :is="part.kind">{{ part.kind === 'strong' ? part.text.slice(2, -2) : part.kind === 'code' ? part.text.slice(1, -1) : part.text }}</component></p>
+      <pre v-else-if="block.kind === 'code'"><code>{{ block.code }}</code></pre>
+      <p v-else><component v-for="(part, partIndex) in block.parts" :key="partIndex" :is="part.kind">{{ part.text }}</component></p>
     </template>
   </div>
 </template>

@@ -18,8 +18,22 @@ function syncTheme() {
   palette.value = getPalette(active)
 }
 
-/** Persist each color change immediately and apply the complete palette consistently. */
-function updateColor(token: string, value: string) {
+/** 拖动取色器时仅实时更新内存调色板与当前主题的单个 CSS 变量，避免高频写 localStorage。 */
+function previewColor(token: string, value: string) {
+  const upper = value.toUpperCase()
+  palette.value[token] = upper
+  saved.value = false
+  if (
+    typeof document !== 'undefined' &&
+    document.documentElement.dataset.theme === theme.value &&
+    /^#[\da-f]{6}$/i.test(upper)
+  ) {
+    document.documentElement.style.setProperty(`--palette-${token}`, upper)
+  }
+}
+
+/** 取色确认（change）时统一校验并持久化当前主题调色板。 */
+function commitColor(token: string, value: string) {
   palette.value[token] = value.toUpperCase()
   savePalette(theme.value, palette.value)
   saved.value = true
@@ -80,7 +94,8 @@ onBeforeUnmount(() => { themeObserver?.disconnect(); themeObserver = null })
         <label v-for="token in group.tokens" :key="token" class="color-field">
           <span>{{ COLOR_LABELS[token] }}</span>
           <input :value="palette[token]" type="color" :aria-label="`${title}${COLOR_LABELS[token]}颜色`"
-            @input="updateColor(token, ($event.target as HTMLInputElement).value)" />
+            @input="previewColor(token, ($event.target as HTMLInputElement).value)"
+            @change="commitColor(token, ($event.target as HTMLInputElement).value)" />
           <code>{{ palette[token] }}</code>
         </label>
       </div>

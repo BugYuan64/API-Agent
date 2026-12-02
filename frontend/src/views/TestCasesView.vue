@@ -102,7 +102,8 @@ const replayDraft = computed(() => {
   const snapshot = replaySource.value?.snapshot
   return snapshot && { ...snapshot, cases: snapshot.cases.map((input, index) => replayEdits.value[index] ?? input) }
 })
-const savedInterfaceCount = computed(() => replayDraft.value ? buildTaskResultTree(replayDraft.value, []).length : 0)
+const replayTree = computed(() => replayDraft.value ? buildTaskResultTree(replayDraft.value, []) : [])
+const savedInterfaceCount = computed(() => replayTree.value.length)
 const total = computed(() => catalog.value ? catalog.value.cases.length + catalog.value.endpoints.reduce((sum, endpoint) => sum + 1 + (endpoint.cases?.length ?? 0) + (endpoint.generated_cases?.length ?? 0), 0) : 0)
 const draftLocked = computed(() => busy.value || loadingHistory.value || running.value || generating.value || creatingDocument.value || isReadOnlyReplay.value)
 const hasDocument = computed(() => !!(documentInput.value || replaySource.value?.snapshot.document || (documentSourceId.value && displayedFilename.value)))
@@ -142,8 +143,8 @@ const draftEndpoints = computed<TaskDraftEndpointSummary[]>(() => {
     }))
     return [...endpoints, ...standalone]
   }
-  if (replayDraft.value) {
-    return buildTaskResultTree(replayDraft.value, []).map(group => ({
+  if (replayTree.value.length) {
+    return replayTree.value.map(group => ({
       method: group.method,
       path: group.path,
       protocol: group.protocol,
@@ -281,7 +282,6 @@ watch(
   () => {
     if (!disposed) persistToStore()
   },
-  { flush: 'sync' },
 )
 
 /** Best-effort preload of a history attachment so unlock/retest/delete flows keep its document text. */
@@ -942,7 +942,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="upload">
-            <a v-if="documentDownloadId && displayedFilename" class="document-name" :href="'/api/tasks/' + documentDownloadId + '/document'" :title="displayedFilename" download>{{ displayedFilename }}</a>
+            <a v-if="documentDownloadId && displayedFilename" class="document-name" :href="'/api/tasks/' + encodeURIComponent(documentDownloadId) + '/document'" :title="displayedFilename" download>{{ displayedFilename }}</a>
             <span v-else class="document-name" :title="displayedFilename || '支持 JSON、YAML、Markdown 和文本，最多一个文档，最大 512 KiB'">{{ displayedFilename || '未上传接口文档' }}</span>
             <input ref="fileInput" type="file" accept=".json,.yaml,.yml,.md,.txt" hidden @change="upload" />
             <button class="btn btn-sm" type="button" :disabled="draftLocked || editing || selecting" @click="fileInput?.click()">上传文档</button>
@@ -1014,7 +1014,7 @@ onBeforeUnmount(() => {
         <section class="task-panel scroll-y">
           <h2>执行结果 <span class="result-actions">
             <button v-if="run && !running && !resultsCleared" type="button" class="btn btn-sm retest-btn" @click="testAgain">再次测试</button>
-            <a v-if="run && !resultsCleared" class="btn btn-sm" :href="'/api/tasks/' + run.id + '/report'" download><AppIcon name="download" />导出总结</a>
+            <a v-if="run && !resultsCleared" class="btn btn-sm" :href="'/api/tasks/' + encodeURIComponent(run.id) + '/report'" download><AppIcon name="download" />导出总结</a>
             <ResponseDetails :key="run?.id" v-if="run && !resultsCleared" :data="run" note="这里展示当前任务和已记录的用例响应。响应正文或事件可能按记录上限截断。" />
             <button type="button" class="btn btn-ghost btn-sm" title="清除当前执行结果显示" :disabled="!run || resultsCleared" @click="clearResults">清除</button>
           </span></h2>

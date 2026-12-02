@@ -1,6 +1,6 @@
 """SQL persistence for projects and append-only environment versions."""
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_agent.projects.models import Environment, EnvironmentVersion, Project
@@ -93,20 +93,17 @@ class ProjectRepository:
             (
                 await self.session.scalars(
                     select(EnvironmentVersion).where(
-                        EnvironmentVersion.environment_id.in_([item.id for item in environments])
+                        tuple_(
+                            EnvironmentVersion.environment_id,
+                            EnvironmentVersion.version,
+                        ).in_([(item.id, item.current_version) for item in environments])
                     )
                 )
             ).all()
             if environments
             else []
         )
-        by_environment = {}
-        for item in environments:
-            by_environment[item.id] = next(
-                version
-                for version in versions
-                if version.environment_id == item.id and version.version == item.current_version
-            )
+        by_environment = {version.environment_id: version for version in versions}
         return list(environments), by_environment, total
 
     async def list_project_environment_ids(self, project_id: str) -> list[str]:

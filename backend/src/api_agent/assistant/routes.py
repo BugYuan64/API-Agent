@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-from contextlib import aclosing
-
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
@@ -20,18 +18,14 @@ from api_agent.assistant.schemas import (
 )
 from api_agent.assistant.thread_store import AssistantThreadRepository
 from api_agent.infrastructure.api import ApiError, not_found
+from api_agent.infrastructure.live import ClosingStreamingResponse
 
 router = APIRouter(prefix="/api/assistant", tags=["assistant"])
 
 MAX_ASSISTANT_TOTAL_CHARS = 64_000
 
 
-class AssistantStreamingResponse(StreamingResponse):
-    """Ensure the observer generator closes cleanly when a client disconnects."""
-
-    async def stream_response(self, send) -> None:
-        async with aclosing(self.body_iterator):
-            await super().stream_response(send)
+AssistantStreamingResponse = ClosingStreamingResponse
 
 
 def _get_assistant_runs(request: Request) -> AssistantRunManager:

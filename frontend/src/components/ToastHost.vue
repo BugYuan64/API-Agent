@@ -15,14 +15,14 @@ const items = computed(() => toastStore.items)
 </script>
 
 <template>
-  <TransitionGroup name="toast" tag="div" class="toast-stack">
-    <div v-for="item in items" :key="item.id" class="toast" :class="`toast-${item.tone}`">
+  <TransitionGroup name="toast" tag="div" class="toast-stack" role="status" aria-live="polite">
+    <div v-for="item in items" :key="item.id" class="toast" :class="`toast-${item.tone}`" :role="item.tone === 'danger' ? 'alert' : undefined">
       <component :is="icons[item.tone]" :size="16" class="toast-icon" />
       <div class="toast-body">
         <div class="toast-title">{{ item.title }}</div>
         <div v-if="item.detail" class="toast-detail">{{ item.detail }}</div>
       </div>
-      <button class="toast-close" aria-label="关闭提示" @click="toastStore.dismiss(item.id)">
+      <button type="button" class="toast-close" aria-label="关闭提示" @click="toastStore.dismiss(item.id)">
         <X :size="13" />
       </button>
     </div>
@@ -34,7 +34,7 @@ const items = computed(() => toastStore.items)
   position: fixed;
   right: 18px;
   bottom: 18px;
-  z-index: 90;
+  z-index: 140;
   display: flex;
   flex-direction: column;
   gap: 8px;

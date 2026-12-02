@@ -5,6 +5,7 @@
 native 引擎与 Postman 报告归一化中各有一份实现。
 """
 
+import time
 import zlib
 from typing import TYPE_CHECKING
 
@@ -65,6 +66,7 @@ async def bounded_send(
     sse_options: tuple[int, int] | None = None,
     on_sse: "SseProgress | None" = None,
     follow_redirects: bool = False,
+    deadline: float | None = None,
 ) -> httpx.Response:
     """发送已构造请求，读取与解压时检查字节预算并始终关闭原始流。返回有界缓冲响应；不自动重定向，超限和编码失败抛专门异常。"""
     response = await client.send(request, stream=True, follow_redirects=False)
@@ -73,8 +75,14 @@ async def bounded_send(
         if sse_options and media_type == "text/event-stream":
             from api_agent.console.sse import observe_sse
 
+            max_events, duration_ms = sse_options
+            if deadline is not None:
+                # 留出极小余量，确保内层观测窗口先于外层请求超时收尾，保留已收集的 SSE 事件。
+                margin_ms = min(50, max(5, int(duration_ms * 0.05)))
+                remaining_ms = max(1, int((deadline - time.monotonic()) * 1000) - margin_ms)
+                duration_ms = min(duration_ms, remaining_ms)
             publish = None if follow_redirects and response.next_request is not None else on_sse
-            return await observe_sse(response, max_bytes, *sse_options, publish)
+            return await observe_sse(response, max_bytes, max_events, duration_ms, publish)
         # In-memory transports may supply an already-consumed response.
         if response.is_stream_consumed:
             if len(response.content) > max_bytes:
@@ -107,7 +115,7 @@ async def bounded_send(
             if len(content) + len(decoded) > max_bytes:
                 raise ResponseLimitError("response_limit_exceeded")
             content.extend(decoded)
-        if decoder is not None and not decoder.eof:
+        if decoder is not None and raw_count > 0 and not decoder.eof:
             raise ResponseEncodingError("response_decode_error")
         # Avoid HTTPX transparently decoding an already-decoded buffer a second time.
         headers = [

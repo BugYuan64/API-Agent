@@ -145,8 +145,10 @@ class AgentRuntime:
         try:
             async with asyncio.timeout(request.limits.wall_time_seconds):
                 await self.loop(record, request, budget)
-                if budget.remaining and record["stop_reason"] != "model_budget_exhausted":
-                    try:
+            # 报告总结使用独立短窗口，超时仅触发模型退化，不覆盖已完成测试轮次的终态。
+            if budget.remaining and record["stop_reason"] != "model_budget_exhausted":
+                try:
+                    async with asyncio.timeout(min(30.0, float(request.limits.wall_time_seconds))):
                         # Entire response payloads are excluded; only normalized evidence travels.
                         commentary = await self.agent.report(
                             {
@@ -159,11 +161,14 @@ class AgentRuntime:
                             budget,
                         )
                         record["commentary"] = self.agent.context.clean(commentary.model_dump())
-                    except AgentError as error:
-                        self.degrade(record, str(error))
-                record["status"] = "completed"
-                if not record["degradation_reasons"]:
-                    record["report_status"] = "complete"
+                except (AgentError, TimeoutError) as error:
+                    self.degrade(
+                        record,
+                        "model_timeout" if isinstance(error, TimeoutError) else str(error),
+                    )
+            record["status"] = "completed"
+            if not record["degradation_reasons"]:
+                record["report_status"] = "complete"
         except TimeoutError:
             record.update(status="timed_out", stop_reason="wall_time_exhausted")
         except asyncio.CancelledError:

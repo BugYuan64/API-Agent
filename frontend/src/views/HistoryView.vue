@@ -816,7 +816,7 @@ onBeforeUnmount(() => {
             <div class="mini-label">响应头</div>
             <div v-for="(value, name) in selectedHttp.response_headers" :key="name" class="header-line">
               <span class="header-name mono">{{ name }}</span>
-              <span class="header-value mono">{{ JSON.stringify(value).replace(/[[\]"]/g, '') }}</span>
+              <span class="header-value mono">{{ Array.isArray(value) ? value.join(', ') : String(value ?? '') }}</span>
             </div>
             <p v-if="!Object.keys(selectedHttp.response_headers).length" class="hint">
               没有记录到响应头（请求未送达）。
@@ -883,7 +883,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="detail-title-row">
               <span class="tag" :class="`tag-${taskProgress(task.status).tone}`">{{ taskProgress(task.status).label }}</span>
-              <span class="hint">{{ task.results.length }} / {{ task.snapshot.cases.length }} 条已记录</span>
+              <span class="hint">{{ task.results.length }} / {{ task.snapshot.cases.length * Math.max(1, task.total_rounds ?? 1) }} 条已记录</span>
               <a class="btn btn-sm" :href="`/api/tasks/${encodeURIComponent(task.id)}/report`" download>导出总结</a>
               <div class="row-fill" />
               <button class="btn btn-ghost btn-sm" title="删除这条任务" aria-label="删除这条任务" @click="removeTaskRecord(task.id)">

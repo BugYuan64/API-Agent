@@ -21,7 +21,7 @@ from api_agent.infrastructure.logging import (
     URL_CREDENTIAL,
     is_sensitive_key,
 )
-from api_agent.infrastructure.privacy import EMAIL, KEY, PHONE
+from api_agent.infrastructure.privacy import EMAIL, JWT, KEY, PHONE
 
 SOURCE_EXTENSIONS = {
     ".py",
@@ -226,11 +226,17 @@ def sanitize_source(
     )
     for secret in sorted((item for item in secrets if item), key=len, reverse=True):
         text = text.replace(secret, REDACTED)
-    text = URL_CREDENTIAL.sub(lambda match: f"{match[1]}{REDACTED}@", text)
+    if "@" in text and "://" in text:
+        text = URL_CREDENTIAL.sub(lambda match: f"{match[1]}{REDACTED}@", text)
     text = BEARER_CREDENTIAL.sub(f"Bearer {REDACTED}", text)
-    text = KEY.sub(REDACTED, text)
+    if "sk-" in text:
+        text = KEY.sub(REDACTED, text)
+    if "eyJ" in text:
+        text = JWT.sub(REDACTED, text)
     text = PHONE.sub("[PHONE]", text)
-    return EMAIL.sub("[EMAIL]", text)
+    if "@" in text:
+        text = EMAIL.sub("[EMAIL]", text)
+    return text
 
 
 class ScanLimits(BaseModel):

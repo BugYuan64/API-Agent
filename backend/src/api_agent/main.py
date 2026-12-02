@@ -1,5 +1,6 @@
 """Application assembly for the local, single-process management backend."""
 
+import asyncio
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
@@ -125,15 +126,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             agents = AgentManager(AgentStore(settings.artifact_dir / "agent"))
             app.state.agents = agents
             resources.push_async_callback(agents.shutdown)
-            agents.store.recover()
+            await asyncio.to_thread(agents.store.recover)
             tasks = TaskManager(settings.artifact_dir / "tasks", settings, streams)
             app.state.tasks = tasks
             resources.push_async_callback(tasks.shutdown)
-            tasks.recover()
+            await asyncio.to_thread(tasks.recover)
             documents = DocumentManager(DocumentStore(settings.artifact_dir / "projects"))
             app.state.documents = documents
             resources.push_async_callback(documents.shutdown)
-            documents.store.recover()
+            await asyncio.to_thread(documents.store.recover)
             knowledge = KnowledgeBaseService(settings)
             app.state.knowledge = knowledge
             resources.callback(knowledge.close)
@@ -146,7 +147,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             stream_suites = StreamSuiteRunner(streams)
             app.state.stream_suites = stream_suites
             resources.push_async_callback(stream_suites.shutdown)
-            await stream_suites.recover()
+            # streams.recover() 已复用 StreamRepository.recover() 一并恢复长连接与 AI 套件。
 
             model_tests = ModelTestManager(database, settings)
             app.state.model_tests = model_tests

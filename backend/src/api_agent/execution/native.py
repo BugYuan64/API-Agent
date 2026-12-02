@@ -35,6 +35,7 @@ from api_agent.infrastructure.http import (
     group_headers,
 )
 from api_agent.infrastructure.json_pointer import resolve as evaluate_pointer
+from api_agent.infrastructure.live import reject_non_finite_json
 from api_agent.infrastructure.outcomes import transport_error_kind
 from api_agent.infrastructure.privacy import Context
 
@@ -82,7 +83,9 @@ class NativeHttpEngine:
         started = time.monotonic()
         results: list[CaseResult] = []
         runtime_vars: dict[str, Any] = dict(plan.variables)
-        runtime_secrets: set[str] = set(secrets.values())
+        plan_context = Context(secrets.values())
+        plan_context.learn(plan.model_dump())
+        runtime_secrets: set[str] = set(plan_context.redactor.secrets)
         case_outcomes: dict[str, str] = {}
         vars_token = _RUN_VARS.set(runtime_vars)
         secrets_token = _RUN_SECRETS.set(runtime_secrets)
@@ -316,11 +319,13 @@ class NativeHttpEngine:
                 assertions=unevaluated_assertions(case),
             )
 
-        # 3) 解析 JSON 响应体
+        # 3) 解析 JSON 响应体（拒绝非 RFC 8259 的 NaN/Infinity，与 Postman/JS 行为一致）
         parsed_json = None
         has_parsed_json = False
         try:
-            parsed_json = response.json()
+            parsed_json = json.loads(
+                response.content.decode("utf-8"), parse_constant=reject_non_finite_json
+            )
             has_parsed_json = True
         except Exception:
             pass
@@ -346,7 +351,8 @@ class NativeHttpEngine:
         # 5) 评估断言（支持在 json_equals 期望值中引用已绑定变量）
         assertion_results: list[AssertionResult] = []
         context = Context(secret_pool)
-        context.learn(plan.model_dump())
+        if active_secrets is None:
+            context.learn(plan.model_dump())
         if has_parsed_json:
             context.learn(parsed_json)
         for index, assertion in enumerate(case.assertions):
@@ -444,11 +450,11 @@ class NativeHttpEngine:
         if kind == "content_type":
             header_val = (response.headers.get("content-type") or "").split(";")[0].strip().lower()
             if header_val == "application/json":
-                return True, None, _ABSENT
+                return True, None, header_val
             return (
                 False,
                 f"expected content-type 'application/json' but received '{header_val}'",
-                _ABSENT,
+                header_val,
             )
 
         if kind == "response_time":

@@ -94,10 +94,16 @@ class TaskPlanningService:
         payload: RecognizeDocument,
         *,
         instructions: str | None = None,
+        pre_recognized: tuple[Catalog | None, list[dict[str, Any]]] | None = None,
     ) -> Catalog:
         """Recognize standard documents locally; fall back to LLM and draft cases when requested."""
-        contracts: list[dict[str, Any]] = []
-        catalog = recognize(payload.text, operations=contracts if payload.tests_per_url else None)
+        if pre_recognized is not None:
+            catalog, contracts = pre_recognized
+        else:
+            contracts = []
+            catalog = recognize(
+                payload.text, operations=contracts if payload.tests_per_url else None
+            )
         if catalog is None:
             active_agent = _require_agent(agent)
             async with asyncio.timeout(120):
@@ -238,7 +244,9 @@ class TaskPlanningService:
         if not raw_text:
             raise ValueError("empty_prompt_or_document")
 
-        is_standard_doc = recognize(raw_text) is not None
+        contracts: list[dict[str, Any]] = []
+        recognized_catalog = recognize(raw_text, operations=contracts if count else None)
+        is_standard_doc = recognized_catalog is not None
         effective_instructions = (
             _combine_instructions(instructions)
             if is_standard_doc
@@ -253,6 +261,7 @@ class TaskPlanningService:
             agent,
             payload,
             instructions=effective_instructions,
+            pre_recognized=(recognized_catalog, contracts),
         )
         if not catalog.server_url and origin:
             hint = Catalog.safe_server_hint(origin)
