@@ -7,6 +7,7 @@ import { engineStatus, getHealth } from '@/api/endpoints'
 import type { EngineStatus } from '@/api/types'
 import { engineMeta } from '@/lib/engines'
 import { useEngineSelection } from '@/lib/engines'
+import BounceText from '@/components/BounceText.vue'
 import { vMagnetic } from '@/directives/pointerEffects'
 
 /** 顶栏展示两个真实状态：管理后端是否存活、执行引擎是否可用。
@@ -100,19 +101,63 @@ onMounted(refresh)
 <template>
   <header class="topbar">
     <div class="crumbs">
-      <span class="crumb-root">API 工作台</span>
-      <ChevronRight class="crumb-sep" :size="13" aria-hidden="true" />
-      <span class="crumb-current">{{ $route.meta.title ?? '控制台' }}</span>
+      <span class="crumb-root">
+        <BounceText
+          text="API 工作台"
+          :play-key="$route.path ?? String($route.meta.title ?? 'console')"
+          :base-delay="20"
+          :step-ms="28"
+        />
+      </span>
+      <ChevronRight
+        :key="`sep-${$route.path ?? String($route.meta.title ?? 'console')}`"
+        class="crumb-sep topbar-sep-pop"
+        style="--pop-delay: 155ms"
+        :size="13"
+        aria-hidden="true"
+      />
+      <span class="crumb-current">
+        <BounceText
+          :text="String($route.meta.title ?? '控制台')"
+          :play-key="$route.path ?? String($route.meta.title ?? 'console')"
+          :base-delay="175"
+          :step-ms="36"
+        />
+      </span>
     </div>
 
     <div class="status">
       <div class="pill" :class="healthError ? 'pill-danger' : 'pill-success'" :title="healthError ? '后端未连接' : '后端在线'" :aria-label="healthError ? '后端未连接' : '后端在线'">
-        <Activity :size="12" />
-        <span>{{ healthError ? '后端未连接' : '后端在线' }}</span>
+        <Activity
+          :key="`health-icon-${$route.path ?? String($route.meta.title ?? 'console')}`"
+          class="topbar-sep-pop"
+          style="--pop-delay: 200ms"
+          :size="12"
+        />
+        <span>
+          <BounceText
+            :text="healthError ? '后端未连接' : '后端在线'"
+            :play-key="$route.path ?? String($route.meta.title ?? 'console')"
+            :base-delay="220"
+            :step-ms="28"
+          />
+        </span>
       </div>
       <div class="pill" :class="`pill-${engineTone}`" :title="engineLabel" :aria-label="engineLabel">
-        <ServerCog :size="12" />
-        <span>{{ engineLabel }}</span>
+        <ServerCog
+          :key="`engine-icon-${$route.path ?? String($route.meta.title ?? 'console')}`"
+          class="topbar-sep-pop"
+          style="--pop-delay: 275ms"
+          :size="12"
+        />
+        <span>
+          <BounceText
+            :text="engineLabel"
+            :play-key="$route.path ?? String($route.meta.title ?? 'console')"
+            :base-delay="295"
+            :step-ms="20"
+          />
+        </span>
       </div>
       <button
         v-magnetic="{ strength: 0.2, maxOffset: 4 }"
@@ -146,6 +191,7 @@ onMounted(refresh)
   padding: 0 18px;
   background: var(--surface-gradient, var(--bg-surface));
   border-bottom: 1px solid var(--border-subtle);
+  overflow: visible;
 }
 
 .crumbs {
@@ -159,10 +205,13 @@ onMounted(refresh)
 .crumb-root {
   white-space: nowrap;
   color: var(--text-tertiary);
+  padding-block: 14px;
+  margin-block: -14px;
 }
 
 .crumb-sep {
   color: var(--border-strong);
+  flex: none;
 }
 
 .crumb-current {
@@ -171,6 +220,8 @@ onMounted(refresh)
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  padding-block: 14px;
+  margin-block: -14px;
 }
 
 .status {

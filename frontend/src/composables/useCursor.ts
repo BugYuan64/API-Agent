@@ -1,10 +1,9 @@
 /**
- * 全局自定义阻尼光标（参考 Introduce 物理参数并针对桌面 IDE 工作台适配）：
+ * 全局自定义阻尼光标（参考 Introduce 单套统一视觉与物理参数）：
+ * - 全站统一圆点 + 追赶外圈形态，不因悬浮按钮、输入框、下拉框或分栏分隔线而放大、变形或闪回系统箭头；
  * - 中心圆点精准跟随指针，外圈按距离动态阻尼追赶并在收敛后自动停帧（零空闲 CPU）；
- * - 悬停可交互元素时外圈轻柔放大并亮起强调色，悬停文本输入区时圆点变为纤细光束；
  * - 左键按下平滑收缩、松开以二阶弹簧弹回，并可选触发轻量点击涟漪；
- * - 触控输入、分栏拖动（split-dragging / .split-handle）、原生取色器/下拉菜单、
- *   窗口失焦、页面隐藏及组件卸载时自动退让并恢复系统原生光标。
+ * - 仅在真正长按进入分栏拖动（body.split-dragging）、触控输入、窗口失焦、页面隐藏及卸载时自动退让。
  */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useMotionSettings } from '@/lib/motionSettings'
@@ -12,15 +11,13 @@ import { useMotionSettings } from '@/lib/motionSettings'
 const CAPTURE_PASSIVE: AddEventListenerOptions = { capture: true, passive: true }
 const MAX_STEP = 1 / 120
 
-/** 外圈追赶阻尼（以 60fps 单帧衰减计）：距圆心越远追赶越快，靠近后柔和落位。 */
-const CHASE_DAMPING_NEAR = 0.9
-const CHASE_DAMPING_FAR = 0.68
-const CHASE_DIST_REF = 120
+/** 外圈追赶阻尼（以 60fps 单帧残留比例计）：数值越小跟手越紧，保留轻盈缓动而不拖沓。 */
+const CHASE_DAMPING_NEAR = 0.68
+const CHASE_DAMPING_FAR = 0.42
+const CHASE_DIST_REF = 90
 
-/** 状态缩放与二阶弹簧参数。 */
+/** 按压收缩与二阶弹簧回弹参数（与 Introduce 一致）。 */
 const REST_SCALE = 1
-const HOVER_SCALE = 1.42
-const TEXT_SCALE = 0.72
 const PRESS_SCALE = 0.68
 const DOT_SCALE_RATIO = 0.45
 const PRESS_STIFFNESS = 280
@@ -30,61 +27,13 @@ const RELEASE_DAMPING = 15.5
 const MIN_PRESS_MS = 110
 const RIPPLE_DURATION_MS = 460
 
-type CursorMode = 'default' | 'hover' | 'text'
-
-const NATIVE_YIELD_SELECTOR =
-  '.split-handle, input[type="color"], input[type="range"], select'
-
-const TEXT_INPUT_SELECTOR =
-  'input:not([type="checkbox"]):not([type="radio"]):not([type="color"]):not([type="range"]):not([type="button"]):not([type="submit"]):not([type="reset"]):not([type="file"]), textarea, [contenteditable="true"]'
-
-const INTERACTIVE_SELECTOR = [
-  'a[href]',
-  'button:not(:disabled)',
-  '[role="button"]',
-  '[role="tab"]',
-  '[role="switch"]',
-  'summary',
-  'label.color-field',
-  'label.switch-control',
-  '.preset-card',
-  '.preset-chip',
-  '.engine-card',
-  '.sample-chip',
-  '.cat-chip',
-  '.suite-case-chip',
-  '.subcase-chip',
-  '.nav-item',
-  '.row',
-  '[data-cursor="interactive"]',
-].join(', ')
-
-function asElement(target: EventTarget | null): Element | null {
-  if (typeof Element === 'undefined' || !target) return null
-  if (target instanceof Element) return target
-  if (typeof Node !== 'undefined' && target instanceof Node) return target.parentElement
-  return null
-}
-
 function prefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false
   return window.matchMedia('(prefers-reduced-motion: reduce)').matches
 }
 
-function shouldYieldToNative(target: EventTarget | null): boolean {
-  if (typeof document !== 'undefined' && document.body.classList.contains('split-dragging')) {
-    return true
-  }
-  const el = asElement(target)
-  return Boolean(el?.closest(NATIVE_YIELD_SELECTOR))
-}
-
-function resolveCursorMode(target: EventTarget | null): CursorMode {
-  const el = asElement(target)
-  if (!el) return 'default'
-  if (el.closest(TEXT_INPUT_SELECTOR)) return 'text'
-  if (el.closest(INTERACTIVE_SELECTOR)) return 'hover'
-  return 'default'
+function isSplitDragging(): boolean {
+  return typeof document !== 'undefined' && document.body.classList.contains('split-dragging')
 }
 
 export function useCursor() {
@@ -98,7 +47,6 @@ export function useCursor() {
   let enabled = false
   let shown = false
   let pressed = false
-  let mode: CursorMode = 'default'
   let pressedAt = 0
   let releaseTimer: number | null = null
   let rippleTimer: number | null = null
@@ -111,12 +59,6 @@ export function useCursor() {
   let scale = REST_SCALE
   let targetScale = REST_SCALE
   let scaleVel = 0
-
-  function restingScaleFor(nextMode: CursorMode): number {
-    if (nextMode === 'hover') return HOVER_SCALE
-    if (nextMode === 'text') return TEXT_SCALE
-    return REST_SCALE
-  }
 
   function clearReleaseTimer(): void {
     if (releaseTimer === null) return
@@ -132,26 +74,9 @@ export function useCursor() {
 
   function applyTransforms(): void {
     if (!dot.value || !ring.value) return
-    const dotScale = mode === 'text'
-      ? 1
-      : scale < 1
-        ? 1 + (scale - 1) * DOT_SCALE_RATIO
-        : 1
+    const dotScale = 1 + (scale - 1) * DOT_SCALE_RATIO
     dot.value.style.transform = `translate3d(${mx}px, ${my}px, 0) translate(-50%, -50%) scale(${dotScale})`
     ring.value.style.transform = `translate3d(${rx}px, ${ry}px, 0) translate(-50%, -50%) scale(${scale})`
-  }
-
-  function applyModeClasses(nextMode: CursorMode): void {
-    if (mode === nextMode) return
-    mode = nextMode
-    dot.value?.classList.toggle('is-hover', mode === 'hover')
-    dot.value?.classList.toggle('is-text', mode === 'text')
-    ring.value?.classList.toggle('is-hover', mode === 'hover')
-    ring.value?.classList.toggle('is-text', mode === 'text')
-    if (!pressed) {
-      targetScale = restingScaleFor(mode)
-      if (shown && enabled) start()
-    }
   }
 
   function stepPhysics(dt: number): void {
@@ -171,7 +96,7 @@ export function useCursor() {
     scale += scaleVel * dt
   }
 
-  /** 逐帧推进追赶与弹性缩放物理，收敛后自动停帧以节省性能。 */
+  /** 逐帧推进追赶与弹性按压物理，收敛后自动停帧以节省性能。 */
   function frame(now: number): void {
     raf = null
     if (!shown || !enabled || !dot.value || !ring.value) return
@@ -209,7 +134,7 @@ export function useCursor() {
 
   function setPressed(nextPressed: boolean): void {
     pressed = nextPressed
-    targetScale = pressed ? PRESS_SCALE : restingScaleFor(mode)
+    targetScale = pressed ? PRESS_SCALE : REST_SCALE
     ring.value?.classList.toggle('is-down', pressed)
     if (shown && enabled) start()
   }
@@ -235,35 +160,30 @@ export function useCursor() {
     }, RIPPLE_DURATION_MS)
   }
 
-  /** 鼠标事件显示光标；触控设备、分栏拖动或原生控件时立即隐藏并交还系统光标。 */
+  /** 鼠标事件统一显示圆点与光圈；触控输入或真正进入分栏拖拽时平滑退让给系统光标。 */
   function onPointer(event: PointerEvent): boolean {
     if (event.pointerType && event.pointerType !== 'mouse') {
       hide()
       return false
     }
-    if (!enabled || !dot.value || !ring.value || shouldYieldToNative(event.target)) {
+    if (!enabled || !dot.value || !ring.value || isSplitDragging()) {
       hide()
       return false
     }
     mx = event.clientX
     my = event.clientY
-    const nextMode = resolveCursorMode(event.target)
     if (!shown) {
       shown = true
       rx = mx
       ry = my
-      mode = 'default'
-      scale = restingScaleFor(nextMode)
-      targetScale = scale
+      scale = REST_SCALE
+      targetScale = REST_SCALE
       scaleVel = 0
       previousTime = 0
-      applyModeClasses(nextMode)
       applyTransforms()
       dot.value.classList.add('is-visible')
       ring.value.classList.add('is-visible')
       document.body.classList.add('has-cursor')
-    } else {
-      applyModeClasses(nextMode)
     }
     start()
     return true
@@ -312,15 +232,14 @@ export function useCursor() {
     clearReleaseTimer()
     clearRippleTimer()
     pressed = false
-    mode = 'default'
     scale = REST_SCALE
     targetScale = REST_SCALE
     scaleVel = 0
     previousTime = 0
     if (raf !== null) window.cancelAnimationFrame(raf)
     raf = null
-    dot.value?.classList.remove('is-visible', 'is-hover', 'is-text')
-    ring.value?.classList.remove('is-visible', 'is-down', 'is-hover', 'is-text')
+    dot.value?.classList.remove('is-visible')
+    ring.value?.classList.remove('is-visible', 'is-down')
     ripple.value?.classList.remove('is-burst')
     if (typeof document !== 'undefined') {
       document.body.classList.remove('has-cursor')
@@ -354,7 +273,7 @@ export function useCursor() {
     pointerQuery.addEventListener?.('change', syncPreferences)
     if (typeof MutationObserver !== 'undefined') {
       bodyObserver = new MutationObserver(() => {
-        if (document.body.classList.contains('split-dragging')) hide()
+        if (isSplitDragging()) hide()
       })
       bodyObserver.observe(document.body, { attributes: true, attributeFilter: ['class'] })
     }

@@ -315,7 +315,7 @@ onBeforeUnmount(() => {
           <MousePointer2 :size="15" class="motion-icon" />
           <div>
             <h3 id="motion-panel-title">鼠标动效与交互反馈</h3>
-            <p>融合阻尼追赶光标、悬停形态感应、磁力微吸附与卡片径向柔光；触控或拖动分栏时自动退让。</p>
+            <p>全站统一圆点与轻量阻尼追赶外圈，配磁力微吸附与卡片柔光；仅在长按拖动分栏或触控时退让。</p>
           </div>
         </div>
         <button

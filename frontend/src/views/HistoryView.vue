@@ -5,6 +5,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ChevronRight, Cpu, ExternalLink, History, Inbox, Radio, Search, Trash2, X } from 'lucide-vue-next'
 import AiMarkdown from '@/components/AiMarkdown.vue'
+import BounceText from '@/components/BounceText.vue'
 import CopyButton from '@/components/CopyButton.vue'
 import EmptyState from '@/components/EmptyState.vue'
 import ResizableSplit from '@/components/ResizableSplit.vue'
@@ -569,7 +570,7 @@ onBeforeUnmount(() => {
   <div class="history-page">
     <div class="page-head">
       <div>
-        <h2 class="page-title">执行结果</h2>
+        <h2 class="page-title"><BounceText text="执行结果" :base-delay="90" :step-ms="34" /></h2>
       </div>
       <div class="page-actions">
         <button class="btn btn-sm" :disabled="loading" @click="load">刷新</button>

@@ -1,6 +1,7 @@
 /* ==========================================================================
    motion.css — 全局自定义阻尼光标、点击涟漪与卡片指针微光
-   参考 Introduce 的阻尼追赶光标美学，并保留分栏拖动与原生控件的完整可用性。
+   参考 Introduce 单套统一自定义光标：全站保持一致的圆点 + 追赶外圈，
+   不因悬浮可交互区域放大或闪回双向箭头，仅在长按真正进入分栏拖动时退让。
    ========================================================================== */
 
 /* ---------- 自定义光标层（中心圆点 + 阻尼追赶外圈 + 点击涟漪） ---------- */
@@ -22,31 +23,15 @@
   height: 6px;
   background: var(--cursor-dot, var(--text-primary));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--bg-surface) 40%, transparent);
-  transition: opacity 180ms ease, width 160ms var(--ease-out), height 160ms var(--ease-out),
-    border-radius 160ms var(--ease-out), background-color 160ms ease, box-shadow 160ms ease;
-}
-
-.cursor-dot.is-hover {
-  background: var(--accent);
-  box-shadow:
-    0 0 0 1px color-mix(in srgb, var(--bg-surface) 35%, transparent),
-    0 0 10px color-mix(in srgb, var(--accent) 55%, transparent);
-}
-
-.cursor-dot.is-text {
-  width: 2px;
-  height: 18px;
-  border-radius: 2px;
-  background: var(--accent);
-  box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 40%, transparent);
+  transition: opacity 160ms ease;
 }
 
 .cursor-ring {
-  width: 26px;
-  height: 26px;
-  border: 1.5px solid color-mix(in srgb, var(--cursor-ring, var(--accent)) 84%, transparent);
+  width: 24px;
+  height: 24px;
+  border: 1.5px solid color-mix(in srgb, var(--cursor-ring, var(--accent)) 86%, transparent);
   background: transparent;
-  transition: opacity 200ms ease, background-color 180ms ease, border-color 180ms ease, box-shadow 180ms ease;
+  transition: opacity 180ms ease, background-color 180ms ease, border-color 180ms ease;
 }
 
 .cursor-dot.is-visible,
@@ -54,26 +39,15 @@
   opacity: 1;
 }
 
-.cursor-ring.is-hover {
-  border-color: var(--cursor-ring, var(--accent));
-  background: color-mix(in srgb, var(--cursor-ring, var(--accent)) 11%, transparent);
-  box-shadow: 0 0 14px color-mix(in srgb, var(--cursor-ring, var(--accent)) 22%, transparent);
-}
-
-.cursor-ring.is-text {
-  border-color: color-mix(in srgb, var(--cursor-ring, var(--accent)) 32%, transparent);
-  background: transparent;
-}
-
 .cursor-ring.is-down {
   border-color: var(--accent);
-  background: color-mix(in srgb, var(--cursor-ring, var(--accent)) 22%, transparent);
+  background: color-mix(in srgb, var(--cursor-ring, var(--accent)) 18%, transparent);
 }
 
 /* 点击光环涟漪：复用单一固定节点，点击时原地扩散淡出。 */
 .cursor-ripple {
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
   border: 1.5px solid color-mix(in srgb, var(--cursor-ring, var(--accent)) 78%, transparent);
   transform: translate3d(var(--ripple-x, -100px), var(--ripple-y, -100px), 0) translate(-50%, -50%) scale(0.35);
 }
@@ -89,15 +63,14 @@
   }
   100% {
     opacity: 0;
-    transform: translate3d(var(--ripple-x, -100px), var(--ripple-y, -100px), 0) translate(-50%, -50%) scale(2.35);
+    transform: translate3d(var(--ripple-x, -100px), var(--ripple-y, -100px), 0) translate(-50%, -50%) scale(2.3);
   }
 }
 
-/* 仅在精确指针设备上隐藏系统光标，同时明确保留分栏手柄与原生系统弹窗控件的光标。 */
+/* 仅在精确指针设备上全局隐藏系统光标；仅在长按真正进入分栏拖拽（body.split-dragging）时交还双向箭头。 */
 @media (any-hover: hover) and (any-pointer: fine) {
   body.has-cursor:not(.split-dragging),
-  body.has-cursor:not(.split-dragging)
-    *:not(.split-handle):not(.split-handle *):not(input[type='color']):not(input[type='range']):not(select) {
+  body.has-cursor:not(.split-dragging) * {
     cursor: none !important;
   }
 }
@@ -130,11 +103,81 @@
   display: none;
 }
 
-/* 减弱动效模式下停用装饰性涟漪与光晕，保留主动自定义光标的可见反馈（与 Introduce 一致）。 */
+/* ---------- 顶部标题栏从下方向上逐字跳跃入场动画（参考 Introduce glyphBounce） ---------- */
+@keyframes title-glyph-jump {
+  0% {
+    opacity: 0;
+    transform: translateY(1.25em);
+  }
+  48% {
+    opacity: 1;
+    transform: translateY(-0.34em);
+  }
+  76% {
+    opacity: 1;
+    transform: translateY(0.08em);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes topbar-sep-pop {
+  0% {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+  48% {
+    opacity: 1;
+    transform: translateY(-4px);
+  }
+  76% {
+    opacity: 1;
+    transform: translateY(1px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.bounce-text {
+  display: inline-flex;
+  align-items: baseline;
+  white-space: pre;
+}
+
+.bounce-glyph {
+  display: inline-block;
+  will-change: transform, opacity;
+  animation: title-glyph-jump 620ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  animation-delay: calc(var(--glyph-base-delay, 20ms) + var(--glyph-index, 0) * var(--glyph-step, 28ms));
+}
+
+.bounce-glyph.is-space {
+  width: 0.3em;
+}
+
+.topbar-sep-pop {
+  will-change: transform, opacity;
+  animation: topbar-sep-pop 560ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+  animation-delay: var(--pop-delay, 155ms);
+}
+
+/* 减弱动效模式下停用装饰性涟漪与光晕，保留主动自定义光标与标题栏轻跃入场（与 Introduce 一致）。 */
 @media (prefers-reduced-motion: reduce) {
   .cursor-dot,
   .cursor-ring {
     transition-duration: 160ms !important;
+  }
+
+  .bounce-glyph {
+    animation-duration: 540ms !important;
+  }
+
+  .topbar-sep-pop {
+    animation-duration: 480ms !important;
   }
 
   .cursor-ripple,

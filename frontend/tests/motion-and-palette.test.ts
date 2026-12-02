@@ -2,6 +2,7 @@
 import { defineComponent, h, nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import BounceText from '@/components/BounceText.vue'
 import ThemePaletteSettings from '@/components/ThemePaletteSettings.vue'
 import { useCursor } from '@/composables/useCursor'
 import { vMagnetic, vSpotlight } from '@/directives/pointerEffects'
@@ -202,7 +203,7 @@ describe('curated theme presets, motion settings, cursor physics, and pointer di
     }
   })
 
-  it('useCursor tracks mouse pointer modes, triggers click ripple, and yields on touch, split-dragging, and unmount', async () => {
+  it('useCursor keeps uniform ring size across interactive/split-handle hover and yields only on split-dragging, touch, toggle-off, or unmount', async () => {
     const CursorHarness = defineComponent({
       setup() {
         const { dot, ring, ripple } = useCursor()
@@ -210,6 +211,7 @@ describe('curated theme presets, motion settings, cursor physics, and pointer di
           h('div', [
             h('button', { class: 'target-btn', type: 'button' }, 'Click'),
             h('input', { class: 'target-input', type: 'text' }),
+            h('select', { class: 'target-select' }),
             h('button', { class: 'split-handle', type: 'button' }),
             h('div', { ref: dot, class: 'cursor-dot' }),
             h('div', { ref: ring, class: 'cursor-ring' }),
@@ -225,12 +227,15 @@ describe('curated theme presets, motion settings, cursor physics, and pointer di
       const ripple = wrapper.find('.cursor-ripple').element as HTMLElement
       const btn = wrapper.find('.target-btn').element
       const input = wrapper.find('.target-input').element
+      const select = wrapper.find('.target-select').element
       const splitHandle = wrapper.find('.split-handle').element
 
-      // Hover interactive button -> visible + hover mode + body.has-cursor
+      // Hover interactive button -> stays uniform scale(1), never adds is-hover
       btn.dispatchEvent(createPointerEvent('pointermove', { clientX: 120, clientY: 80 }))
       expect(dot.classList.contains('is-visible')).toBe(true)
-      expect(ring.classList.contains('is-hover')).toBe(true)
+      expect(ring.classList.contains('is-visible')).toBe(true)
+      expect(ring.classList.contains('is-hover')).toBe(false)
+      expect(ring.style.transform).toContain('scale(1)')
       expect(document.body.classList.contains('has-cursor')).toBe(true)
 
       // Left press -> pressed state + click ripple burst
@@ -238,21 +243,19 @@ describe('curated theme presets, motion settings, cursor physics, and pointer di
       expect(ring.classList.contains('is-down')).toBe(true)
       expect(ripple.classList.contains('is-burst')).toBe(true)
 
-      // Move over text input -> text caret mode
-      input.dispatchEvent(createPointerEvent('pointermove', { clientX: 200, clientY: 90, buttons: 0 }))
-      expect(dot.classList.contains('is-text')).toBe(true)
-      expect(ring.classList.contains('is-text')).toBe(true)
+      // Moving over input, select, or split handle without dragging keeps unified custom cursor (no abrupt arrow flash)
+      for (const el of [input, select, splitHandle]) {
+        el.dispatchEvent(createPointerEvent('pointermove', { clientX: 200, clientY: 90, buttons: 0 }))
+        expect(dot.classList.contains('is-visible')).toBe(true)
+        expect(dot.classList.contains('is-text')).toBe(false)
+        expect(ring.classList.contains('is-hover')).toBe(false)
+        expect(document.body.classList.contains('has-cursor')).toBe(true)
+      }
 
-      // Hover split handle -> immediately yields native cursor
-      splitHandle.dispatchEvent(createPointerEvent('pointermove', { clientX: 240, clientY: 90 }))
-      expect(dot.classList.contains('is-visible')).toBe(false)
-      expect(document.body.classList.contains('has-cursor')).toBe(false)
-
-      // Return to button, then body.split-dragging activates -> MutationObserver hides custom cursor
-      btn.dispatchEvent(createPointerEvent('pointermove', { clientX: 120, clientY: 80 }))
-      expect(document.body.classList.contains('has-cursor')).toBe(true)
+      // Entering actual split drag (body.split-dragging) yields native resize cursor cleanly
       document.body.classList.add('split-dragging')
       await nextTick()
+      expect(dot.classList.contains('is-visible')).toBe(false)
       expect(document.body.classList.contains('has-cursor')).toBe(false)
       document.body.classList.remove('split-dragging')
 
@@ -338,6 +341,28 @@ describe('curated theme presets, motion settings, cursor physics, and pointer di
       updateMotionSettings({ pointerEffects: false })
       btn.dispatchEvent(createPointerEvent('pointermove', { clientX: 190, clientY: 130 }))
       expect(btn.style.transform).toBe('')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('BounceText renders staggered jumping glyphs, preserves exact ASCII spaces, and replays on playKey change', async () => {
+    const wrapper = mount(BounceText, {
+      props: { text: '本地原生引擎 v1.1.0', playKey: '/request', baseDelay: 40, stepMs: 25 },
+    })
+    try {
+      expect(wrapper.text()).toBe('本地原生引擎 v1.1.0')
+      expect(wrapper.find('.bounce-text').attributes('aria-label')).toBe('本地原生引擎 v1.1.0')
+      const glyphs = wrapper.findAll('.bounce-glyph')
+      expect(glyphs).toHaveLength(Array.from('本地原生引擎 v1.1.0').length)
+      expect(glyphs[0].attributes('style')).toContain('--glyph-index: 0')
+      expect(glyphs[0].attributes('style')).toContain('--glyph-base-delay: 40ms')
+      expect(glyphs[6].classes()).toContain('is-space')
+
+      const initialNode = wrapper.find('.bounce-text').element
+      await wrapper.setProps({ playKey: '/settings' })
+      await nextTick()
+      expect(wrapper.find('.bounce-text').element).not.toBe(initialNode)
     } finally {
       wrapper.unmount()
     }

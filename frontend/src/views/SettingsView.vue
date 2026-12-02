@@ -11,6 +11,7 @@ import {
 import KnowledgeBaseSettings from '@/components/KnowledgeBaseSettings.vue'
 import TestSettingsFields from '@/components/TestSettingsFields.vue'
 import ThemePaletteSettings from '@/components/ThemePaletteSettings.vue'
+import BounceText from '@/components/BounceText.vue'
 import EngineSettingsCard from '@/components/settings/EngineSettingsCard.vue'
 import LlmSettingsCard from '@/components/settings/LlmSettingsCard.vue'
 import { describeError } from '@/api/client'
@@ -48,7 +49,7 @@ async function resetLocalPreferences() {
           <SettingsIcon :size="20" />
         </div>
         <div>
-          <h1 class="page-title">系统设置</h1>
+          <h1 class="page-title"><BounceText text="系统设置" :base-delay="90" :step-ms="34" /></h1>
           <p class="page-desc">
             配置 OpenAI 兼容的大模型服务，选择测试执行引擎，并管理内置 MCP 工具服务与本地工作台状态。
           </p>
