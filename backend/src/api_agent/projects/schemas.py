@@ -1,12 +1,18 @@
-"""Validated management contracts. Secret values are never accepted or returned."""
+"""项目与环境管理接口数据契约（Pydantic 校验模型）。
+
+职责：定义项目、运行环境（含版本与回滚）、项目级测试账号配置及工作台「单独测试」本机鉴权预填的输入输出模型。
+边界：环境鉴权配置仅接受环境变量名引用；测试账号列表/摘要响应绝不回传明文密码与真实 Token；
+单独测试鉴权响应（SoloTestAuthResponse）仅限本机同源浏览器单次内存预填使用，绝不落盘历史。
+"""
 
 import re
-from typing import Literal
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from pydantic import Field, field_validator, model_validator
 
 from api_agent.infrastructure.api import ApiInput, ApiModel, UtcDatetime
+from api_agent.infrastructure.targets import HEADER_NAME, RESERVED_HEADERS
 
 HTTP_METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
 PATH_TEMPLATE = re.compile(
@@ -272,3 +278,158 @@ class EnvironmentHistoryResponse(ApiModel):
     current_version: int
     created_at: UtcDatetime
     versions: list[EnvironmentVersionResponse]
+
+
+class ProjectTestAccountInput(ApiInput):
+    """项目级测试账号配置输入（密码与 Token 绝不在响应中明文回显）。"""
+
+    id: str | None = Field(default=None, max_length=64)
+    source: Literal["user", "agent"] = "user"
+    identifier_field: str = Field(default="email", min_length=1, max_length=60)
+    identifier: str = Field(default="", max_length=200)
+    password: str | None = Field(default=None, max_length=200)
+    extra_fields: dict[str, Any] = Field(default_factory=dict)
+    login_endpoint_key: str | None = Field(default=None, max_length=320)
+    register_endpoint_key: str | None = Field(default=None, max_length=320)
+    token_header_name: str = Field(default="Authorization", max_length=80)
+    token_prefix: str = Field(default="", max_length=32)
+    token_pointer: str | None = Field(default=None, max_length=160)
+    status: Literal["valid", "invalid", "unverified"] = "unverified"
+    note: str = Field(default="", max_length=300)
+    set_active: bool = True
+
+    @field_validator("token_header_name")
+    @classmethod
+    def _validate_token_header_name(cls, value: str) -> str:
+        """校验鉴权头名符合 RFC 7230 Token 规范且不属于保留传输头，防止请求头注入。"""
+        cleaned = value.strip() or "Authorization"
+        if not HEADER_NAME.fullmatch(cleaned):
+            raise ValueError("token_header_name must be a valid HTTP header name")
+        if cleaned.lower() in RESERVED_HEADERS:
+            raise ValueError(f"token_header_name cannot use reserved header: {cleaned}")
+        return cleaned
+
+    @field_validator("token_prefix")
+    @classmethod
+    def _validate_token_prefix(cls, value: str) -> str:
+        """禁止鉴权前缀包含 CR/LF 等控制字符，防止 HTTP 头拆分。"""
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("token_prefix cannot contain control characters")
+        return value
+
+    @model_validator(mode="after")
+    def _normalize_token_prefix(self) -> "ProjectTestAccountInput":
+        """还原被 ApiInput 去空白裁剪掉的 Bearer 尾随空格，并保证空前缀不被误改为 Bearer。"""
+        if self.token_prefix.lower() == "bearer":
+            self.token_prefix = "Bearer "
+        return self
+
+
+class ProjectTestAccountUpdate(ApiInput):
+    """修改单条项目级测试账号输入（未传密码时保留已存密码）。"""
+
+    source: Literal["user", "agent"] | None = None
+    identifier_field: str | None = Field(default=None, min_length=1, max_length=60)
+    identifier: str | None = Field(default=None, min_length=1, max_length=200)
+    password: str | None = Field(default=None, max_length=200)
+    extra_fields: dict[str, Any] | None = None
+    login_endpoint_key: str | None = Field(default=None, max_length=320)
+    register_endpoint_key: str | None = Field(default=None, max_length=320)
+    token_header_name: str | None = Field(default=None, max_length=80)
+    token_prefix: str | None = Field(default=None, max_length=32)
+    token_pointer: str | None = Field(default=None, max_length=160)
+    status: Literal["valid", "invalid", "unverified"] | None = None
+    note: str | None = Field(default=None, max_length=300)
+    set_active: bool | None = None
+
+    @field_validator("token_header_name")
+    @classmethod
+    def _validate_token_header_name(cls, value: str | None) -> str | None:
+        """校验修改后的鉴权头名合法且不命中保留传输头。"""
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return "Authorization"
+        if not HEADER_NAME.fullmatch(cleaned):
+            raise ValueError("token_header_name must be a valid HTTP header name")
+        if cleaned.lower() in RESERVED_HEADERS:
+            raise ValueError(f"token_header_name cannot use reserved header: {cleaned}")
+        return cleaned
+
+    @field_validator("token_prefix")
+    @classmethod
+    def _validate_token_prefix(cls, value: str | None) -> str | None:
+        """禁止修改后的鉴权前缀包含控制字符。"""
+        if value is None:
+            return None
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+            raise ValueError("token_prefix cannot contain control characters")
+        return value
+
+    @model_validator(mode="after")
+    def _normalize_token_prefix(self) -> "ProjectTestAccountUpdate":
+        if self.token_prefix is not None and self.token_prefix.lower() == "bearer":
+            self.token_prefix = "Bearer "
+        return self
+
+
+class ProjectTestAccountSummary(ApiModel):
+    """对外公开的项目级测试账号脱敏摘要（严禁回传明文密码与真实 Token）。"""
+
+    id: str = ""
+    source: Literal["user", "agent"] = "user"
+    is_active: bool = False
+    identifier_field: str = "email"
+    identifier: str = ""
+    has_password: bool = False
+    login_endpoint_key: str | None = None
+    register_endpoint_key: str | None = None
+    token_header_name: str = "Authorization"
+    token_prefix: str = ""
+    token_pointer: str | None = None
+    status: str = "unverified"
+    has_active_token: bool = False
+    note: str = ""
+    created_at: str | None = None
+    updated_at: str | None = None
+
+
+class ProjectConfigUpdate(ApiInput):
+    """更新项目级持久化配置（允许写入开关、测试账号、接口勾选缓存）。"""
+
+    allow_writes: bool | None = None
+    test_account: ProjectTestAccountInput | None = None
+    clear_test_account: bool = False
+    workbench_selection: dict[str, Any] | None = None
+
+
+class ProjectConfigResponse(ApiModel):
+    """项目级持久化配置响应（脱敏后安全返回）。"""
+
+    project_id: str
+    allow_writes: bool = False
+    test_account: ProjectTestAccountSummary | None = None
+    test_accounts: list[ProjectTestAccountSummary] = Field(default_factory=list)
+    has_runtime_token: bool = False
+    workbench_selection: dict[str, Any] = Field(default_factory=dict)
+    updated_at: UtcDatetime | None = None
+
+
+class SoloTestAuthRequest(ApiInput):
+    """工作台单独测试跳转前解析运行态鉴权头或登录体凭据的输入载荷。"""
+
+    service_key: str = Field(default="default", max_length=120)
+    base_url: str = Field(default="", max_length=500)
+    endpoint_key: str = Field(min_length=1, max_length=320)
+    category: str = Field(default="functional", max_length=64)
+
+
+class SoloTestAuthResponse(ApiModel):
+    """供本地工作台单次单独测试跳转使用的内存态鉴权预填载荷（绝不落盘历史明文）。"""
+
+    injected: bool = False
+    headers: dict[str, str] = Field(default_factory=dict)
+    body_override: dict[str, Any] | None = None
+    source: str | None = None
+    note: str = ""

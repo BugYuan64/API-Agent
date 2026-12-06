@@ -316,9 +316,8 @@ details[open] > summary > .chevron { transform: rotate(90deg); }
   background: color-mix(in srgb, var(--outcome-surface) 76%, var(--bg-surface));
 }
 .case.case-focused {
-  outline: 2px solid var(--accent);
+  outline: 2px solid var(--ink-blue);
   outline-offset: 1px;
-  box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .total { white-space: nowrap; }
 .operation-body { padding: 8px 10px 9px; border-top: 1px solid var(--accent-border); }

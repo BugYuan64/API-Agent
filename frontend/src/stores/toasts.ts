@@ -21,16 +21,23 @@ let nextId = 1
 /** 创建 Pinia 共享提示状态并返回 items、push、dismiss；组件只消费队列，超时关闭在 store 内安排。 */
 export const useToastStore = defineStore('toasts', () => {
   const items = ref<Toast[]>([])
+  const timers = new Map<number, ReturnType<typeof setTimeout>>()
 
   /** 按语义、标题和可选详情追加提示并安排过期；danger 保留 8 秒，其余 4 秒，不返回业务处理结果。 */
   function push(tone: ToastTone, title: string, detail?: string) {
     const id = nextId++
     items.value.push({ id, tone, title, detail })
-    window.setTimeout(() => dismiss(id), tone === 'danger' ? 8000 : 4000)
+    const timer = globalThis.setTimeout(() => dismiss(id), tone === 'danger' ? 8000 : 4000)
+    timers.set(id, timer)
   }
 
-  /** 按提示 ID 从队列移除；ID 已过期或不存在时保持其余提示不变。 */
+  /** 按提示 ID 从队列移除并清理对应过期定时器；ID 已过期或不存在时保持其余提示不变。 */
   function dismiss(id: number) {
+    const timer = timers.get(id)
+    if (timer !== undefined) {
+      globalThis.clearTimeout(timer)
+      timers.delete(id)
+    }
     items.value = items.value.filter((item) => item.id !== id)
   }
 

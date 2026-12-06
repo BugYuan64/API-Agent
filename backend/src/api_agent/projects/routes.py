@@ -1,8 +1,13 @@
-"""HTTP endpoints for project and environment configuration."""
+"""项目管理与运行环境配置 HTTP 路由层。
+
+职责：暴露项目 CRUD、项目级配置与测试账号 CRUD、工作台单独测试本机鉴权解析，以及版本化环境配置接口。
+主要依赖：ProjectService、tasks.project_document.require_local_browser、database.session_for。
+边界：仅负责参数解析、本机安全门禁与委托服务层，不直接操作 ORM 或 SQL。
+"""
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_agent.infrastructure.api import Page, PageInfo
@@ -13,11 +18,18 @@ from api_agent.projects.schemas import (
     EnvironmentResponse,
     EnvironmentRollback,
     EnvironmentUpdate,
+    ProjectConfigResponse,
+    ProjectConfigUpdate,
     ProjectCreate,
     ProjectResponse,
+    ProjectTestAccountInput,
+    ProjectTestAccountUpdate,
     ProjectUpdate,
+    SoloTestAuthRequest,
+    SoloTestAuthResponse,
 )
 from api_agent.projects.service import ProjectService
+from api_agent.tasks.project_document import require_local_browser
 
 router = APIRouter(prefix="/api", tags=["projects"])
 Session = Annotated[AsyncSession, Depends(session_for)]
@@ -70,6 +82,68 @@ async def update_project(project_id: str, data: ProjectUpdate, session: Session)
 async def delete_project(project_id: str, session: Session):
     """删除项目及其下属环境与历史版本；不存在返回 404。"""
     await ProjectService(session).delete_project(project_id)
+
+
+@router.get("/projects/{project_id}/config", response_model=ProjectConfigResponse)
+async def get_project_config(project_id: str, session: Session):
+    """查询项目级持久化配置（允许写入开关、脱敏测试账号摘要、工作台勾选状态）。"""
+    return await ProjectService(session).get_project_config(project_id)
+
+
+@router.patch("/projects/{project_id}/config", response_model=ProjectConfigResponse)
+async def update_project_config(project_id: str, data: ProjectConfigUpdate, session: Session):
+    """更新项目级持久化配置（允许写入开关、测试账号或工作台勾选缓存）。"""
+    return await ProjectService(session).update_project_config(project_id, data)
+
+
+@router.post(
+    "/projects/{project_id}/test-accounts",
+    response_model=ProjectConfigResponse,
+    status_code=201,
+)
+async def create_project_test_account(
+    project_id: str, data: ProjectTestAccountInput, session: Session
+):
+    """在当前项目下新增一条测试账号（用户提供或 Agent 创建）。"""
+    return await ProjectService(session).create_test_account(project_id, data)
+
+
+@router.put(
+    "/projects/{project_id}/test-accounts/{account_id}",
+    response_model=ProjectConfigResponse,
+)
+async def update_project_test_account(
+    project_id: str, account_id: str, data: ProjectTestAccountUpdate, session: Session
+):
+    """修改当前项目下指定的测试账号配置。"""
+    return await ProjectService(session).update_test_account(project_id, account_id, data)
+
+
+@router.delete(
+    "/projects/{project_id}/test-accounts/{account_id}",
+    response_model=ProjectConfigResponse,
+)
+async def delete_project_test_account(project_id: str, account_id: str, session: Session):
+    """删除当前项目下指定的测试账号。"""
+    return await ProjectService(session).delete_test_account(project_id, account_id)
+
+
+@router.post(
+    "/projects/{project_id}/test-accounts/{account_id}/activate",
+    response_model=ProjectConfigResponse,
+)
+async def activate_project_test_account(project_id: str, account_id: str, session: Session):
+    """切换当前项目启用的测试账号并清除旧运行态 Token。"""
+    return await ProjectService(session).activate_test_account(project_id, account_id)
+
+
+@router.post("/projects/{project_id}/solo-test-auth", response_model=SoloTestAuthResponse)
+async def resolve_project_solo_test_auth(
+    project_id: str, data: SoloTestAuthRequest, request: Request, session: Session
+):
+    """为工作台「单独测试」跳转解析当前项目的运行态鉴权头或测试账号登录体（仅限本机同源浏览器）。"""
+    require_local_browser(request)
+    return await ProjectService(session).resolve_solo_test_auth(project_id, data)
 
 
 @router.post(

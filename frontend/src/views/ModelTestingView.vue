@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 大模型测试工作台（scope="model_testing"）：
- * 1) 接入共享 TestWorkspace（results-max=1400），提供左侧持久化探测历史、中间输入配置、右侧能力矩阵与底部 AI 助手小Y；
+ * 1) 接入共享 TestWorkspace（results-max=1400），提供左侧持久化探测历史、中间输入配置、右侧能力矩阵与底部智能助手 Agent；
  * 2) 探测由后端 ModelTestManager 持久化后台执行，切页仅断开本地观察流、绝不取消在跑任务；
  * 3) 临时 API Key 仅驻留前端内存与 Pinia 工作台仓库，绝不写入 localStorage 或后端数据库；
  * 4) 支持 AI 助手多轮编排进度同步、子用例链接只读回放锁定及显式「再次测试」重置为全新空白对话。
@@ -10,7 +10,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import AppModal from '@/components/AppModal.vue'
 import HistoryList from '@/components/HistoryList.vue'
-import TaskChat from '@/components/TaskChat.vue'
+import TaskChat, { type ChatQuickPrompt } from '@/components/TaskChat.vue'
 import TestWorkspace from '@/components/TestWorkspace.vue'
 import ModelCapabilityTable from '@/components/model-testing/ModelCapabilityTable.vue'
 import ModelDetailPanel from '@/components/model-testing/ModelDetailPanel.vue'
@@ -45,17 +45,11 @@ import {
   type ModelTestingReadonlyReplay,
   useModelTestingWorkbenchStore,
 } from '@/stores/modelTestingWorkbench'
+import { useOptionalAppResourcesStore } from '@/stores/appResources'
 import { useToastStore } from '@/stores/toasts'
-import { useWorkbenchRunsStore } from '@/stores/workbenchRuns'
+import { useOptionalWorkbenchRunsStore } from '@/stores/workbenchRuns'
 
-function resolveWorkbenchRuns() {
-  if (typeof useWorkbenchRunsStore !== 'function') return null
-  try {
-    return useWorkbenchRunsStore()
-  } catch {
-    return null
-  }
-}
+const resolveWorkbenchRuns = useOptionalWorkbenchRunsStore
 
 function resolveWorkbenchStore() {
   if (typeof useModelTestingWorkbenchStore !== 'function') return null
@@ -69,6 +63,7 @@ function resolveWorkbenchStore() {
 const workbenchRuns = resolveWorkbenchRuns()
 const workbenchStore = resolveWorkbenchStore()
 const toast = useToastStore()
+const taskChatRef = ref<{ askPrompt: (q: string) => void } | null>(null)
 
 /** 接入表单状态：API Key 仅保留在内存与 Pinia 仓库中，绝不写入 localStorage。 */
 const form = reactive<ModelTestingFormState>({
@@ -316,7 +311,7 @@ const activeModel = computed(() => {
   return models.value.find((item) => item.id === activeModelId.value) ?? null
 })
 
-/** 供底部 AI 助手小Y使用的实时脱敏上下文（绝不包含明文 apiKey）。 */
+/** 供底部智能助手 Agent 使用的实时脱敏上下文（绝不包含明文 apiKey）。 */
 const assistantContext = computed(() =>
   buildModelTestingContext({
     baseUrl: effectiveBaseUrl.value || form.baseUrl,
@@ -333,7 +328,7 @@ const assistantContext = computed(() =>
   }),
 )
 
-/** 供底部 AI 助手小Y工具读取的当前页面配置（不含任何明文密钥）。 */
+/** 供底部智能助手 Agent 工具读取的当前页面配置（不含任何明文密钥）。 */
 const assistantSettings = computed(() => ({
   base_url: effectiveBaseUrl.value || form.baseUrl || undefined,
   protocol: form.protocol,
@@ -346,7 +341,7 @@ const assistantSettings = computed(() => ({
   selected_models: [...selectedIds.value],
 }))
 
-/** 仅当未启用系统同源密钥复用且存在临时输入密钥时，向小Y透传仅内存使用的 ephemeralApiKey。 */
+/** 仅当未启用系统同源密钥复用且存在临时输入密钥时，向 Agent 透传仅内存使用的 ephemeralApiKey。 */
 const ephemeralApiKeyForAssistant = computed<string | null>(() => {
   const raw = form.apiKey.trim()
   if (!raw) return null
@@ -354,9 +349,15 @@ const ephemeralApiKeyForAssistant = computed<string | null>(() => {
   return raw
 })
 
+const appResources = useOptionalAppResourcesStore()
+
 async function loadSavedDefaults() {
+  if (appResources?.llmConfigLoaded && appResources.llmConfig) {
+    savedConfig.value = appResources.llmConfig
+    return
+  }
   try {
-    savedConfig.value = await getLLMConfig()
+    savedConfig.value = appResources ? await appResources.loadLLMConfig() : await getLLMConfig()
   } catch {
     savedConfig.value = null
   }
@@ -397,6 +398,101 @@ function resetChecksToDefaults() {
   Object.assign(checks, createDefaultChecks())
 }
 
+function applyModelSample(preset: 'crm_rag_llm' | 'crm_full_probe') {
+  if (isReadOnlyReplay.value) return
+  if (savedConfig.value?.base_url) {
+    urlPrefix.value = ''
+    form.baseUrl = savedConfig.value.base_url
+    form.apiKey = ''
+    form.useSavedKey = savedConfig.value.has_api_key
+  } else if (!form.baseUrl.trim()) {
+    urlPrefix.value = ''
+    form.baseUrl = 'https://api.openai.com/v1'
+  }
+  form.protocol = 'auto'
+  if (preset === 'crm_rag_llm') {
+    checks.availability = true
+    checks.tool_calling = true
+    checks.input_modalities = true
+    checks.streaming = true
+    checks.output_modalities = false
+    checks.structured_output = false
+    toast.push('info', '已载入 CRM RAG 模型探测预设', '点击「拉取模型列表」即可查看并探测模型')
+  } else {
+    for (const key of ALL_CHECK_NAMES) checks[key] = true
+    toast.push('info', '已载入全维能力探测预设', '已勾选全部 6 项探测能力')
+  }
+  syncToStore()
+}
+
+const modelQuickPrompts = computed<ChatQuickPrompt[]>(() => [
+  {
+    id: 'fill-mt-crm',
+    label: '帮我填好探测参数',
+    prompt:
+      '请帮我把系统设置里的大模型服务地址填入当前表单，勾选可用性、工具调用与流式 SSE 探测项，先不要自动探测，我自己点拉取模型。',
+    primary: true,
+  },
+  {
+    id: 'discover-and-probe',
+    label: '拉取并测首个模型',
+    prompt: '请拉取当前大模型服务的可用模型列表，并选取第一个可用对话模型执行一轮可用性与工具调用探测。',
+  },
+  {
+    id: 'explain-models',
+    label: '解释当前模型结果',
+    prompt: '请读取当前大模型探测结果，对比可用性、延迟、TTFT、工具调用与多模态能力并给出选型建议。',
+  },
+  {
+    id: 'crm-rag-recommend',
+    label: 'CRM RAG 模型选型',
+    prompt: '请结合当前探测结果，分析哪款模型最适合用于 CRM RAG 问答与 Agent 工具调用。',
+  },
+])
+
+function handleExplainModel(model: ModelProfile) {
+  activeModelId.value = model.id
+  const prompt =
+    `请读取并解释模型「${model.id}」的探测结果（可用性：${model.availability.status}，工具调用：${model.tool_calling.status}，流式：${model.streaming?.status ?? '未测'}），评估其延迟、多模态支持及是否适合接入 CRM RAG。`
+  taskChatRef.value?.askPrompt(prompt)
+}
+
+function handleApplyFormPatch(patch: Record<string, unknown>) {
+  if (isReadOnlyReplay.value) {
+    historyCtrl.exitReadonlyReplayState()
+  }
+  if (patch.use_system_base_url && !patch.base_url && savedConfig.value?.base_url) {
+    urlPrefix.value = ''
+    form.baseUrl = savedConfig.value.base_url
+    form.apiKey = ''
+    form.useSavedKey = savedConfig.value.has_api_key
+  } else if (typeof patch.base_url === 'string' && patch.base_url.trim()) {
+    urlPrefix.value = ''
+    form.baseUrl = patch.base_url.trim()
+  }
+  if (typeof patch.protocol === 'string' && ['auto', 'openai', 'anthropic', 'gemini'].includes(patch.protocol)) {
+    form.protocol = patch.protocol as ModelProtocol
+  }
+  if (typeof patch.use_saved_key === 'boolean' && canReuseSavedKey.value && !form.apiKey.trim()) {
+    form.useSavedKey = patch.use_saved_key
+  }
+  if (Array.isArray(patch.checks) && patch.checks.length > 0) {
+    const enabled = new Set(patch.checks.map(c => String(c)))
+    for (const key of ALL_CHECK_NAMES) {
+      checks[key] = enabled.has(key)
+    }
+  }
+  if (typeof patch.timeout_seconds === 'number' && Number.isFinite(patch.timeout_seconds)) {
+    form.timeoutSeconds = Math.min(120, Math.max(3, Math.round(patch.timeout_seconds)))
+  }
+  syncToStore()
+  toast.push(
+    'success',
+    'Agent 已填入模型测试参数',
+    typeof patch.summary === 'string' && patch.summary ? patch.summary : '核对后点击「拉取模型列表」即可开始测试',
+  )
+}
+
 /** 打开清空二次确认弹窗，未确认前不改动任何输入或输出。 */
 function requestClearAll() {
   if (discovering.value || runner.probing.value || isReadOnlyReplay.value) return
@@ -407,8 +503,9 @@ function cancelClearAll() {
   clearConfirmOpen.value = false
 }
 
-/** 确认清空当前页面的全部测试输入、筛选条件与响应结果，不影响系统设置。 */
+/** 确认清空当前页面的全部测试输入、筛选条件与响应结果，不影响系统设置或后台运行中的任务。 */
 function confirmClearAll() {
+  const hadActiveRun = Boolean(activeRunId.value || runner.liveRunning.value)
   clearConfirmOpen.value = false
   discoverGeneration += 1
   discoverAbort?.abort()
@@ -437,6 +534,8 @@ function confirmClearAll() {
   filters.resetFilters()
   draftVersion.value += 1
   syncToStore()
+  if (hadActiveRun) void historyCtrl.loadHistory()
+  else historyCtrl.scheduleDetachedPollIfNeeded()
   toast.push('info', '已清空全部输入与测试结果')
 }
 
@@ -446,6 +545,7 @@ function confirmClearAll() {
  * 并保留当前 Base URL/协议/探测项/仅内存密钥供用户直接修改后重新探测。
  */
 function retestCurrent() {
+  const hadActiveRun = Boolean(activeRunId.value || runner.liveRunning.value)
   discoverGeneration += 1
   discoverAbort?.abort()
   discoverAbort = null
@@ -466,6 +566,8 @@ function retestCurrent() {
   filters.resetFilters()
   draftVersion.value += 1
   syncToStore()
+  if (hadActiveRun) void historyCtrl.loadHistory()
+  else historyCtrl.scheduleDetachedPollIfNeeded()
 }
 
 /** 左侧历史栏「新建测试」：重置输入与结果并开启全新空白 AI 对话。 */
@@ -611,6 +713,7 @@ onBeforeUnmount(() => {
           @toggle-check="(key, checked) => { checks[key] = checked }"
           @fill-system-settings="fillFromSystemSettings"
           @toggle-use-saved-key="toggleUseSavedKey"
+          @apply-sample="applyModelSample"
           @request-clear-all="requestClearAll"
           @discover="discover"
           @run-probe="runner.runProbe"
@@ -676,6 +779,7 @@ onBeforeUnmount(() => {
             @toggle-selection="filters.toggleSelection"
             @toggle-select-all="filters.toggleSelectAllFiltered"
             @probe-model="runner.runProbe([$event])"
+            @explain-model="handleExplainModel"
             @stop-probing="runner.stopProbing()"
           />
 
@@ -687,13 +791,15 @@ onBeforeUnmount(() => {
             :probing-state-of="runner.probingStateOf"
             :is-model-waiting="runner.isModelWaiting"
             @select-subcase="historyCtrl.enterSubCaseReadonlyReplay"
+            @explain-model="handleExplainModel"
           />
         </section>
       </template>
 
-      <!-- 底部栏：AI 助手小Y（作用域 model_testing） -->
+      <!-- 底部栏：智能助手 Agent（作用域 model_testing） -->
       <template #assistant>
         <TaskChat
+          ref="taskChatRef"
           scope="model_testing"
           :execution-id="activeHistoryId"
           :draft-version="draftVersion"
@@ -701,10 +807,12 @@ onBeforeUnmount(() => {
           :settings="assistantSettings"
           :ephemeral-api-key="ephemeralApiKeyForAssistant"
           :active-case-id="readonlyReplay?.caseId ?? null"
+          :quick-prompts="modelQuickPrompts"
           @busy="chatBusy = $event"
           @select-case="historyCtrl.handleSelectCase"
           @run-bound="historyCtrl.handleRunBound"
           @run-completed="historyCtrl.handleRunCompleted"
+          @apply-form-patch="handleApplyFormPatch"
         />
       </template>
     </TestWorkspace>
@@ -747,10 +855,10 @@ onBeforeUnmount(() => {
 .result-pane {
   height: 100%;
   min-height: 0;
-  padding: 16px 20px 26px;
+  padding: 12px 16px 20px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
   box-sizing: border-box;
 }
 

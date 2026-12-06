@@ -20,6 +20,7 @@ import type { HistoryEntry } from '@/components/HistoryList.vue'
 import type { HeaderRow } from '@/composables/useHeaderRows'
 import type { ConsoleExecutionController } from '@/composables/useConsoleExecution'
 import { removeTestChat } from '@/lib/chatHistory'
+import type { ConsoleSoloPrefill } from '@/lib/soloTestHandoff'
 import {
   buildReadonlyStatusBadge,
   historyDetailToConsoleResult,
@@ -68,7 +69,8 @@ export interface ConsoleHistoryReplayController {
     record: ConsoleHistoryDetail,
     options?: { silent?: boolean; preserveForm?: boolean },
   ) => void
-  restoreById: (id: string) => Promise<void>
+  restoreById: (id: string, options?: { silent?: boolean }) => Promise<void>
+  applySoloPrefill: (prefill: ConsoleSoloPrefill) => void
   removeHistoryById: (id: string) => void
   selectSubCase: (subCase: ConsoleSubCase) => void
   exitReadonlyReplay: () => void
@@ -101,6 +103,31 @@ export function useConsoleHistoryReplay(
   let historyLoadSeq = 0
   let storeRestored = false
   let unmounted = false
+  let detachedPollTimer: ReturnType<typeof setTimeout> | null = null
+  const DETACHED_POLL_INTERVAL_MS = 2500
+
+  function clearDetachedPollTimer(): void {
+    if (detachedPollTimer !== null) {
+      clearTimeout(detachedPollTimer)
+      detachedPollTimer = null
+    }
+  }
+
+  /** 当历史列表存在未处于当前流订阅中的后台运行任务时，低频轮询刷新直到终态可见。 */
+  function scheduleDetachedPollIfNeeded(): void {
+    clearDetachedPollTimer()
+    if (unmounted) return
+    const following = execution.getFollowingRunId()
+    const hasDetachedRunning = history.value.some(
+      (item) => (item.status === 'running' || item.status === 'queued') && item.id !== following,
+    )
+    if (!hasDetachedRunning) return
+    detachedPollTimer = setTimeout(() => {
+      detachedPollTimer = null
+      if (unmounted) return
+      void loadHistory()
+    }, DETACHED_POLL_INTERVAL_MS)
+  }
 
   const isReadOnlyReplay = computed(() => Boolean(readonlyReplay.value))
 
@@ -259,6 +286,7 @@ export function useConsoleHistoryReplay(
       const page = await listConsoleHistory(30)
       if (unmounted || seq !== historyLoadSeq) return
       history.value = page.items
+      scheduleDetachedPollIfNeeded()
     } catch {
       // 历史加载失败不影响主流程，保留现有已展示列表。
     } finally {
@@ -281,6 +309,10 @@ export function useConsoleHistoryReplay(
     }
     if (record.status !== 'running' && record.status !== 'queued') {
       execution.sending.value = false
+      if (execution.activeRunId.value && execution.activeRunId.value !== record.id) {
+        execution.activeRunId.value = null
+        execution.activeRunProgress.value = null
+      }
     }
     exitReadonlyReplayState()
     execution.responseCleared.value = false
@@ -335,6 +367,7 @@ export function useConsoleHistoryReplay(
 
     execution.result.value = historyDetailToConsoleResult(record)
     syncStoreState()
+    scheduleDetachedPollIfNeeded()
 
     if (!applyOptions.silent) {
       const legacyBody =
@@ -352,7 +385,7 @@ export function useConsoleHistoryReplay(
   }
 
   /** 拉取单条完整历史并回填，晚到的详情响应不会覆盖更新的选择。 */
-  async function restoreById(id: string): Promise<void> {
+  async function restoreById(id: string, restoreOptions: { silent?: boolean } = {}): Promise<void> {
     if (execution.sending.value && !execution.activeRunId.value) {
       useToastStore().push('info', '请等待当前请求结束后再切换历史')
       return
@@ -363,7 +396,9 @@ export function useConsoleHistoryReplay(
     restoringHistory.value = true
     try {
       const record = await readConsoleHistory(id, controller.signal)
-      if (!controller.signal.aborted) applyHistoryDetail(record, { silent: false })
+      if (!controller.signal.aborted) {
+        applyHistoryDetail(record, { silent: Boolean(restoreOptions.silent) })
+      }
     } catch (error) {
       if (!controller.signal.aborted) useToastStore().push('danger', '读取历史失败', describeError(error))
     } finally {
@@ -508,7 +543,8 @@ export function useConsoleHistoryReplay(
     }
   }
 
-  function resetCommonWorkspaceState(): void {
+  function resetCommonWorkspaceState(): boolean {
+    const hadActiveRun = Boolean(execution.activeRunId.value || execution.getFollowingRunId())
     execution.bumpSendGeneration()
     execution.detachBackgroundObserver()
     execution.abortLocalRequest()
@@ -528,19 +564,22 @@ export function useConsoleHistoryReplay(
     execution.clearResponse()
     activeHistoryId.value = null
     draftVersion.value++
+    return hadActiveRun
   }
 
   /** 再次测试：解除只读锁定、清除历史与响应绑定并自增 draftVersion 开启全新空白 AI 对话，保留当前可编辑请求参数。 */
   function retestCurrent(): void {
-    resetCommonWorkspaceState()
+    const hadActiveRun = resetCommonWorkspaceState()
     execution.responseCleared.value = false
     consoleStore?.resetForRetest(draftVersion.value)
     syncStoreState()
+    if (hadActiveRun) void loadHistory()
+    else scheduleDetachedPollIfNeeded()
   }
 
-  /** 新建空白测试：彻底清空表单、历史绑定与响应，同时允许此前已发出的请求正常落库。 */
+  /** 新建空白测试：彻底清空表单、历史绑定与响应，同时允许此前已发出的请求继续在后台执行并落库。 */
   function newTest(): void {
-    resetCommonWorkspaceState()
+    const hadActiveRun = resetCommonWorkspaceState()
     form.method = 'GET'
     form.url = ''
     form.bodyMode = 'none'
@@ -549,6 +588,35 @@ export function useConsoleHistoryReplay(
     urlPrefix.value = ''
     tab.value = 'body'
     consoleStore?.resetForNewTest(draftVersion.value)
+    if (hadActiveRun) void loadHistory()
+    else scheduleDetachedPollIfNeeded()
+  }
+
+  /** 应用从项目工作台「单独测试」带入的用例数据，准备就绪后可直接点击发送开始测试。 */
+  function applySoloPrefill(prefill: ConsoleSoloPrefill): void {
+    const hadActiveRun = resetCommonWorkspaceState()
+    execution.responseCleared.value = false
+    const nextMethod = normalizeHttpMethod(prefill.method)
+    const nextBodyMode = normalizeBodyMode(prefill.bodyMode, nextMethod)
+    form.method = nextMethod
+    urlPrefix.value = ''
+    form.url = prefill.url
+    form.bodyMode = nextBodyMode
+    form.body = nextBodyMode === 'none' ? '' : prefill.body
+    const rows = Object.entries(prefill.headers ?? {})
+      .filter(([name]) => name.trim().length > 0)
+      .map(([name, value]) => ({ name, value: String(value ?? '') }))
+    headerRows.value = rows.length > 0 ? [...rows, { name: '', value: '' }] : [{ name: '', value: '' }]
+    tab.value = nextBodyMode !== 'none' ? 'body' : rows.length > 0 ? 'headers' : 'body'
+    consoleStore?.resetForRetest(draftVersion.value)
+    syncStoreState()
+    if (hadActiveRun) void loadHistory()
+    else scheduleDetachedPollIfNeeded()
+    useToastStore().push(
+      'success',
+      '已自动填入单独测试数据',
+      `用例「${prefill.caseName}」，直接点击「发送」即可开始测试`,
+    )
   }
 
   /** 挂载时补全跨页恢复与冷启动只读子用例拉取。 */
@@ -574,9 +642,11 @@ export function useConsoleHistoryReplay(
 
   function markUnmounted(): void {
     unmounted = true
+    clearDetachedPollTimer()
   }
 
   function abortHistoryReads(): void {
+    clearDetachedPollTimer()
     historyRead?.abort()
     historyRead = undefined
     subCaseRead?.abort()
@@ -602,6 +672,7 @@ export function useConsoleHistoryReplay(
     loadHistory,
     applyHistoryDetail,
     restoreById,
+    applySoloPrefill,
     removeHistoryById,
     selectSubCase,
     exitReadonlyReplay,

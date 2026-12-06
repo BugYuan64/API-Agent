@@ -1,4 +1,10 @@
-"""Async repository and payload scrubbing for page-scoped assistant chat threads."""
+"""页面级智能助手会话线程异步仓储、载荷脱敏与 5 轮上下文截断模块。
+
+职责：按 (scope, history_id) 持久化助手对话线程与富文本块，写入前强制脱敏敏感字段，
+并在每轮发送达到 5 轮阈值时清空旧缓存、仅保留发送前 1 轮上下文。
+主要依赖：assistant.models、infrastructure.database、infrastructure.history、infrastructure.privacy。
+边界：绝不向数据库写入明文密码、Bearer Token 或 API Key；作用域与 history_id 严格校验。
+"""
 
 from __future__ import annotations
 
@@ -12,6 +18,7 @@ from api_agent.assistant.models import (
     VALID_PAGE_SCOPES,
     AssistantMessageRecord,
     AssistantThreadRecord,
+    PageScope,
 )
 from api_agent.infrastructure.database import Database
 from api_agent.infrastructure.history import (
@@ -27,12 +34,15 @@ from api_agent.infrastructure.orm import as_utc, utc_now
 from api_agent.infrastructure.privacy import Context
 
 
-def _validate_scope(scope: str) -> str:
-    """校验页面作用域，保证落库线程严格属于四个规范工作台之一。"""
+def validate_scope(scope: str) -> PageScope:
+    """校验页面作用域，保证落库线程严格属于已注册规范页面作用域之一。"""
     if scope not in VALID_PAGE_SCOPES:
         allowed = ", ".join(sorted(VALID_PAGE_SCOPES))
         raise ValueError(f"Unsupported assistant scope {scope!r}; expected one of: {allowed}")
-    return scope
+    return scope  # type: ignore[return-value]
+
+
+_validate_scope = validate_scope
 
 
 def _validate_history_id(history_id: str) -> str:
@@ -105,10 +115,43 @@ def _serialize_thread(
         "scope": thread.scope,
         "history_id": thread.history_id,
         "title": thread.title,
+        "summary_text": thread.summary_text or "",
+        "compressed_rounds": int(thread.compressed_rounds or 0),
         "created_at": created_at.isoformat() if created_at is not None else None,
         "updated_at": updated_at.isoformat() if updated_at is not None else None,
         "messages": [_serialize_message(msg) for msg in messages],
     }
+
+
+COMPRESS_TRIGGER_ROUNDS = (
+    5  # 发送新消息后，上下文对话 >= 5 轮即立即清空旧对话缓存（用户发出 + AI 回复 = 1 轮）
+)
+COMPRESS_KEEP_PRIOR_ROUNDS = 1  # 清空旧缓存后仅保留发送新消息的前 1 轮对话
+
+
+def split_conversation_rounds(messages: list[Any]) -> list[list[Any]]:
+    """将按时间升序排列的对话消息分组为逻辑轮次（相邻 user+assistant 计为 1 轮）。"""
+    rounds: list[list[Any]] = []
+    idx = 0
+    total = len(messages)
+    while idx < total:
+        cur = messages[idx]
+        cur_role = cur.get("role") if isinstance(cur, dict) else getattr(cur, "role", None)
+        if cur_role == "user" and idx + 1 < total:
+            nxt = messages[idx + 1]
+            nxt_role = nxt.get("role") if isinstance(nxt, dict) else getattr(nxt, "role", None)
+            if nxt_role == "assistant":
+                rounds.append([cur, nxt])
+                idx += 2
+                continue
+        rounds.append([cur])
+        idx += 1
+    return rounds
+
+
+def count_conversation_rounds(messages: list[Any]) -> int:
+    """统计对话消息列表包含的对话轮数。"""
+    return len(split_conversation_rounds(messages))
 
 
 class AssistantThreadRepository:
@@ -255,6 +298,108 @@ class AssistantThreadRepository:
                 **_serialize_message(message),
                 "thread_id": thread.id,
             }
+
+    async def _prune_thread_rounds(
+        self,
+        scope: str,
+        history_id: str,
+        *,
+        trigger_rounds: int,
+        keep_prior_rounds: int,
+        include_pending_round: bool,
+    ) -> dict[str, Any]:
+        """共享轮次清理实现：达到轮数阈值时删除更早轮次并仅保留最近 ``keep_prior_rounds`` 轮。"""
+        valid_scope = validate_scope(scope)
+        valid_history_id = _validate_history_id(history_id)
+        keep_n = max(1, int(keep_prior_rounds))
+        trigger_n = max(keep_n + 1, int(trigger_rounds))
+        async with self.database.session() as session:
+            thread = await self._fetch_thread_row(session, valid_scope, valid_history_id)
+            if thread is None:
+                return {
+                    "compressed": False,
+                    "archived_rounds": 0,
+                    "kept_rounds": 0,
+                    "total_compressed_rounds": 0,
+                    "kept_messages": [],
+                    "summary_text": "",
+                }
+            messages = await self._fetch_messages(session, thread.id)
+            rounds = split_conversation_rounds(messages)
+            effective_rounds = len(rounds) + (1 if include_pending_round else 0)
+            if effective_rounds < trigger_n or len(rounds) <= keep_n:
+                return {
+                    "compressed": False,
+                    "archived_rounds": 0,
+                    "kept_rounds": len(rounds),
+                    "total_compressed_rounds": int(thread.compressed_rounds or 0),
+                    "kept_messages": [_serialize_message(m) for m in messages],
+                    "summary_text": thread.summary_text or "",
+                }
+
+            older_rounds = rounds[:-keep_n]
+            kept_rounds = rounds[-keep_n:]
+            older_msgs = [m for grp in older_rounds for m in grp]
+            kept_msgs = [m for grp in kept_rounds for m in grp]
+            keep_ids = {m.id for m in kept_msgs}
+            older_ids = [m.id for m in older_msgs if m.id not in keep_ids]
+
+            archived_rounds = len(older_rounds)
+            thread.summary_text = ""
+            thread.compressed_rounds = int(thread.compressed_rounds or 0) + archived_rounds
+            thread.updated_at = utc_now()
+
+            if older_ids:
+                await session.execute(
+                    delete(AssistantMessageRecord).where(AssistantMessageRecord.id.in_(older_ids))
+                )
+            await session.commit()
+            return {
+                "compressed": True,
+                "archived_rounds": archived_rounds,
+                "kept_rounds": len(kept_rounds),
+                "total_compressed_rounds": int(thread.compressed_rounds),
+                "kept_messages": [_serialize_message(m) for m in kept_msgs],
+                "summary_text": "",
+            }
+
+    async def prune_before_new_message(
+        self,
+        scope: str,
+        history_id: str,
+        *,
+        trigger_rounds: int = COMPRESS_TRIGGER_ROUNDS,
+        keep_prior_rounds: int = COMPRESS_KEEP_PRIOR_ROUNDS,
+    ) -> dict[str, Any]:
+        """发送新消息后按轮数判断：上下文 >= 5 轮时清空旧缓存，仅保留前一轮对话。"""
+        res = await self._prune_thread_rounds(
+            scope,
+            history_id,
+            trigger_rounds=trigger_rounds,
+            keep_prior_rounds=keep_prior_rounds,
+            include_pending_round=True,
+        )
+        res.pop("summary_text", None)
+        return res
+
+    async def compress_if_needed(
+        self,
+        scope: str,
+        history_id: str,
+        *,
+        trigger_rounds: int = COMPRESS_TRIGGER_ROUNDS,
+        keep_prior_rounds: int = COMPRESS_KEEP_PRIOR_ROUNDS,
+    ) -> dict[str, Any]:
+        """兼容封装：按纯对话轮数策略清理旧对话缓存（不再按字符长度提前截断）。"""
+        res = await self._prune_thread_rounds(
+            scope,
+            history_id,
+            trigger_rounds=trigger_rounds,
+            keep_prior_rounds=keep_prior_rounds,
+            include_pending_round=False,
+        )
+        res.pop("kept_messages", None)
+        return res
 
     async def replace_or_migrate_messages(
         self,

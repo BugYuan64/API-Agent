@@ -171,6 +171,7 @@ const bodyLooksLikeJson = computed(() => {
         v-for="sample in CONSOLE_SAMPLES"
         :key="sample.label"
         class="sample-chip"
+        :title="`${sample.method} ${sample.url}`"
         :disabled="isReadOnlyReplay"
         @click="emit('apply-sample', sample)"
       >
@@ -419,12 +420,15 @@ const bodyLooksLikeJson = computed(() => {
 
 .method-select {
   width: 91px;
+  height: 35px;
+  align-self: stretch;
   flex: none;
   border: 0;
   border-right: 1px solid var(--border-subtle);
-  border-radius: calc(var(--radius-md) - 1px) 0 0 calc(var(--radius-md) - 1px);
+  border-radius: 7px 0 0 7px;
   background: var(--bg-subtle);
   font-size: 12px;
+  line-height: 35px;
   padding: 0 9px;
 }
 
@@ -457,17 +461,28 @@ const bodyLooksLikeJson = computed(() => {
   gap: 6px;
   padding: 0 20px 10px;
   flex: none;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+}
+
+.samples::-webkit-scrollbar {
+  display: none;
 }
 
 .samples-label {
+  flex: none;
+  white-space: nowrap;
   font-size: 11px;
   color: var(--text-tertiary);
 }
 
 .sample-chip {
+  flex: none;
+  white-space: nowrap;
   height: 24px;
-  padding: 0 7px;
+  padding: 0 8px;
   border: 1px solid transparent;
   border-radius: var(--radius-sm);
   background: var(--bg-subtle);

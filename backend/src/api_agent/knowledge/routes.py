@@ -1,4 +1,4 @@
-"""AI 助手小Y 向量知识库管理与检索 HTTP 接口。"""
+"""智能助手 Agent 向量知识库管理与检索 HTTP 接口。"""
 
 import asyncio
 from typing import Annotated
@@ -30,7 +30,7 @@ async def _llm_fallback(session: AsyncSession, request: Request) -> dict[str, st
 
 @router.get("/status", response_model=KnowledgeStatusResponse)
 async def get_knowledge_status(session: Session, request: Request) -> KnowledgeStatusResponse:
-    """查看小Y 向量知识库语料准备度、向量模型配置与索引构建状态。"""
+    """查看 Agent 向量知识库语料准备度、向量模型配置与索引构建状态。"""
     fallback = await _llm_fallback(session, request)
     await session.rollback()
     return await asyncio.to_thread(request.app.state.knowledge.get_status, fallback)

@@ -235,8 +235,8 @@ function openPrefixEditor(prefix = '') {
 
 <style scoped>
 .url-control { flex: 1; min-width: 0; }
-.url-field { display: flex; align-items: stretch; min-height: 38px; min-width: 0; border: 1px solid var(--border-default); border-radius: var(--radius-md); background: var(--bg-input); }
-.url-field:focus-within { border-color: var(--accent); box-shadow: 0 0 0 3px var(--focus-ring); }
+.url-field { display: flex; align-items: stretch; min-height: 38px; min-width: 0; border-style: solid; border-width: var(--ink-border-thin); border-color: var(--ink-stroke); border-radius: var(--radius-ink-md); background: var(--bg-input); }
+.url-field:focus-within { border-color: var(--ink-blue); box-shadow: none; }
 .prefix-choice { display: flex; align-items: center; gap: 6px; min-width: 0; max-width: 55%; margin: 3px 0 3px 3px; padding: 0 8px; border: 0; border-radius: var(--radius-sm); background: var(--bg-subtle); color: var(--text-secondary); font-size: 12px; cursor: pointer; }
 .prefix-choice:disabled { cursor: default; }
 .prefix-choice:not(:disabled):hover { background: var(--bg-rail); color: var(--text-primary); }
@@ -258,11 +258,13 @@ function openPrefixEditor(prefix = '') {
   overflow: auto;
   margin: 4px 0;
   padding: 4px;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
+  border-style: solid;
+  border-width: var(--ink-border-width);
+  border-color: var(--ink-stroke);
+  border-radius: var(--radius-ink-md);
   background: var(--bg-surface);
   color: var(--text-primary);
-  box-shadow: var(--shadow-md);
+  box-shadow: none;
 }
 .prefix-section-label {
   padding: 6px 8px 3px;
@@ -282,8 +284,8 @@ function openPrefixEditor(prefix = '') {
 .prefix-icon-button { flex: none; justify-content: center; width: 30px; padding: 0; color: var(--text-secondary); }
 .prefix-edit:hover { background: var(--bg-rail); color: var(--accent); }
 .prefix-remove:hover { background: var(--danger-soft); color: var(--danger); }
-.prefix-add { margin-top: 4px; border-top: 1px solid var(--border-subtle); border-radius: 0 0 var(--radius-sm) var(--radius-sm); padding-top: 4px; }
-.url-address { flex: 1; min-width: 0; border: 0; background: transparent; color: inherit; padding: 0 8px; }
+.prefix-add { margin-top: 4px; border-top: 1px solid var(--border-subtle); border-radius: 0 0 8px 8px; padding-top: 4px; }
+.url-address { flex: 1; min-width: 0; align-self: stretch; border: 0; background: transparent; color: inherit; padding: 0 8px; }
 .url-address:focus-visible { outline: none; }
 .prefix-editor { width: min(420px, calc(100vw - 32px)); border: 1px solid var(--border-default); border-radius: var(--radius-md); padding: 16px; color: var(--text-primary); background: var(--bg-surface); }
 .prefix-editor::backdrop { background: color-mix(in srgb, var(--modal-backdrop) 62%, transparent); }

@@ -3,6 +3,7 @@
 
 import { Compass } from 'lucide-vue-next'
 import EmptyState from '@/components/EmptyState.vue'
+import { COPY } from '@/lib/copy'
 </script>
 
 <template>
@@ -12,7 +13,7 @@ import EmptyState from '@/components/EmptyState.vue'
       title="页面不存在"
       description="这个地址没有对应的界面。可能是输错了路径，或该功能还没实现。"
     >
-      <RouterLink to="/request" class="btn btn-primary btn-sm">回到接口调试</RouterLink>
+      <RouterLink to="/request" class="btn btn-primary btn-sm">回到{{ COPY.navigation.request }}</RouterLink>
     </EmptyState>
   </div>
 </template>

@@ -1,4 +1,4 @@
-"""AI 助手小Y 向量知识库的配置、状态、构建与检索数据结构。"""
+"""智能助手 Agent 向量知识库的配置、状态、构建与检索数据结构。"""
 
 from typing import Literal
 from urllib.parse import urlsplit

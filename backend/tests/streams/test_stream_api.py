@@ -296,3 +296,35 @@ async def test_deleting_a_running_session_stops_it_first(client, target):
 async def test_deleting_an_unknown_session_is_404(client):
     """删除不存在的会话返回 404，不伪装成功。"""
     assert (await client.delete("/api/streams/missing")).status_code == 404
+
+
+async def test_list_sessions_overlays_live_open_status_and_event_counts(client, target):
+    """后台运行中的 WebSocket 会话在列表接口中应即时反映 open 状态与最新事件计数。"""
+    response = await client.post(
+        "/api/streams",
+        json={"kind": "websocket", "url": f"{target.ws_url}/ws", "max_duration_ms": 20_000},
+    )
+    assert response.status_code == 202, response.text
+    session_id = response.json()["id"]
+
+    for _ in range(200):
+        page = (await client.get(f"/api/streams/{session_id}")).json()
+        if page["session"]["status"] == "open" and page["session"]["event_count"] >= 1:
+            break
+        await asyncio.sleep(0.02)
+    else:
+        raise AssertionError(f"websocket did not open in time: {page}")
+
+    sent = await client.post(f"/api/streams/{session_id}/send", json={"message": "live-check"})
+    assert sent.status_code == 200, sent.text
+
+    listed = (await client.get("/api/streams")).json()["items"]
+    matched = next((item for item in listed if item["id"] == session_id), None)
+    assert matched is not None
+    assert matched["status"] == "open"
+    assert matched["opened_at"] is not None
+    assert matched["event_count"] >= 2
+    assert matched["sent_count"] >= 1
+
+    stopped = await client.post(f"/api/streams/{session_id}/stop")
+    assert stopped.status_code == 200

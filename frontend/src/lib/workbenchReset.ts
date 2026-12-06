@@ -16,7 +16,12 @@ export async function resetWorkbench(storage: Storage, caches?: CacheStorage): P
   if (caches) await Promise.all((await caches.keys()).map(key => caches.delete(key)))
   for (let index = storage.length - 1; index >= 0; index--) {
     const key = storage.key(index)
-    if (key !== null && (preferenceKeys.has(key) || key.startsWith('api-agent.layout.'))) {
+    if (
+      key !== null &&
+      (preferenceKeys.has(key) ||
+        key.startsWith('api-agent.layout.') ||
+        key.startsWith('api-agent.workbench.'))
+    ) {
       storage.removeItem(key)
     }
   }

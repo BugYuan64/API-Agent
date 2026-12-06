@@ -20,6 +20,7 @@
  */
 import { computed, ref } from 'vue'
 import { Plus, Trash2 } from 'lucide-vue-next'
+import LazyStatusSvg from '@/components/LazyStatusSvg.vue'
 
 /** 历史条目标签语义色，与全局 .tag-* 色板保持一致。 */
 export type HistoryBadgeTone = 'info' | 'success' | 'warning' | 'danger' | 'neutral'
@@ -147,11 +148,12 @@ const rows = computed(() => props.items.map((item) => ({ item, badges: resolveBa
         <div class="history-line">
           <!-- 行首可选标记（如 HTTP 方法色标）；不传则不占位 -->
           <slot name="prefix" :item="row.item" />
-          <span
+          <LazyStatusSvg
             v-if="row.item.running"
             class="history-running-dot"
-            aria-label="运行中"
-            title="后台运行中"
+            variant="running"
+            :size="13"
+            label="后台运行中"
           />
           <span class="history-label truncate" :title="row.item.label">{{ row.item.label }}</span>
           <span v-if="row.badges.length" class="history-badges">
@@ -182,7 +184,7 @@ const rows = computed(() => props.items.map((item) => ({ item, badges: resolveBa
         </div>
         <div class="history-line history-sub">
           <span class="tag status-dot" :class="`tag-${row.item.tone}`">{{ row.item.status }}</span>
-          <span class="history-meta">{{ row.item.meta }}</span>
+          <span class="history-meta" :title="row.item.meta">{{ row.item.meta }}</span>
         </div>
       </button>
       <p v-if="!items.length" class="hint history-empty">{{ emptyText }}</p>
@@ -196,7 +198,7 @@ const rows = computed(() => props.items.map((item) => ({ item, badges: resolveBa
   flex-direction: column;
   height: 100%;
   min-height: 0;
-  border-right: 1px solid var(--border-subtle);
+  border-left: 1px solid var(--border-subtle);
   background: var(--bg-rail);
 }
 
@@ -282,30 +284,8 @@ const rows = computed(() => props.items.map((item) => ({ item, badges: resolveBa
 }
 
 .history-running-dot {
-  width: 7px;
-  height: 7px;
   flex: none;
-  border-radius: 50%;
-  background: var(--info, var(--accent));
-  box-shadow: 0 0 0 2px var(--info-soft, transparent);
-  animation: history-running-pulse 1.6s ease-in-out infinite;
-}
-
-@keyframes history-running-pulse {
-  0%, 100% {
-    opacity: 1;
-    transform: scale(1);
-  }
-  50% {
-    opacity: 0.45;
-    transform: scale(0.82);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .history-running-dot {
-    animation: none;
-  }
+  color: var(--ink-blue, var(--accent));
 }
 
 .history-badges {
@@ -360,7 +340,12 @@ const rows = computed(() => props.items.map((item) => ({ item, badges: resolveBa
 }
 
 .history-meta {
-  flex: none;
+  flex: 1 1 auto;
+  min-width: 0;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 10.5px;
   color: var(--text-tertiary);
   font-variant-numeric: tabular-nums;

@@ -1,6 +1,7 @@
 <script lang="ts">
-/** 跨实例共享的滚动锁引用计数，防止多个弹窗同时存在或卸载时互相解除背景滚动锁。 */
+/** 跨实例共享的滚动锁引用计数与打开顺序栈，确保多层弹窗仅由栈顶响应 Escape 且正确恢复滚动锁。 */
 let openModalLockCount = 0
+const openModalStack: symbol[] = []
 </script>
 
 <script setup lang="ts">
@@ -16,7 +17,7 @@ let openModalLockCount = 0
  * 组成：标题栏（可带副标题）+ 内容插槽 + 页脚插槽（默认提供「取消 / 保存」）。
  * 行为：点击遮罩或按 Esc 关闭；打开时锁定页面滚动，关闭后恢复。
  */
-import { onBeforeUnmount, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import { X } from 'lucide-vue-next'
 
 const props = withDefaults(
@@ -46,9 +47,22 @@ function close(): void {
   emit('cancel')
 }
 
-/** 处理键盘事件，仅 Escape 触发取消关闭；其他按键保留默认行为。 */
+const modalId = Symbol('app-modal')
+const dialogRef = ref<HTMLElement | null>(null)
+let previouslyFocused: HTMLElement | null = null
+
+/** 从打开栈中移除当前弹窗实例。 */
+function removeFromStack(): void {
+  const idx = openModalStack.lastIndexOf(modalId)
+  if (idx >= 0) openModalStack.splice(idx, 1)
+}
+
+/** 处理键盘事件，仅当当前弹窗位于栈顶时响应 Escape 取消关闭。 */
 function onKeydown(event: KeyboardEvent): void {
-  if (event.key === 'Escape') close()
+  if (event.key === 'Escape' && openModalStack[openModalStack.length - 1] === modalId) {
+    event.stopPropagation()
+    close()
+  }
 }
 
 /** 当前弹窗实例是否持有背景滚动锁。 */
@@ -72,11 +86,23 @@ function lockScroll(open: boolean): void {
   }
 }
 
-/** 按 open 同步滚动锁与 Esc 监听，立即执行以覆盖初始打开状态；关闭时移除监听。 */
+/** 按 open 同步滚动锁、栈顶顺序、焦点恢复与 Esc 监听，立即执行以覆盖初始打开状态。 */
 watch(
   () => props.open,
   (open) => {
     lockScroll(open)
+    if (open) {
+      if (!openModalStack.includes(modalId)) openModalStack.push(modalId)
+      if (typeof document !== 'undefined' && document.activeElement instanceof HTMLElement) {
+        previouslyFocused = document.activeElement
+      }
+      void nextTick(() => dialogRef.value?.focus({ preventScroll: true }))
+    } else {
+      removeFromStack()
+      const restore = previouslyFocused
+      previouslyFocused = null
+      if (restore && restore.isConnected) restore.focus({ preventScroll: true })
+    }
     if (typeof window !== 'undefined') {
       if (open) window.addEventListener('keydown', onKeydown)
       else window.removeEventListener('keydown', onKeydown)
@@ -85,9 +111,11 @@ watch(
   { immediate: true },
 )
 
-/** 组件销毁时解除背景滚动锁和键盘监听，避免路由切换后留下全局副作用。 */
+/** 组件销毁时解除背景滚动锁、栈注册和键盘监听，避免路由切换后留下全局副作用。 */
 onBeforeUnmount(() => {
+  removeFromStack()
   lockScroll(false)
+  previouslyFocused = null
   if (typeof window !== 'undefined') {
     window.removeEventListener('keydown', onKeydown)
   }
@@ -98,7 +126,7 @@ onBeforeUnmount(() => {
   <Teleport to="body">
     <Transition name="modal">
       <div v-if="open" class="modal-mask" @click.self="close">
-        <div class="modal" role="dialog" aria-modal="true" :aria-label="title" :style="{ width }">
+        <div ref="dialogRef" class="modal" role="dialog" aria-modal="true" :aria-label="title" tabindex="-1" :style="{ width }">
           <header class="modal-head">
             <div class="modal-title-group">
               <h2 class="modal-title">{{ title }}</h2>
@@ -140,19 +168,21 @@ onBeforeUnmount(() => {
   z-index: 120;
   display: grid;
   place-items: center;
-  padding: 24px;
+  padding: 16px;
   background: var(--modal-backdrop);
 }
 
 .modal {
   display: flex;
   flex-direction: column;
-  max-width: 100%;
-  max-height: calc(100vh - 48px);
-  border-radius: var(--radius-lg);
-  background: var(--surface-gradient);
-  border: 1px solid var(--border-default);
-  box-shadow: var(--shadow-lg);
+  max-width: calc(100vw - 32px);
+  max-height: calc(100vh - 32px);
+  border-radius: var(--radius-ink-lg);
+  background: var(--bg-surface);
+  border-style: solid;
+  border-width: var(--ink-border-width);
+  border-color: var(--ink-stroke);
+  box-shadow: none;
   overflow: hidden;
 }
 
@@ -162,8 +192,8 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: 16px;
   padding: 16px 20px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--panel-header-gradient);
+  border-bottom: 1.5px solid var(--border-subtle);
+  background: var(--bg-rail);
   flex: none;
 }
 

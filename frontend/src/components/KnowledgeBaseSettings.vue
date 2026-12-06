@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * AI 助手小Y 向量知识库设置与一键构建面板：
+ * 智能助手 Agent 向量知识库设置与一键构建面板：
  * 展示已预置的项目全功能语料、配置 Embedding 模型，并在接入向量模型后一键触发向量构建。
  */
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
@@ -23,6 +23,9 @@ import {
 } from '@/api/endpoints'
 import type { KnowledgeStatus } from '@/api/types'
 import { useToastStore } from '@/stores/toasts'
+import { useOptionalAppResourcesStore } from '@/stores/appResources'
+
+const appResources = useOptionalAppResourcesStore()
 
 const EMBEDDING_PRESETS = [
   { label: '阿里千问 v4', model: 'text-embedding-v4' },
@@ -88,13 +91,19 @@ function applyStatus(data: KnowledgeStatus): void {
   form.apiKey = ''
 }
 
-async function loadStatus(): Promise<void> {
+async function loadStatus(force = false): Promise<void> {
+  if (!force && appResources?.knowledgeStatusLoaded && appResources.knowledgeStatus) {
+    applyStatus(appResources.knowledgeStatus)
+    return
+  }
   statusAbort?.abort()
   const controller = new AbortController()
   statusAbort = controller
   loading.value = true
   try {
-    const next = await getKnowledgeStatus(controller.signal)
+    const next = appResources
+      ? await appResources.loadKnowledgeStatus({ force, signal: controller.signal })
+      : await getKnowledgeStatus(controller.signal)
     if (unmounted || statusAbort !== controller) return
     applyStatus(next)
   } catch (error) {
@@ -129,6 +138,7 @@ async function saveConfig(silent = false): Promise<boolean> {
   try {
     const updated = await updateKnowledgeConfig(buildUpdatePayload())
     if (unmounted) return false
+    appResources?.setKnowledgeStatus(updated)
     applyStatus(updated)
     if (!silent) {
       useToastStore().push('success', '向量知识库配置已保存', updated.configured ? '可直接点击「构建向量知识库」' : '配置好向量模型后即可一键构建')
@@ -158,12 +168,12 @@ async function buildVectors(): Promise<void> {
   try {
     const result = await buildKnowledgeIndex(controller.signal)
     if (unmounted || buildAbort !== controller) return
-    await loadStatus()
+    await loadStatus(true)
     if (unmounted) return
     useToastStore().push('success', '向量知识库构建完成', `${result.message}（耗时 ${result.duration_ms}ms）`)
   } catch (error) {
     if (unmounted || controller.signal.aborted || buildAbort !== controller) return
-    await loadStatus()
+    await loadStatus(true)
     if (!unmounted) {
       useToastStore().push('danger', '构建向量失败', describeError(error))
     }
@@ -190,7 +200,7 @@ onBeforeUnmount(() => {
   <section class="kb-settings" aria-labelledby="kb-settings-title">
     <div class="kb-head">
       <div class="kb-title-row">
-        <h3 id="kb-settings-title">小Y 项目功能向量知识库</h3>
+        <h3 id="kb-settings-title">Agent 项目功能向量知识库</h3>
         <span class="tag" :class="statusBadge.tone">
           <CheckCircle2 v-if="status?.ready" :size="12" />
           <AlertCircle v-else :size="12" />

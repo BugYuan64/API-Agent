@@ -50,6 +50,16 @@ export const testNumberFields = {
     { key: 'concurrency', label: '探测并发数', initial: 4, min: 1, max: 16, step: 1 },
     COOLDOWN_FIELD,
   ],
+  workbench: [
+    {
+      key: 'casesPerEndpoint',
+      label: '每接口默认生成用例数',
+      initial: 3,
+      min: 1,
+      max: 12,
+      step: 1,
+    },
+  ],
 } as const satisfies Record<string, readonly TestNumberField[]>
 
 export type TestSettingsGroup = keyof typeof testNumberFields
@@ -99,6 +109,7 @@ function defaultSettings() {
       ...readNumbers(testNumberFields.task, {}),
     },
     model_testing: readNumbers(testNumberFields.model_testing, {}),
+    workbench: readNumbers(testNumberFields.workbench, {}),
   }
 }
 
@@ -108,6 +119,7 @@ function readSettings() {
   const http = settingFields(stored.console ?? readSetting('api-agent.console.settings'))
   const websocket = settingFields(stored.websocket)
   const task = settingFields(stored.task)
+  const workbench = settingFields(stored.workbench)
   const modelTesting = {
     ...settingFields(stored.model_testing),
     ...settingFields(readSetting(MODEL_TESTING_SETTINGS_KEY)),
@@ -126,6 +138,7 @@ function readSettings() {
       ...readNumbers(testNumberFields.task, task),
     },
     model_testing: readNumbers(testNumberFields.model_testing, modelTesting),
+    workbench: readNumbers(testNumberFields.workbench, workbench),
   }
 }
 
@@ -135,6 +148,7 @@ export const {
   websocket: webSocketSettings,
   task: taskSettings,
   model_testing: modelTestingSettings,
+  workbench: workbenchSettings,
 } = testSettings
 
 let applyingStoredSettings = false
@@ -150,6 +164,7 @@ export function resetTestSettings(): void {
   Object.assign(webSocketSettings, defaults.websocket)
   Object.assign(taskSettings, defaults.task)
   Object.assign(modelTestingSettings, defaults.model_testing)
+  Object.assign(workbenchSettings, defaults.workbench)
   applyingStoredSettings = false
   try {
     window.localStorage.removeItem(TEST_SETTINGS_KEY)
@@ -162,17 +177,20 @@ export function resetTestSettings(): void {
 }
 
 /** Synchronize open tabs without writing partial state back during a storage update. */
-window.addEventListener('storage', event => {
-  if (event.key !== TEST_SETTINGS_KEY && event.key !== MODEL_TESTING_SETTINGS_KEY && event.key !== null) return
-  if (event.storageArea !== window.localStorage) return
-  const latest = readSettings()
-  applyingStoredSettings = true
-  Object.assign(consoleSettings, latest.console)
-  Object.assign(webSocketSettings, latest.websocket)
-  Object.assign(taskSettings, latest.task)
-  Object.assign(modelTestingSettings, latest.model_testing)
-  applyingStoredSettings = false
-})
+if (typeof window !== 'undefined') {
+  window.addEventListener('storage', event => {
+    if (event.key !== TEST_SETTINGS_KEY && event.key !== MODEL_TESTING_SETTINGS_KEY && event.key !== null) return
+    if (event.storageArea !== window.localStorage) return
+    const latest = readSettings()
+    applyingStoredSettings = true
+    Object.assign(consoleSettings, latest.console)
+    Object.assign(webSocketSettings, latest.websocket)
+    Object.assign(taskSettings, latest.task)
+    Object.assign(modelTestingSettings, latest.model_testing)
+    Object.assign(workbenchSettings, latest.workbench)
+    applyingStoredSettings = false
+  })
+}
 
 /** 空值恢复原设置，越界吸附到最近边界，小数四舍五入到整数。 */
 export function normalizeTestNumber(raw: number, previous: number, min: number, max: number) {

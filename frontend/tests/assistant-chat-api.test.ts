@@ -867,4 +867,151 @@ describe('assistant-chat-api', () => {
     expect(attachedSignal?.aborted).toBe(true)
     expect(endpointMocks.cancelAssistantRun).not.toHaveBeenCalled()
   })
+
+  it('TaskChat preserves in-flight pending_user_message on reload and trims to 1 round with toast on context_compressed', async () => {
+    const { useToastStore } = await import('@/stores/toasts')
+    const streamGate = deferred<AssistantLiveFrame & { type: 'done' }>()
+    let emitFrame: (frame: AssistantLiveFrame) => void = () => {}
+
+    endpointMocks.getAssistantThread.mockResolvedValue({
+      scope: 'console',
+      history_id: 'hist-reload-compress',
+      title: null,
+      active_run_id: 'asst-run-comp',
+      pending_user_message: '请帮我分析最近 20 条接口慢查询原因',
+      messages: [
+        { id: 'u1', role: 'user', content: '旧问题 1', blocks: [] },
+        { id: 'a1', role: 'assistant', content: '旧回答 1', blocks: [] },
+        { id: 'u2', role: 'user', content: '旧问题 2', blocks: [] },
+        { id: 'a2', role: 'assistant', content: '旧回答 2', blocks: [] },
+      ],
+    })
+    endpointMocks.followAssistantRun.mockImplementation(
+      (
+        _runId: string,
+        _signal: AbortSignal | undefined,
+        onFrame: (frame: AssistantLiveFrame) => void,
+      ) => {
+        emitFrame = onFrame
+        return streamGate.promise
+      },
+    )
+
+    const { wrapper } = mountChat({
+      scope: 'console',
+      executionId: 'hist-reload-compress',
+    })
+    await flushPromises()
+
+    // Reload mid-run: pending_user_message is immediately shown alongside prior turns without disappearing!
+    const renderedTexts = wrapper.findAll('article.chat-turn').map(el => el.text())
+    expect(renderedTexts.some(t => t.includes('请帮我分析最近 20 条接口慢查询原因'))).toBe(true)
+
+    // Receiving user_message frame must not duplicate the pending user turn
+    emitFrame({ type: 'user_message', text: '请帮我分析最近 20 条接口慢查询原因' })
+    await flushPromises()
+    const userTurnCount = wrapper.findAll('article.chat-turn[data-role="user"]').length
+    expect(userTurnCount).toBe(3)
+
+    // Backend triggers long-thread compression -> pushes bottom-right toast & keeps ONLY latest 1 round
+    emitFrame({
+      type: 'context_compressed',
+      archived_rounds: 2,
+      kept_rounds: 1,
+      total_compressed_rounds: 2,
+    })
+    streamGate.resolve({
+      type: 'done',
+      history_id: 'hist-reload-compress',
+      text: '已完成慢查询分析总结。',
+      blocks: [],
+      compressed: true,
+    })
+    await flushPromises()
+
+    const toasts = useToastStore()
+    expect(toasts.items.some(t => t.title === '已压缩当前对话记录')).toBe(true)
+
+    // Display and localStorage cache keep ONLY the 1 prior round before the new message + current round (4 turns)
+    const finalTurns = wrapper.findAll('article.chat-turn')
+    expect(finalTurns).toHaveLength(4)
+    expect(finalTurns[0].text()).toContain('旧问题 2')
+    expect(finalTurns[1].text()).toContain('旧回答 2')
+    expect(finalTurns[2].text()).toContain('请帮我分析最近 20 条接口慢查询原因')
+    expect(finalTurns[3].text()).toContain('已完成慢查询分析总结。')
+
+    const cached = JSON.parse(
+      window.localStorage.getItem('api-agent.chat.console.hist-reload-compress') ?? '[]',
+    ) as Array<{ role: string; content: string }>
+    expect(cached).toHaveLength(4)
+    expect(cached[0].content).toBe('旧问题 2')
+    expect(cached[2].content).toBe('请帮我分析最近 20 条接口慢查询原因')
+  })
+
+  it('TaskChat prunes old cache immediately upon sending round 5 while preserving prior long rounds 1-4', async () => {
+    const { useToastStore } = await import('@/stores/toasts')
+    const longAnswer = `长回复内容 ${'测试详情。'.repeat(1200)}` // >6000 chars per reply
+
+    // Preload 3 completed rounds (>18,000 chars total) — sending round 4 must NOT prune!
+    const threeRounds = Array.from({ length: 3 }, (_, i) => [
+      { id: `u${i + 1}`, role: 'user' as const, content: `问题 ${i + 1}`, blocks: [] },
+      { id: `a${i + 1}`, role: 'assistant' as const, content: `回答 ${i + 1} ${longAnswer}`, blocks: [] },
+    ]).flat()
+
+    endpointMocks.getAssistantThread.mockResolvedValue({
+      scope: 'workbench',
+      history_id: 'hist-5-rounds',
+      title: null,
+      active_run_id: null,
+      messages: threeRounds,
+    })
+
+    const sentPayloads: Array<{ messages: Array<{ role: string; content: string }> }> = []
+    endpointMocks.startAssistantRun.mockImplementation(async (body: { messages: Array<{ role: string; content: string }> }) => {
+      sentPayloads.push(body)
+      return { run_id: `run-${sentPayloads.length}`, scope: 'workbench', history_id: 'hist-5-rounds', status: 'running' }
+    })
+    endpointMocks.followAssistantRun.mockImplementation(async (runId: string) => ({
+      type: 'done',
+      history_id: 'hist-5-rounds',
+      text: `回复 ${runId}`,
+      blocks: [],
+      compressed: false,
+    }))
+
+    const { wrapper } = mountChat({
+      scope: 'workbench',
+      executionId: 'hist-5-rounds',
+    })
+    await flushPromises()
+
+    // Send 4th round: 3 prior rounds + 1 new = 4 (< 5) -> keep ALL 3 prior rounds despite >18k chars
+    await wrapper.find('textarea').setValue('问题 4')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(sentPayloads[0].messages).toHaveLength(7) // 3 prior rounds (6) + 问题 4
+    expect(sentPayloads[0].messages[0].content).toBe('问题 1')
+    expect(wrapper.findAll('article.chat-turn')).toHaveLength(8) // 4 full rounds intact
+    const toasts = useToastStore()
+    expect(toasts.items.some(t => t.title === '已压缩当前对话记录')).toBe(false)
+
+    // Send 5th round: 4 prior rounds + 1 new = 5 (>= 5) -> immediately clear rounds 1..3, keep ONLY round 4 + 问题 5
+    await wrapper.find('textarea').setValue('问题 5')
+    await wrapper.find('form').trigger('submit')
+    await flushPromises()
+
+    expect(sentPayloads[1].messages).toHaveLength(3) // ONLY round 4 (2 msgs) + 问题 5
+    expect(sentPayloads[1].messages[0].content).toBe('问题 4')
+    expect(sentPayloads[1].messages[1].content).toBe('回复 run-1')
+    expect(sentPayloads[1].messages[2].content).toBe('问题 5')
+    expect(toasts.items.some(t => t.title === '已压缩当前对话记录')).toBe(true)
+
+    // Final transcript keeps round 4 (prior round) + round 5 (new round) = 4 messages
+    const after5 = wrapper.findAll('article.chat-turn')
+    expect(after5).toHaveLength(4)
+    expect(after5[0].text()).toContain('问题 4')
+    expect(after5[2].text()).toContain('问题 5')
+    expect(after5[3].text()).toContain('回复 run-2')
+  })
 })

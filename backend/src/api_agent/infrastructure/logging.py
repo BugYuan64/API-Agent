@@ -105,7 +105,11 @@ URL_CREDENTIAL = re.compile(
     re.IGNORECASE,
 )
 BEARER_CREDENTIAL = re.compile(r"\b(Bearer|Basic)\s+[^\s,;\"']+", re.IGNORECASE)
-API_KEY_TOKEN = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}\b")
+_API_KEY_PREFIXES = ("sk-", "AIza", "ghp_", "github_pat_", "AKIA")
+API_KEY_TOKEN = re.compile(
+    r"\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{30,}|ghp_[A-Za-z0-9]{20,}"
+    r"|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16})\b"
+)
 JWT_TOKEN = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{10,}\b")
 
 
@@ -114,8 +118,11 @@ def _reject_non_finite_json(token: str):
     raise ValueError(f"Non-finite JSON constant is not allowed: {token}")
 
 
+_EVIDENCE_ID_PREFIX_RE = re.compile(r"(?:^|[\s\[(\"'`])r\d+:$", re.IGNORECASE)
+
+
 def _should_skip_assigned_match(match: re.Match[str], full_text: str) -> bool:
-    """过滤不应脱敏的赋值命中（如冒号分隔证据 ID 与 ``has_api_key=true`` 布尔标志）。"""
+    """过滤不应脱敏的赋值命中（如 ``r0:login-wrong-password:a0`` 证据 ID 与布尔存在标志）。"""
     if match.group("sep") == ":":
         if match.end() < len(full_text) and full_text[match.end()] == "=":
             return True
@@ -123,7 +130,7 @@ def _should_skip_assigned_match(match: re.Match[str], full_text: str) -> bool:
             not match.group("q")
             and not match.group("post")
             and match.start() > 0
-            and full_text[match.start() - 1] == ":"
+            and _EVIDENCE_ID_PREFIX_RE.search(full_text[max(0, match.start() - 12) : match.start()])
         ):
             return True
     raw_val = match.group("val").strip("\"'").lower()
@@ -199,7 +206,7 @@ class RedactingJsonFormatter(logging.Formatter):
         if "@" in value and "://" in value:
             value = URL_CREDENTIAL.sub(lambda match: f"{match[1]}{REDACTED}@", value)
         value = BEARER_CREDENTIAL.sub(lambda match: f"{match[1]} {REDACTED}", value)
-        if "sk-" in value:
+        if any(prefix in value for prefix in _API_KEY_PREFIXES):
             value = API_KEY_TOKEN.sub(REDACTED, value)
         if "eyJ" in value:
             value = JWT_TOKEN.sub(REDACTED, value)

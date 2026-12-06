@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 长连接 AI 多轮测试套件面板：展示轮次进度、冷却提示、摘要与可点击只读回放的子用例芯片列表。 */
 
-import { Sparkles } from 'lucide-vue-next'
+import { MessageSquareText, Sparkles } from 'lucide-vue-next'
 import type { StreamSession, StreamSubCaseSummary, StreamSuiteStatus } from '@/api/types'
 import { subCaseStatusLabel, subCaseTone, type StreamSubCaseTone } from '@/lib/streamTimeline'
 
@@ -21,6 +21,7 @@ const emit = defineEmits<{
     caseId: string,
     meta: { round: number; label: string; status: string; tone: StreamSubCaseTone },
   ]
+  'explain-case': [item: StreamSubCaseSummary]
 }>()
 </script>
 
@@ -48,29 +49,43 @@ const emit = defineEmits<{
     </div>
     <p v-if="suiteSummaryText" class="suite-summary">{{ suiteSummaryText }}</p>
     <div v-if="subCases.length" class="subcase-list" role="group" aria-label="AI 测试子用例列表">
-      <button
+      <div
         v-for="item in subCases"
         :key="item.id"
-        type="button"
-        class="subcase-chip"
-        :class="[
-          `subcase-tone-${subCaseTone(item)}`,
-          { 'subcase-chip-active': readonlyCaseId === item.id },
-        ]"
-        :aria-current="readonlyCaseId === item.id ? 'true' : undefined"
-        @click="
-          emit('inspect-case', item.parent_session_id || subCasesHistoryId || activeHistoryId || '', item.id, {
-            round: item.round_index,
-            label: item.label,
-            status: item.status,
-            tone: subCaseTone(item),
-          })
-        "
+        class="subcase-item-wrap"
       >
-        <span class="subcase-round">R{{ item.round_index }}</span>
-        <span class="subcase-name">{{ item.label }}</span>
-        <span class="subcase-status">{{ subCaseStatusLabel(item.status) }}</span>
-      </button>
+        <button
+          type="button"
+          class="subcase-chip"
+          :class="[
+            `subcase-tone-${subCaseTone(item)}`,
+            { 'subcase-chip-active': readonlyCaseId === item.id },
+          ]"
+          :aria-current="readonlyCaseId === item.id ? 'true' : undefined"
+          @click="
+            emit('inspect-case', item.parent_session_id || subCasesHistoryId || activeHistoryId || '', item.id, {
+              round: item.round_index,
+              label: item.label,
+              status: item.status,
+              tone: subCaseTone(item),
+            })
+          "
+        >
+          <span class="subcase-round">R{{ item.round_index }}</span>
+          <span class="subcase-name">{{ item.label }}</span>
+          <span class="subcase-status">{{ subCaseStatusLabel(item.status) }}</span>
+        </button>
+        <button
+          type="button"
+          class="subcase-explain-btn"
+          data-testid="btn-ws-subcase-explain"
+          title="让 Agent 解释此 WebSocket 子用例结果"
+          @click="emit('explain-case', item)"
+        >
+          <MessageSquareText :size="11" aria-hidden="true" />
+          <span>解释</span>
+        </button>
+      </div>
     </div>
   </div>
 </template>
@@ -129,6 +144,32 @@ const emit = defineEmits<{
   flex-wrap: wrap;
 }
 
+.subcase-item-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.subcase-explain-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 25px;
+  padding: 0 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.subcase-explain-btn:hover {
+  border-color: var(--accent-border);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .subcase-chip {
   display: inline-flex;
   align-items: center;
@@ -150,8 +191,9 @@ const emit = defineEmits<{
 }
 
 .subcase-chip-active {
-  border-color: var(--accent);
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  border-color: var(--ink-blue);
+  border-width: 1.8px;
+  background: var(--accent-soft);
 }
 
 .subcase-round {

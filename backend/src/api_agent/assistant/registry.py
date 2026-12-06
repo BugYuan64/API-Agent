@@ -1,8 +1,14 @@
-"""Strict page-scoped AI assistant tool registry and dispatcher."""
+"""严格按页面作用域隔离的 AI 助手工具注册表与统一调度器。
+
+职责：声明并分发全站 5 个作用域（console/websocket/tasks/model_testing/workbench）允许调用的工具，
+负责参数校验、同源临时密钥边界检查、统一异常捕获脱敏，以及工具执行后最新测试快照与前端表单补丁同步。
+主要依赖：acceptance.multi_agent、acceptance.workbench_collab、console/streams/tasks/llm.tools。
+边界：绝不允许越权调用非本作用域工具；未捕获的 ApiError 统一转为结构化错误对象，
+避免中断整轮助手会话。
+"""
 
 from __future__ import annotations
 
-import inspect
 import logging
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -10,28 +16,48 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from api_agent.acceptance.multi_agent import (
+    WORKBENCH_TOOL_DEFINITIONS,
+    retry_failed_workbench_endpoints,
+    run_workbench_collaborative_test,
+)
+from api_agent.acceptance.runner import AcceptanceRunManager
+from api_agent.acceptance.workbench_collab import (
+    acquire_project_auth_token_tool,
+    inspect_workbench_test_plan,
+    save_project_test_account_tool,
+    set_project_allow_writes_tool,
+    update_workbench_selection_tool,
+)
 from api_agent.agent.service import AgentService
 from api_agent.assistant.models import VALID_PAGE_SCOPES, PageScope
 from api_agent.console.runner import ConsoleRunManager
 from api_agent.console.tools import (
     CONSOLE_TOOL_DEFINITIONS,
+    fill_console_request_form,
     read_console_sub_case,
     run_console_ai_suite,
 )
+from api_agent.infrastructure.api import ApiError
 from api_agent.infrastructure.config import Settings
 from api_agent.infrastructure.database import Database
+from api_agent.infrastructure.live import invoke_callback
+from api_agent.infrastructure.privacy import Context
 from api_agent.infrastructure.targets import TargetError
 from api_agent.llm.schemas import ToolDefinition
 from api_agent.llm.testing_manager import ModelTestingConfigError, ModelTestManager
 from api_agent.llm.tools import (
     MODEL_TESTING_TOOL_DEFINITIONS,
     discover_model_testing_models,
+    fill_model_testing_form,
     read_model_testing_sub_case,
     run_model_testing_ai_suite,
 )
+from api_agent.memory.global_service import GLOBAL_MEMORY_TOOL_DEFINITIONS, GlobalMemoryManager
 from api_agent.streams.runner import StreamSuiteRunner
 from api_agent.streams.tools import (
     WEBSOCKET_TOOL_DEFINITIONS,
+    fill_websocket_form,
     read_websocket_sub_case,
     run_websocket_ai_suite,
 )
@@ -52,8 +78,12 @@ SUITE_STARTING_TOOLS: frozenset[str] = frozenset(
         "run_websocket_ai_suite",
         "run_tasks_ai_suite",
         "run_model_testing_ai_suite",
+        "run_workbench_collaborative_test",
+        "retry_failed_workbench_endpoints",
     }
 )
+
+_GLOBAL_MEMORY_TOOL_NAMES: frozenset[str] = frozenset({"save_user_memory", "delete_user_memory"})
 
 SCOPE_TOOL_WHITELIST: dict[PageScope, frozenset[str]] = {
     "console": frozenset(
@@ -61,6 +91,8 @@ SCOPE_TOOL_WHITELIST: dict[PageScope, frozenset[str]] = {
             "read_current_test_result",
             "run_console_ai_suite",
             "read_console_sub_case",
+            "fill_http_request_form",
+            *_GLOBAL_MEMORY_TOOL_NAMES,
         }
     ),
     "websocket": frozenset(
@@ -68,6 +100,8 @@ SCOPE_TOOL_WHITELIST: dict[PageScope, frozenset[str]] = {
             "read_current_test_result",
             "run_websocket_ai_suite",
             "read_websocket_sub_case",
+            "fill_websocket_form",
+            *_GLOBAL_MEMORY_TOOL_NAMES,
         }
     ),
     "tasks": frozenset(
@@ -75,6 +109,7 @@ SCOPE_TOOL_WHITELIST: dict[PageScope, frozenset[str]] = {
             "read_current_test_result",
             "run_tasks_ai_suite",
             "read_task_sub_case",
+            *_GLOBAL_MEMORY_TOOL_NAMES,
         }
     ),
     "model_testing": frozenset(
@@ -83,15 +118,43 @@ SCOPE_TOOL_WHITELIST: dict[PageScope, frozenset[str]] = {
             "discover_model_testing_models",
             "run_model_testing_ai_suite",
             "read_model_testing_sub_case",
+            "fill_model_testing_form",
+            *_GLOBAL_MEMORY_TOOL_NAMES,
+        }
+    ),
+    "workbench": frozenset(
+        {
+            "read_current_test_result",
+            "inspect_workbench_test_plan",
+            "update_workbench_selection",
+            "set_project_allow_writes",
+            "save_project_test_account",
+            "acquire_project_auth_token",
+            "run_workbench_collaborative_test",
+            "retry_failed_workbench_endpoints",
+            *_GLOBAL_MEMORY_TOOL_NAMES,
         }
     ),
 }
 
 _SCOPE_TOOL_DEFINITIONS: dict[PageScope, tuple[ToolDefinition, ...]] = {
-    "console": (READ_CURRENT_TEST_TOOL, *CONSOLE_TOOL_DEFINITIONS),
-    "websocket": (READ_CURRENT_TEST_TOOL, *WEBSOCKET_TOOL_DEFINITIONS),
-    "tasks": (READ_CURRENT_TEST_TOOL, *TASKS_TOOL_DEFINITIONS),
-    "model_testing": (READ_CURRENT_TEST_TOOL, *MODEL_TESTING_TOOL_DEFINITIONS),
+    "console": (READ_CURRENT_TEST_TOOL, *CONSOLE_TOOL_DEFINITIONS, *GLOBAL_MEMORY_TOOL_DEFINITIONS),
+    "websocket": (
+        READ_CURRENT_TEST_TOOL,
+        *WEBSOCKET_TOOL_DEFINITIONS,
+        *GLOBAL_MEMORY_TOOL_DEFINITIONS,
+    ),
+    "tasks": (READ_CURRENT_TEST_TOOL, *TASKS_TOOL_DEFINITIONS, *GLOBAL_MEMORY_TOOL_DEFINITIONS),
+    "model_testing": (
+        READ_CURRENT_TEST_TOOL,
+        *MODEL_TESTING_TOOL_DEFINITIONS,
+        *GLOBAL_MEMORY_TOOL_DEFINITIONS,
+    ),
+    "workbench": (
+        READ_CURRENT_TEST_TOOL,
+        *WORKBENCH_TOOL_DEFINITIONS,
+        *GLOBAL_MEMORY_TOOL_DEFINITIONS,
+    ),
 }
 
 
@@ -118,8 +181,15 @@ class ToolExecutionContext:
     settings_context: dict[str, Any] | None = None
     base_catalog: dict[str, Any] | None = None
     ephemeral_api_key: str | None = None
+    ephemeral_workbench_creds: dict[str, str] | None = None
+    project_memory_hints: str = ""
+    latest_user_message: str = ""
     on_run_bound: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
     on_case_done: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
+    on_status: Callable[[str, str], Awaitable[None] | None] | None = None
+    on_endpoint_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
+    on_case_result: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
+    on_form_patch: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
     session_factory: Callable[[], Any] | None = None
     active_child_run_id: str | None = None
     active_child_scope: PageScope | None = None
@@ -128,6 +198,9 @@ class ToolExecutionContext:
     def clear_ephemeral_secrets(self) -> None:
         """立刻清空上下文中暂存的内存态临时凭证。"""
         self.ephemeral_api_key = None
+        if self.ephemeral_workbench_creds is not None:
+            self.ephemeral_workbench_creds.clear()
+            self.ephemeral_workbench_creds = None
         self.bound_ephemeral_origin = None
 
 
@@ -140,19 +213,21 @@ def _coerce_optional_int(value: Any) -> int | None:
         return None
 
 
-async def _invoke_hook(
-    callback: Callable[[dict[str, Any]], Awaitable[None] | None] | None,
-    payload: dict[str, Any],
-) -> None:
-    if callback is None:
-        return
-    outcome = callback(payload)
-    if inspect.isawaitable(outcome):
-        await outcome
+def _extract_bound_base_url(mapping: Any) -> str | None:
+    """从上下文映射中提取已绑定的基址（兼容 snake_case 与 camelCase）。"""
+    if not isinstance(mapping, dict):
+        return None
+    candidate = mapping.get("base_url") or mapping.get("baseUrl")
+    if isinstance(candidate, str) and candidate.strip():
+        return candidate.strip()
+    return None
 
 
 def _scrub_error_message(message: str, ctx: ToolExecutionContext) -> str:
-    cleaned = ctx.agent.context.text(message) if message else ""
+    """脱敏工具异常消息中的已知秘密与临时密钥；支持离线无 Agent 场景。"""
+    if not message:
+        return ""
+    cleaned = ctx.agent.context.text(message) if ctx.agent is not None else Context().text(message)
     if ctx.ephemeral_api_key and len(ctx.ephemeral_api_key) >= 4:
         cleaned = cleaned.replace(ctx.ephemeral_api_key, "[REDACTED]")
     return cleaned[:400]
@@ -208,6 +283,7 @@ class AssistantToolRegistry:
         stream_suites: StreamSuiteRunner,
         tasks: TaskManager,
         model_tests: ModelTestManager,
+        acceptance_runs: AcceptanceRunManager | None = None,
     ) -> None:
         self.database = database
         self.settings = settings
@@ -215,6 +291,7 @@ class AssistantToolRegistry:
         self.stream_suites = stream_suites
         self.tasks = tasks
         self.model_tests = model_tests
+        self.acceptance_runs = acceptance_runs
 
         self._specs_by_scope: dict[PageScope, list[RegisteredToolSpec]] = {}
         for scope, definitions in _SCOPE_TOOL_DEFINITIONS.items():
@@ -262,6 +339,8 @@ class AssistantToolRegistry:
                 await self.tasks.cancel(clean_id)
             elif scope == "model_testing":
                 await self.model_tests.cancel(clean_id)
+            elif scope == "workbench" and self.acceptance_runs is not None:
+                await self.acceptance_runs.cancel(clean_id)
         except Exception:  # noqa: BLE001 - 子任务可能已终态或已被清理
             logger.debug(
                 "Child run cancellation ignored for scope=%s child_run_id=%s",
@@ -307,7 +386,7 @@ class AssistantToolRegistry:
             if isinstance(child_id, str) and child_id.strip():
                 ctx.active_child_run_id = child_id.strip()
                 ctx.active_child_scope = scope
-            await _invoke_hook(ctx.on_run_bound, bound_payload)
+            await invoke_callback(ctx.on_run_bound, bound_payload)
 
         try:
             if tool_name == "read_current_test_result":
@@ -321,13 +400,15 @@ class AssistantToolRegistry:
                 )
 
             if tool_name == "run_console_ai_suite":
-                return await run_console_ai_suite(
+                result = await run_console_ai_suite(
                     self.console_runs,
                     safe_args,
                     on_case_done=ctx.on_case_done,
                     on_run_bound=_handle_run_bound,
                     settings_context=ctx.settings_context,
                 )
+                self._sync_suite_result_to_context(ctx, result)
+                return result
 
             if tool_name == "read_console_sub_case":
                 record_id = str(
@@ -339,14 +420,19 @@ class AssistantToolRegistry:
                 case_id = str(safe_args.get("case_id") or "").strip()
                 return await read_console_sub_case(self.console_runs.repo, record_id, case_id)
 
+            if tool_name == "fill_http_request_form":
+                return await fill_console_request_form(safe_args)
+
             if tool_name == "run_websocket_ai_suite":
-                return await run_websocket_ai_suite(
+                result = await run_websocket_ai_suite(
                     self.stream_suites,
                     safe_args,
                     settings_context=ctx.settings_context,
                     on_case_done=ctx.on_case_done,
                     on_run_bound=_handle_run_bound,
                 )
+                self._sync_suite_result_to_context(ctx, result)
+                return result
 
             if tool_name == "read_websocket_sub_case":
                 parent_id = str(
@@ -358,6 +444,9 @@ class AssistantToolRegistry:
                 case_id = str(safe_args.get("case_id") or "").strip()
                 return await read_websocket_sub_case(self.stream_suites.repo, parent_id, case_id)
 
+            if tool_name == "fill_websocket_form":
+                return await fill_websocket_form(safe_args)
+
             if tool_name == "run_tasks_ai_suite":
                 validated_catalog = (
                     Catalog.model_validate(ctx.base_catalog)
@@ -365,7 +454,7 @@ class AssistantToolRegistry:
                     else None
                 )
                 planning_agent = ctx.generation_agent or ctx.agent
-                return await run_tasks_ai_suite(
+                result = await run_tasks_ai_suite(
                     self.tasks,
                     planning_agent,
                     ctx.agent,
@@ -375,6 +464,8 @@ class AssistantToolRegistry:
                     on_run_bound=_handle_run_bound,
                     on_case_done=ctx.on_case_done,
                 )
+                self._sync_suite_result_to_context(ctx, result)
+                return result
 
             if tool_name == "read_task_sub_case":
                 task_id = str(
@@ -398,7 +489,9 @@ class AssistantToolRegistry:
                 return await self._dispatch_model_testing_discover(safe_args, ctx)
 
             if tool_name == "run_model_testing_ai_suite":
-                return await self._dispatch_model_testing_suite(safe_args, ctx, _handle_run_bound)
+                result = await self._dispatch_model_testing_suite(safe_args, ctx, _handle_run_bound)
+                self._sync_suite_result_to_context(ctx, result)
+                return result
 
             if tool_name == "read_model_testing_sub_case":
                 run_id = str(
@@ -407,10 +500,128 @@ class AssistantToolRegistry:
                 case_id = str(safe_args.get("case_id") or "").strip()
                 return await read_model_testing_sub_case(self.model_tests.repo, run_id, case_id)
 
+            if tool_name == "fill_model_testing_form":
+                return await fill_model_testing_form(safe_args)
+
+            if tool_name == "save_user_memory":
+                return await GlobalMemoryManager(self.database).save_from_tool(
+                    safe_args, source_scope=scope, session_factory=ctx.session_factory
+                )
+
+            if tool_name == "delete_user_memory":
+                return await GlobalMemoryManager(self.database).delete_from_tool(
+                    safe_args, session_factory=ctx.session_factory
+                )
+
+            if tool_name == "inspect_workbench_test_plan":
+                return await inspect_workbench_test_plan(
+                    self.database, safe_args, current_test=ctx.current_test
+                )
+
+            if tool_name == "update_workbench_selection":
+                result = await update_workbench_selection_tool(
+                    self.database, safe_args, current_test=ctx.current_test
+                )
+                if isinstance(result, dict) and result.get("ok"):
+                    base_ct = dict(ctx.current_test) if isinstance(ctx.current_test, dict) else {}
+                    base_ct.update(
+                        {
+                            "selected_target_url_ids": result.get("selected_target_url_ids", []),
+                            "selected_endpoint_keys": result.get("selected_endpoint_keys", []),
+                            "selected_endpoints_by_url": result.get(
+                                "selected_endpoints_by_url", {}
+                            ),
+                        }
+                    )
+                    ctx.current_test = base_ct
+                return result
+
+            if tool_name == "set_project_allow_writes":
+                return await set_project_allow_writes_tool(
+                    self.database,
+                    safe_args,
+                    current_test=ctx.current_test,
+                    latest_user_message=ctx.latest_user_message,
+                )
+
+            if tool_name == "save_project_test_account":
+                return await save_project_test_account_tool(
+                    self.database,
+                    safe_args,
+                    current_test=ctx.current_test,
+                    ephemeral_creds=ctx.ephemeral_workbench_creds,
+                )
+
+            if tool_name == "acquire_project_auth_token":
+                return await acquire_project_auth_token_tool(
+                    self.database,
+                    self.settings,
+                    safe_args,
+                    current_test=ctx.current_test,
+                    on_status=ctx.on_status,
+                    ephemeral_creds=ctx.ephemeral_workbench_creds,
+                )
+
+            if tool_name == "run_workbench_collaborative_test":
+                if self.acceptance_runs is None:
+                    return {
+                        "ok": False,
+                        "error": "acceptance_manager_unavailable",
+                        "message": "工作台多 URL 测试执行器当前不可用",
+                    }
+                result = await run_workbench_collaborative_test(
+                    self.acceptance_runs,
+                    self.database,
+                    safe_args,
+                    current_test=ctx.current_test,
+                    settings_context=ctx.settings_context,
+                    generation_agent=ctx.generation_agent,
+                    primary_agent=ctx.agent,
+                    project_memory_hints=ctx.project_memory_hints,
+                    on_run_bound=_handle_run_bound,
+                    on_status=ctx.on_status,
+                    on_endpoint_progress=ctx.on_endpoint_progress,
+                    on_case_result=ctx.on_case_result,
+                    on_form_patch=ctx.on_form_patch,
+                )
+                self._sync_workbench_result_to_context(ctx, result)
+                return result
+
+            if tool_name == "retry_failed_workbench_endpoints":
+                if self.acceptance_runs is None:
+                    return {
+                        "ok": False,
+                        "error": "acceptance_manager_unavailable",
+                        "message": "工作台多 URL 测试执行器当前不可用",
+                    }
+                result = await retry_failed_workbench_endpoints(
+                    self.acceptance_runs,
+                    self.database,
+                    safe_args,
+                    current_test=ctx.current_test,
+                    settings_context=ctx.settings_context,
+                    generation_agent=ctx.generation_agent,
+                    primary_agent=ctx.agent,
+                    project_memory_hints=ctx.project_memory_hints,
+                    on_run_bound=_handle_run_bound,
+                    on_status=ctx.on_status,
+                    on_endpoint_progress=ctx.on_endpoint_progress,
+                    on_case_result=ctx.on_case_result,
+                    on_form_patch=ctx.on_form_patch,
+                )
+                self._sync_workbench_result_to_context(ctx, result)
+                return result
+
             return {
                 "error": "tool_not_allowed_for_scope",
                 "scope": scope,
                 "tool": tool_name,
+            }
+        except ApiError as exc:
+            return {
+                "ok": False,
+                "error": exc.code,
+                "message": _scrub_error_message(exc.message, ctx),
             }
         except ModelTestingConfigError as exc:
             return {
@@ -436,6 +647,63 @@ class AssistantToolRegistry:
                 ctx.active_child_scope = None
 
     @staticmethod
+    def _sync_workbench_result_to_context(ctx: ToolExecutionContext, result: Any) -> None:
+        """同步工作台协同测试/复测返回的勾选范围与最新运行快照至当前轮内存上下文。"""
+        if not isinstance(result, dict):
+            return
+        base_ct = dict(ctx.current_test) if isinstance(ctx.current_test, dict) else {}
+        changed_ct = False
+        synced_sel = result.get("synced_selection")
+        if isinstance(synced_sel, dict):
+            base_ct.update(
+                {
+                    "selected_target_url_ids": synced_sel.get("selected_target_url_ids", []),
+                    "selected_endpoint_keys": synced_sel.get("selected_endpoint_keys", []),
+                    "selected_endpoints_by_url": synced_sel.get("selected_endpoints_by_url", {}),
+                }
+            )
+            changed_ct = True
+        if result.get("run_id"):
+            base_ct.update(
+                {
+                    "has_result": True,
+                    "run_id": result["run_id"],
+                    "verdict": result.get("verdict"),
+                    "result_highlights": result.get("result_highlights"),
+                }
+            )
+            changed_ct = True
+        if changed_ct:
+            ctx.current_test = base_ct
+
+    @staticmethod
+    def _sync_suite_result_to_context(ctx: ToolExecutionContext, result: Any) -> None:
+        """同步最新套件执行结果至内存上下文，避免同轮后续 read_current_test_result 读到旧快照。"""
+        if not isinstance(result, dict):
+            return
+        latest_id = (
+            result.get("run_id")
+            or result.get("history_id")
+            or result.get("record_id")
+            or result.get("parent_id")
+            or result.get("task_id")
+        )
+        if not isinstance(latest_id, str) or not latest_id.strip():
+            return
+        clean_id = latest_id.strip()
+        ctx.history_id = clean_id
+        if ctx.scope == "tasks":
+            ctx.task_id = clean_id
+        base_ct = dict(ctx.current_test) if isinstance(ctx.current_test, dict) else {}
+        base_ct["has_result"] = True
+        base_ct["latest_run_id"] = clean_id
+        if result.get("status") is not None:
+            base_ct["status"] = result.get("status")
+        if result.get("summary") is not None:
+            base_ct["latest_summary"] = result.get("summary")
+        ctx.current_test = base_ct
+
+    @staticmethod
     def _can_inject_ephemeral_key(
         tool_args: dict[str, Any],
         ctx: ToolExecutionContext,
@@ -459,16 +727,10 @@ class AssistantToolRegistry:
             return False
 
         raw_bound: str | None = ctx.bound_ephemeral_origin
-        if not raw_bound and isinstance(ctx.settings_context, dict):
-            candidate = ctx.settings_context.get("base_url")
-            if isinstance(candidate, str) and candidate.strip():
-                raw_bound = candidate
+        if not raw_bound:
+            raw_bound = _extract_bound_base_url(ctx.settings_context)
         if not raw_bound and isinstance(ctx.current_test, dict):
-            cfg = ctx.current_test.get("config")
-            if isinstance(cfg, dict):
-                candidate = cfg.get("base_url")
-                if isinstance(candidate, str) and candidate.strip():
-                    raw_bound = candidate
+            raw_bound = _extract_bound_base_url(ctx.current_test.get("config"))
 
         if raw_bound:
             bound_norm = normalize_base_url(raw_bound)

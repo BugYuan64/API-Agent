@@ -2,28 +2,28 @@
 :where(.model-testing) .panel {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-sm);
+  border-radius: 10px;
+  box-shadow: none;
 }
 
 :where(.model-testing) .badge {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 2px 7px;
+  padding: 1px 7px;
   border-radius: 999px;
   font-size: 11px;
-  font-weight: 600;
-  border: 1px solid transparent;
+  font-weight: 500;
+  border: 0;
   white-space: nowrap;
 }
 
-:where(.model-testing) .badge-success { background: var(--success-soft); border-color: var(--success-border); color: var(--success); }
-:where(.model-testing) .badge-accent { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); }
-:where(.model-testing) .badge-info { background: var(--info-soft); border-color: var(--info-border); color: var(--info); }
-:where(.model-testing) .badge-warning { background: var(--warning-soft); border-color: var(--warning-border); color: var(--warning); }
-:where(.model-testing) .badge-danger { background: var(--danger-soft); border-color: var(--danger-border); color: var(--danger); }
-:where(.model-testing) .badge-neutral { background: var(--bg-subtle); border-color: var(--border-subtle); color: var(--text-tertiary); }
+:where(.model-testing) .badge-success { background: var(--success-soft); color: var(--success); }
+:where(.model-testing) .badge-accent { background: var(--accent-soft); color: var(--accent); }
+:where(.model-testing) .badge-info { background: var(--info-soft); color: var(--info); }
+:where(.model-testing) .badge-warning { background: var(--warning-soft); color: var(--warning); }
+:where(.model-testing) .badge-danger { background: var(--danger-soft); color: var(--danger); }
+:where(.model-testing) .badge-neutral { background: transparent; color: var(--text-tertiary); padding-left: 0; padding-right: 2px; }
 
 :where(.model-testing) .badge-waiting {
   gap: 5px;
@@ -44,35 +44,31 @@
 :where(.model-testing) .mod-chip {
   display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
+  padding: 1px 5px;
   border-radius: 4px;
   font-size: 10.5px;
   font-weight: 500;
-  border: 1px solid var(--border-subtle);
+  border: 0;
   white-space: nowrap;
 }
 
 :where(.model-testing) .mod-probed {
   background: var(--success-soft);
-  border-color: var(--success-border);
   color: var(--success);
 }
 
 :where(.model-testing) .mod-meta {
   background: var(--info-soft);
-  border-color: var(--info-border);
   color: var(--info);
 }
 
 :where(.model-testing) .mod-inferred {
   background: var(--bg-subtle);
-  border: 1px dashed var(--border-strong);
   color: var(--text-secondary);
 }
 
 :where(.model-testing) .mod-unsupported {
   background: var(--danger-soft);
-  border-color: var(--danger-border);
   color: var(--danger);
   text-decoration: line-through;
 }
@@ -95,7 +91,7 @@
 }
 
 :where(.model-testing) .btn-accent.btn-loading {
-  background: var(--accent);
+  background: var(--action-fill);
   color: var(--text-on-accent);
 }
 

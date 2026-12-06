@@ -28,6 +28,7 @@ export interface ConsoleSample {
   method: HttpMethod
   url: string
   body: string
+  headers?: Record<string, string>
 }
 
 export interface ConsoleBadgeMeta {
@@ -58,15 +59,45 @@ export const CONSOLE_BODY_MODES: readonly { value: BodyMode; label: string }[] =
   { value: 'form', label: 'x-www-form-urlencoded' },
 ]
 
-/** 一组示例值，让页面打开就能一键跑通，而不是面对空表单猜格式。 */
+/** CRM 双后端（Java 8081 + Python RAG 8002）HTTP/SSE 快捷示例，贴合接口测试页单接口调试与 SSE 场景。 */
 export const CONSOLE_SAMPLES: readonly ConsoleSample[] = [
-  { label: 'GET 健康检查', method: 'GET', url: 'http://127.0.0.1:8010/health', body: '' },
-  { label: 'GET OpenAPI', method: 'GET', url: 'http://127.0.0.1:8010/openapi.json', body: '' },
   {
-    label: 'POST 示例',
+    label: 'Java 登录',
     method: 'POST',
-    url: 'http://127.0.0.1:8080/api/user/login',
-    body: '{\n  "username": "demo",\n  "password": "123"\n}',
+    url: 'http://127.0.0.1:8081/api/user/login',
+    body: '{\n  "email": "demo@example.com",\n  "password": "DEMO_PASSWORD_123"\n}',
+  },
+  {
+    label: '客户列表',
+    method: 'GET',
+    url: 'http://127.0.0.1:8081/api/customer/list?pageNum=1&pageSize=10',
+    body: '',
+    headers: { token: 'REPLACE_WITH_TOKEN' },
+  },
+  {
+    label: '客户详情',
+    method: 'GET',
+    url: 'http://127.0.0.1:8081/api/customer/1',
+    body: '',
+    headers: { token: 'REPLACE_WITH_TOKEN' },
+  },
+  {
+    label: 'RAG 健康',
+    method: 'GET',
+    url: 'http://127.0.0.1:8002/health',
+    body: '',
+  },
+  {
+    label: 'RAG 问答',
+    method: 'POST',
+    url: 'http://127.0.0.1:8002/ask',
+    body: '{\n  "question": "CRM系统有哪些核心功能模块？"\n}',
+  },
+  {
+    label: 'RAG 流式 SSE',
+    method: 'POST',
+    url: 'http://127.0.0.1:8002/ask/stream',
+    body: '{\n  "question": "简述CRM核心模块"\n}',
   },
 ]
 

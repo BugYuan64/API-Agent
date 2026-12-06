@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 from datetime import datetime
 from typing import Any
 
@@ -168,9 +169,59 @@ READ_CONSOLE_SUB_CASE_TOOL = ToolDefinition(
     ),
 )
 
+FILL_CONSOLE_FORM_TOOL = ToolDefinition(
+    type="function",
+    function=FunctionDefinition(
+        name="fill_http_request_form",
+        description=(
+            "将指定 HTTP/SSE 接口的方法、地址、请求头与请求体直接填入当前接口测试表单，"
+            "但不自动发送请求，方便用户核对后点击「发送」开始测试。"
+            "当用户要求「帮我填好某个接口参数」「帮我输入请求」「先配置好我自己点发送」时调用。"
+            "严禁填写或伪造真实明文密码/私密密钥，敏感令牌使用占位符提示用户替换。"
+        ),
+        parameters={
+            "type": "object",
+            "required": ["url"],
+            "properties": {
+                "method": {
+                    "type": "string",
+                    "enum": ["GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"],
+                    "description": "HTTP 请求方法，默认 GET。",
+                },
+                "url": {
+                    "type": "string",
+                    "description": "目标完整 HTTP/HTTPS URL（可带查询参数）。",
+                },
+                "headers": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": "可选请求头键值对，例如 Content-Type 或 token 占位符。",
+                },
+                "body_mode": {
+                    "type": "string",
+                    "enum": ["none", "json", "text", "form"],
+                    "description": "请求体类型；GET/HEAD/OPTIONS 自动收敛为 none。",
+                },
+                "body": {
+                    "description": (
+                        "请求体正文（JSON 对象或字符串），若传入对象会自动格式化为 JSON 文本。"
+                    ),
+                },
+                "summary": {
+                    "type": "string",
+                    "description": (
+                        "给用户看的简短说明（例如「已填入 CRM 客户查询接口，点击发送即可测试」）。"
+                    ),
+                },
+            },
+        },
+    ),
+)
+
 CONSOLE_TOOL_DEFINITIONS: list[ToolDefinition] = [
     RUN_CONSOLE_AI_SUITE_TOOL,
     READ_CONSOLE_SUB_CASE_TOOL,
+    FILL_CONSOLE_FORM_TOOL,
 ]
 
 
@@ -334,12 +385,67 @@ async def read_console_sub_case(
     )
 
 
+async def fill_console_request_form(args: dict[str, Any]) -> dict[str, Any]:
+    """校验并生成接口测试页表单回填补丁（不自动发包），供前端直接填入表单。"""
+    if not isinstance(args, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    url = str(args.get("url") or "").strip()
+    if not url:
+        raise ValueError("url is required for fill_http_request_form")
+    valid_methods = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
+    raw_method = str(args.get("method") or "GET").strip().upper()
+    method = raw_method if raw_method in valid_methods else "GET"
+
+    raw_headers = args.get("headers")
+    headers: dict[str, str] = {}
+    if isinstance(raw_headers, dict):
+        for k, v in raw_headers.items():
+            key = str(k).strip()
+            if key and v is not None:
+                headers[key] = str(v)
+
+    raw_body = args.get("body")
+    body_text = ""
+    if raw_body is not None:
+        if isinstance(raw_body, (dict, list)):
+            body_text = json.dumps(raw_body, ensure_ascii=False, indent=2)
+        else:
+            body_text = str(raw_body)
+
+    if method in {"GET", "HEAD", "OPTIONS"}:
+        body_mode = "none"
+        body_text = ""
+    else:
+        raw_mode = str(args.get("body_mode") or ("json" if body_text else "none")).strip().lower()
+        body_mode = raw_mode if raw_mode in {"none", "json", "text", "form"} else "json"
+
+    summary = str(args.get("summary") or f"已填入 {method} {url}，点击「发送」即可测试。").strip()
+    form_patch = {
+        "scope": "console",
+        "method": method,
+        "url": url,
+        "headers": headers,
+        "body_mode": body_mode,
+        "body": body_text,
+        "summary": summary[:240],
+    }
+    return {
+        "ok": True,
+        "applied_to_form": True,
+        "scope": "console",
+        "form_patch": form_patch,
+        "message": form_patch["summary"],
+    }
+
+
 __all__ = [
     "CONSOLE_TOOL_DEFINITIONS",
     "ConsoleAiCaseSpec",
     "ConsoleAiSuiteSpec",
+    "FILL_CONSOLE_FORM_TOOL",
     "READ_CONSOLE_SUB_CASE_TOOL",
     "RUN_CONSOLE_AI_SUITE_TOOL",
+    "fill_console_request_form",
     "read_console_sub_case",
     "run_console_ai_suite",
 ]

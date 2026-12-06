@@ -60,7 +60,7 @@ def _sqlite_schema(db_path) -> tuple[set[str], dict[str, set[str]], dict[str, se
 
 async def test_migration_0008_fresh_upgrade_and_downgrade(settings):
     cfg = _alembic_config(settings)
-    command.upgrade(cfg, "head")
+    command.upgrade(cfg, "20261127_0008")
 
     tables, columns, indexes = _sqlite_schema(settings.database_path)
     assert {
@@ -198,11 +198,12 @@ async def test_migration_0008_fresh_upgrade_and_downgrade(settings):
     assert "parent_session_id" not in columns_after["stream_sessions"]
     assert "cooldown_ms" not in columns_after["stream_sessions"]
 
-    # Round-trip re-upgrade must succeed cleanly as well.
+    # Round-trip re-upgrade to head must succeed cleanly and include 0013 thread columns.
     command.upgrade(cfg, "head")
-    tables_reup, _, _ = _sqlite_schema(settings.database_path)
+    tables_reup, columns_reup, _ = _sqlite_schema(settings.database_path)
     assert "assistant_messages" in tables_reup
     assert "model_test_runs" in tables_reup
+    assert {"summary_text", "compressed_rounds"} <= columns_reup["assistant_threads"]
 
 
 async def test_migration_0008_preserves_pre_0008_rows_and_cascades(settings):

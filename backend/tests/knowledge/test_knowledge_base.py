@@ -1,4 +1,4 @@
-"""AI 助手小Y 向量知识库：语料准备、Embedding 配置、构建向量索引与混合检索回归。"""
+"""智能助手 Agent 向量知识库：语料准备、Embedding 配置、构建向量索引与混合检索回归。"""
 
 import hashlib
 
@@ -22,7 +22,7 @@ def _deterministic_vector(text: str, dims: int = 8) -> list[float]:
         ("logo", 4),
         ("智能群测", 5),
         ("mcp", 6),
-        ("小y", 7),
+        ("agent", 7),
     ]
     lower = text.lower()
     for token, idx in keywords:

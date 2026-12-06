@@ -1,15 +1,24 @@
 <script setup lang="ts">
 /** Independent assistant transcript and bottom composer with server-backed threads, background reconnect, atomic fork, and clickable case links. */
-import { computed, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
-import { ArrowUp, Check, ChevronDown, Square } from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
+import { ArrowUp, BookmarkPlus, Check, ChevronDown, Copy, ExternalLink, RefreshCw, Square } from 'lucide-vue-next'
 import AiMarkdown from './AiMarkdown.vue'
 import AssistantAvatar from './AssistantAvatar.vue'
+import LazyStatusSvg from './LazyStatusSvg.vue'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { COPY } from '@/lib/copy'
 import {
+  CONTEXT_KEEP_PRIOR_ROUNDS,
+  CONTEXT_TRIGGER_ROUNDS,
   chatTranscriptKey,
   dedupeCaseLinkBlocks,
+  dedupeMemoryRefBlocks,
   normalizeCaseLinkBlock,
   normalizeCaseLinkBlocks,
+  normalizeMemoryRefBlock,
+  normalizeMemoryRefBlocks,
+  pruneContextForNewMessage,
+  splitConversationRounds,
 } from '@/lib/chatHistory'
 import type { AnyAssistantTestContext } from '@/lib/assistantContext'
 import { ApiError, describeError } from '@/api/client'
@@ -34,14 +43,34 @@ import {
 import type {
   AssistantRunBoundPayload,
   CaseLinkBlock,
+  MemoryRefBlock,
   PageScope,
+  WorkbenchEndpointProgressPayload,
 } from '@/api/types'
-import { useWorkbenchRunsStore } from '@/stores/workbenchRuns'
+import { useToastStore } from '@/stores/toasts'
+import { useOptionalWorkbenchRunsStore } from '@/stores/workbenchRuns'
+import { useOptionalAppResourcesStore } from '@/stores/appResources'
 
-const VALID_PAGE_SCOPES: readonly PageScope[] = ['console', 'websocket', 'tasks', 'model_testing']
+const VALID_PAGE_SCOPES: readonly PageScope[] = [
+  'console',
+  'websocket',
+  'tasks',
+  'model_testing',
+  'workbench',
+]
 
 function normalizePageScope(raw: string): PageScope {
   return (VALID_PAGE_SCOPES as readonly string[]).includes(raw) ? (raw as PageScope) : 'console'
+}
+
+export interface ChatQuickPrompt {
+  id: string
+  label: string
+  prompt: string
+  primary?: boolean
+  autoSend?: boolean
+  disabled?: boolean
+  title?: string
 }
 
 const props = defineProps<{
@@ -58,6 +87,8 @@ const props = defineProps<{
   baseCatalog?: Catalog | null
   ephemeralApiKey?: string | null
   activeCaseId?: string | null
+  quickPrompts?: ChatQuickPrompt[]
+  allowRemember?: boolean
 }>()
 
 function resolveCurrentTest(): AnyAssistantTestContext | AssistantCurrentTestContext | null {
@@ -67,19 +98,60 @@ function resolveCurrentTest(): AnyAssistantTestContext | AssistantCurrentTestCon
 const emit = defineEmits<{
   busy: [value: boolean]
   'select-case': [block: CaseLinkBlock]
+  'select-memory-ref': [block: MemoryRefBlock]
+  'remember-turn': [
+    payload: {
+      turn: TaskChatMessage
+      index: number
+      previousUserTurn: TaskChatMessage | null
+    },
+  ]
   'run-bound': [payload: AssistantRunBoundPayload]
   'run-completed': [payload: { scope: PageScope; historyId: string | null }]
+  'apply-form-patch': [patch: Record<string, unknown>]
+  'endpoint-progress': [progress: WorkbenchEndpointProgressPayload]
+  'workbench-case-result': [frame: Record<string, unknown>]
 }>()
 
 const normalizedScope = computed<PageScope>(() => normalizePageScope(props.scope))
 
-function resolveWorkbenchRuns() {
-  if (typeof useWorkbenchRunsStore !== 'function') return null
+const resolveWorkbenchRuns = useOptionalWorkbenchRunsStore
+
+function resolveToastStore() {
+  if (typeof useToastStore !== 'function') return null
   try {
-    return useWorkbenchRunsStore()
+    return useToastStore()
   } catch {
     return null
   }
+}
+
+/** 将一条用户消息安全追加到列表末尾（若末尾已是完全相同的用户消息则去重）。 */
+function appendUserMessageIfMissing(
+  list: TaskChatMessage[],
+  content: string,
+): TaskChatMessage[] {
+  const cleaned = content.trim()
+  if (!cleaned) return list
+  const last = list[list.length - 1]
+  if (last && last.role === 'user' && last.content.trim() === cleaned) {
+    return list
+  }
+  return [...list.slice(-39), { role: 'user', content }]
+}
+
+/** 去除末尾重复的同内容用户消息，避免重连收尾时把同一条提问重复拼两次。 */
+function stripTrailingDuplicateUser(
+  list: TaskChatMessage[],
+  userContent: string,
+): TaskChatMessage[] {
+  const cleaned = userContent.trim()
+  if (!cleaned || !list.length) return list
+  const last = list[list.length - 1]
+  if (last && last.role === 'user' && last.content.trim() === cleaned) {
+    return list.slice(0, -1)
+  }
+  return list
 }
 
 const workbenchRuns = resolveWorkbenchRuns()
@@ -89,16 +161,19 @@ const hasServerAssistantApi =
 const input = ref('')
 const turns = ref<TaskChatMessage[]>([])
 const liveBlocks = ref<CaseLinkBlock[]>([])
+const liveMemoryRefs = ref<MemoryRefBlock[]>([])
 const partial = ref('')
 const error = ref('')
 const sending = ref(false)
 const cancelling = ref(false)
 const currentRunId = ref<string | null>(null)
 const statusPhase = ref<AssistantStatusPhase | null>(null)
+const statusMessage = ref('')
 const dotCount = ref(1)
 const BOTTOM_THRESHOLD = 24
 const menuId = useId()
 const output = ref<HTMLElement | null>(null)
+const textareaEl = ref<HTMLTextAreaElement | null>(null)
 const pinnedToBottom = ref(true)
 const modelMenu = ref<HTMLDivElement | null>(null)
 const trigger = ref<HTMLButtonElement | null>(null)
@@ -115,6 +190,7 @@ const avatarState = computed<'idle' | 'thinking' | 'reading'>(() => {
   return 'thinking'
 })
 const statusLabel = computed(() => {
+  if (statusMessage.value.trim()) return statusMessage.value.trim()
   switch (statusPhase.value) {
     case 'reading_data':
       return '读取数据中'
@@ -179,11 +255,39 @@ function isAtBottom(element: HTMLElement | null = output.value): boolean {
   return element.scrollHeight - element.scrollTop - element.clientHeight <= BOTTOM_THRESHOLD
 }
 
-/** 仅在锚定底部时自动跟进到最新输出行，未锚定时保持用户当前阅读位置。 */
-function scrollToBottom() {
-  if (!pinnedToBottom.value || !output.value) return
+const copiedTurnKey = ref<string | null>(null)
+let copiedTurnTimer: number | undefined
+
+/** 复制单条 AI 回复正文到剪贴板（通过共享剪贴板工具），并在该按钮上短暂反馈「已复制」。 */
+async function copyAssistantTurn(turn: TaskChatMessage, index: number): Promise<void> {
+  const value = turn.content ?? ''
+  if (!value.trim()) return
+  await copyTextToClipboard(value)
+  copiedTurnKey.value = turn.id || `idx:${index}`
+  if (typeof window !== 'undefined') {
+    window.clearTimeout(copiedTurnTimer)
+    copiedTurnTimer = window.setTimeout(() => {
+      copiedTurnKey.value = null
+    }, 1600)
+  }
+}
+
+/** 仅在锚定底部（或显式强制滚动）时跟进到最新输出行，未锚定时保持用户当前阅读位置。 */
+function scrollToBottom(force = false) {
+  if ((!force && !pinnedToBottom.value) || !output.value) return
   output.value.scrollTop = output.value.scrollHeight
   lastScrollTop = output.value.scrollTop
+}
+
+/** 立即锚定并弹到对话框最底部（涵盖 DOM 更新及下一动画帧布局扩展）。 */
+function snapToBottom() {
+  pinnedToBottom.value = true
+  void nextTick(() => {
+    scrollToBottom(true)
+    if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(() => scrollToBottom())
+    }
+  })
 }
 
 /** 监听手动滚动：向上离开末行时解除锚点，滚回末行时恢复锚点。 */
@@ -213,11 +317,16 @@ function readLocalTurns(scope: string, executionId: string | null): TaskChatMess
       if (candidate.role !== 'user' && candidate.role !== 'assistant') continue
       if (typeof candidate.content !== 'string' || candidate.content.length > 16_000) continue
       const blocks = dedupeCaseLinkBlocks(normalizeCaseLinkBlocks(candidate.blocks))
+      const memoryRefs = dedupeMemoryRefBlocks([
+        ...normalizeMemoryRefBlocks(candidate.blocks),
+        ...normalizeMemoryRefBlocks(candidate.memoryRefs),
+      ])
       valid.push({
         ...(typeof candidate.id === 'string' ? { id: candidate.id } : {}),
         role: candidate.role,
         content: candidate.content,
         ...(blocks.length ? { blocks } : {}),
+        ...(memoryRefs.length ? { memoryRefs } : {}),
         ...(typeof candidate.run_id === 'string' ? { run_id: candidate.run_id } : {}),
       })
     }
@@ -242,11 +351,13 @@ function normalizeServerMessages(
     if (item.role !== 'user' && item.role !== 'assistant') continue
     if (typeof item.content !== 'string') continue
     const blocks = dedupeCaseLinkBlocks(normalizeCaseLinkBlocks(item.blocks))
+    const memoryRefs = dedupeMemoryRefBlocks(normalizeMemoryRefBlocks(item.blocks))
     normalized.push({
       ...(item.id ? { id: item.id } : {}),
       role: item.role,
       content: item.content,
       ...(blocks.length ? { blocks } : {}),
+      ...(memoryRefs.length ? { memoryRefs } : {}),
       ...(item.run_id ? { run_id: item.run_id } : {}),
     })
   }
@@ -276,8 +387,19 @@ async function loadServerThread(executionId: string, localFallback: TaskChatMess
     const thread = await getAssistantThread(scope, executionId, controller?.signal)
     if (unmounted || controller?.signal.aborted || generation !== threadLoadGeneration || activeExecutionId !== executionId) return
     const serverMessages = normalizeServerMessages(thread.messages ?? [])
-    if (serverMessages.length > 0) {
-      turns.value = serverMessages
+    const pendingUser =
+      typeof thread.pending_user_message === 'string' && thread.pending_user_message.trim()
+        ? thread.pending_user_message
+        : ''
+    const mergedMessages = pendingUser
+      ? appendUserMessageIfMissing(serverMessages, pendingUser)
+      : serverMessages
+    if (mergedMessages.length > 0) {
+      turns.value = mergedMessages
+      snapToBottom()
+      if (serverMessages.length > 0) {
+        persistConversation(chatTranscriptKey(props.scope, executionId), serverMessages)
+      }
     } else if (localFallback.length > 0 && typeof migrateAssistantThread === 'function') {
       void migrateAssistantThread(scope, executionId, {
         messages: localFallback.map(turn => ({
@@ -306,10 +428,10 @@ function restoreConversation(executionId: string | null) {
   const localTurns = readLocalTurns(props.scope, executionId)
   turns.value = localTurns
   liveBlocks.value = []
+  liveMemoryRefs.value = []
   partial.value = ''
   error.value = ''
-  pinnedToBottom.value = false
-  lastScrollTop = output.value?.scrollTop ?? 0
+  snapToBottom()
   if (executionId && typeof getAssistantThread === 'function') {
     void loadServerThread(executionId, localTurns, generation)
   }
@@ -337,8 +459,10 @@ function detachLocalObserver() {
   cancelling.value = false
   stopDotAnimation()
   statusPhase.value = null
+  statusMessage.value = ''
   partial.value = ''
   liveBlocks.value = []
+  liveMemoryRefs.value = []
   if (sending.value) {
     sending.value = false
     emit('busy', false)
@@ -377,12 +501,22 @@ function syncConversation() {
 watch(() => [props.executionId, props.draftVersion], syncConversation)
 restoreConversation(activeExecutionId)
 
-/** Read the effective setting on entry and before showing provider choices. */
-async function readModel() {
+const appResources = useOptionalAppResourcesStore()
+
+/** Read the effective setting from shared global cache (with direct fallback when Pinia is absent). */
+async function readModel(force = false) {
   const revision = modelRevision
+  if (!force && appResources?.llmConfigLoaded && appResources.llmConfig && !savingModel.value) {
+    model.value = appResources.llmConfig.model
+    return
+  }
   try {
-    const config = await getLLMConfig()
-    if (!unmounted && revision === modelRevision && !savingModel.value) model.value = config.model
+    const config = appResources
+      ? await appResources.loadLLMConfig({ force })
+      : await getLLMConfig()
+    if (!unmounted && revision === modelRevision && !savingModel.value && config) {
+      model.value = config.model
+    }
   } catch {
     // The server still resolves the effective model when sending.
   }
@@ -456,12 +590,18 @@ async function reconnectActiveRun() {
 onMounted(() => {
   void readModel()
   void reconnectActiveRun()
+  if (turns.value.length > 0) {
+    snapToBottom()
+  }
 })
 
 /** 切页卸载时仅中止本地流观察器，绝不取消后台正在执行的 AI 助手任务。 */
 onBeforeUnmount(() => {
   unmounted = true
   sessionGeneration++
+  if (typeof window !== 'undefined') {
+    window.clearTimeout(copiedTurnTimer)
+  }
   stopDotAnimation()
   if (threadLoadAbort) {
     threadLoadAbort.abort()
@@ -478,15 +618,31 @@ onBeforeUnmount(() => {
 })
 
 /** Custom names remain available even when the provider does not list models. */
-async function loadModels() {
+async function loadModels(force = false) {
   if (modelDisabled.value || loadingModels.value) return
   customModel.value = ''
+  if (!force && appResources?.llmModelsLoaded) {
+    models.value = appResources.llmModels
+    if (appResources.llmConfig?.model && !savingModel.value) {
+      model.value = appResources.llmConfig.model
+    }
+    return
+  }
   loadingModels.value = true
   try {
-    const [, list] = await Promise.allSettled([readModel(), getLLMModels()])
-    if (unmounted) return
-    models.value = list.status === 'fulfilled' && list.value.ok
-      ? list.value.models.filter(name => name.length > 0 && name.length <= 120) : []
+    if (appResources) {
+      const [, list] = await Promise.allSettled([
+        readModel(force),
+        appResources.loadLLMModels({ force, silent: true }),
+      ])
+      if (unmounted) return
+      models.value = list.status === 'fulfilled' ? list.value : []
+    } else {
+      const [, list] = await Promise.allSettled([readModel(), getLLMModels()])
+      if (unmounted) return
+      models.value = list.status === 'fulfilled' && list.value.ok
+        ? list.value.models.filter(name => name.length > 0 && name.length <= 120) : []
+    }
   } finally {
     if (!unmounted) loadingModels.value = false
   }
@@ -497,7 +653,7 @@ async function selectModel(value: string) {
   const name = value.trim()
   if (modelDisabled.value || !name) return
   if (name === model.value) {
-    modelMenu.value?.hidePopover()
+    modelMenu.value?.hidePopover?.()
     trigger.value?.focus()
     return
   }
@@ -505,9 +661,10 @@ async function selectModel(value: string) {
   savingModel.value = true
   error.value = ''
   pendingModel = selectLLMModel(name).then(config => {
+    appResources?.patchLLMModel(config.model)
     if (!unmounted) {
       model.value = config.model
-      modelMenu.value?.hidePopover()
+      modelMenu.value?.hidePopover?.()
     }
     return true
   }).catch(failure => {
@@ -531,6 +688,7 @@ async function observeAssistantRun(
     triggeringUserMessage: TaskChatMessage | null
     baseTurns: TaskChatMessage[]
     isReconnect: boolean
+    alreadyCompressedOnSend?: boolean
   },
 ) {
   if (unmounted) return
@@ -542,6 +700,7 @@ async function observeAssistantRun(
   sending.value = true
   statusPhase.value = statusPhase.value ?? 'thinking'
   liveBlocks.value = []
+  liveMemoryRefs.value = []
   partial.value = ''
   error.value = ''
   startDotAnimation()
@@ -551,12 +710,40 @@ async function observeAssistantRun(
   let boundHistoryId = options.initialHistoryId
   let baseTurns = options.baseTurns.slice()
   let didFork = false
+  let didCompress = Boolean(options.alreadyCompressedOnSend)
+  let compressToastShown = Boolean(options.alreadyCompressedOnSend)
+  let triggeringUserMessage: TaskChatMessage | null = options.triggeringUserMessage
+
+  function notifyCompressed(detail?: string) {
+    if (compressToastShown) return
+    compressToastShown = true
+    resolveToastStore()?.push(
+      'info',
+      '已压缩当前对话记录',
+      detail || `上下文对话已达 ${CONTEXT_TRIGGER_ROUNDS} 轮，已清空旧缓存并仅保留上一轮对话。`,
+    )
+  }
+
+  function keepLatestPriorRound(source: TaskChatMessage[]): TaskChatMessage[] {
+    const cleaned = triggeringUserMessage
+      ? stripTrailingDuplicateUser(source, triggeringUserMessage.content)
+      : source.slice()
+    const priorRounds = splitConversationRounds(cleaned)
+    return priorRounds.slice(-CONTEXT_KEEP_PRIOR_ROUNDS).flat()
+  }
 
   try {
     const doneFrame = await followAssistantRun(runId, controller.signal, frame => {
       if (controller.signal.aborted || unmounted) return
+      if (frame.type === 'user_message' && typeof frame.text === 'string' && frame.text.trim()) {
+        triggeringUserMessage = { role: 'user', content: frame.text }
+        baseTurns = stripTrailingDuplicateUser(baseTurns, frame.text)
+        turns.value = appendUserMessageIfMissing(turns.value, frame.text)
+        return
+      }
       if (frame.type === 'status') {
         statusPhase.value = frame.phase
+        statusMessage.value = typeof frame.message === 'string' ? frame.message : ''
         if (!partial.value && dotTimer === undefined) startDotAnimation()
         return
       }
@@ -571,7 +758,10 @@ async function observeAssistantRun(
         if (forked) {
           didFork = true
           baseTurns = []
-          turns.value = options.triggeringUserMessage ? [options.triggeringUserMessage] : []
+          turns.value = triggeringUserMessage ? [triggeringUserMessage] : []
+        }
+        if (boundHistoryId && turns.value.length > 0) {
+          persistConversation(chatTranscriptKey(props.scope, boundHistoryId), turns.value)
         }
         const boundPayload: AssistantRunBoundPayload = {
           scope: frame.scope,
@@ -585,11 +775,51 @@ async function observeAssistantRun(
         emit('run-bound', boundPayload)
         return
       }
+      if (frame.type === 'endpoint_progress' && typeof frame.endpoint_key === 'string') {
+        const { type: _omit, ...progress } = frame
+        emit('endpoint-progress', progress)
+        return
+      }
+      if (frame.type === 'workbench_case_result') {
+        const { type: _omit, ...caseFrame } = frame
+        emit('workbench-case-result', caseFrame)
+        return
+      }
+      if (frame.type === 'context_compressed') {
+        didCompress = true
+        const detail =
+          typeof frame.archived_rounds === 'number' && frame.archived_rounds > 0
+            ? `上下文对话已达 ${CONTEXT_TRIGGER_ROUNDS} 轮，已清空 ${frame.archived_rounds} 轮旧缓存并仅保留上一轮对话。`
+            : undefined
+        notifyCompressed(detail)
+        // 立刻同步前端显示：仅保留发送新消息的前 1 轮对话 + 当前发送中的用户消息
+        if (!options.alreadyCompressedOnSend) {
+          baseTurns = keepLatestPriorRound(baseTurns)
+          turns.value = triggeringUserMessage
+            ? [...baseTurns, triggeringUserMessage]
+            : baseTurns.slice()
+          if (boundHistoryId) {
+            persistConversation(chatTranscriptKey(props.scope, boundHistoryId), turns.value)
+          }
+        }
+        return
+      }
       if (frame.type === 'case_link') {
         const block = normalizeCaseLinkBlock(frame.block)
         if (block) {
           liveBlocks.value = dedupeCaseLinkBlocks([...liveBlocks.value, block])
         }
+        return
+      }
+      if (frame.type === 'memory_ref') {
+        const refBlock = normalizeMemoryRefBlock(frame.block)
+        if (refBlock) {
+          liveMemoryRefs.value = dedupeMemoryRefBlocks([...liveMemoryRefs.value, refBlock])
+        }
+        return
+      }
+      if (frame.type === 'form_patch' && frame.patch && typeof frame.patch === 'object') {
+        emit('apply-form-patch', frame.patch)
         return
       }
       if (frame.type === 'text') {
@@ -609,15 +839,44 @@ async function observeAssistantRun(
       ...liveBlocks.value,
       ...normalizeCaseLinkBlocks(doneFrame.blocks),
     ])
+    const mergedMemoryRefs = dedupeMemoryRefBlocks([
+      ...liveMemoryRefs.value,
+      ...normalizeMemoryRefBlocks(doneFrame.blocks),
+    ])
     const assistantTurn: TaskChatMessage = {
       role: 'assistant',
       content: doneFrame.text ?? partial.value,
       ...(mergedBlocks.length ? { blocks: mergedBlocks } : {}),
+      ...(mergedMemoryRefs.length ? { memoryRefs: mergedMemoryRefs } : {}),
       run_id: runId,
     }
 
-    if (options.triggeringUserMessage) {
-      turns.value = [...baseTurns.slice(-38), options.triggeringUserMessage, assistantTurn]
+    const compressedNow = didCompress || Boolean(doneFrame.compressed)
+    if (compressedNow) {
+      notifyCompressed()
+      if (triggeringUserMessage) {
+        const keptPrior = keepLatestPriorRound(baseTurns)
+        turns.value = [...keptPrior, triggeringUserMessage, assistantTurn]
+      } else if (finalHistoryId && typeof getAssistantThread === 'function') {
+        try {
+          const refreshed = await getAssistantThread(options.scope, finalHistoryId, controller.signal)
+          if (!controller.signal.aborted && !unmounted && activeExecutionId === finalHistoryId) {
+            const serverMessages = normalizeServerMessages(refreshed.messages ?? [])
+            turns.value =
+              serverMessages.length > 0 ? serverMessages : [...turns.value.slice(-3), assistantTurn]
+          }
+        } catch {
+          if (!controller.signal.aborted && !unmounted && activeExecutionId === finalHistoryId) {
+            turns.value = [...turns.value.slice(-3), assistantTurn]
+          }
+        }
+      } else {
+        const keptPrior = keepLatestPriorRound(baseTurns)
+        turns.value = [...keptPrior, assistantTurn]
+      }
+    } else if (triggeringUserMessage) {
+      const cleanedBase = stripTrailingDuplicateUser(baseTurns, triggeringUserMessage.content)
+      turns.value = [...cleanedBase.slice(-38), triggeringUserMessage, assistantTurn]
     } else if (finalHistoryId && typeof getAssistantThread === 'function') {
       try {
         const refreshed = await getAssistantThread(options.scope, finalHistoryId, controller.signal)
@@ -632,6 +891,10 @@ async function observeAssistantRun(
       }
     } else {
       turns.value = [...turns.value.slice(-39), assistantTurn]
+    }
+
+    if (finalHistoryId) {
+      persistConversation(chatTranscriptKey(props.scope, finalHistoryId), turns.value)
     }
 
     workbenchRuns?.setActiveAssistantRun(options.scope, null)
@@ -660,8 +923,10 @@ async function observeAssistantRun(
       cancelling.value = false
       stopDotAnimation()
       statusPhase.value = null
+      statusMessage.value = ''
       partial.value = ''
       liveBlocks.value = []
+      liveMemoryRefs.value = []
       sending.value = false
       emit('busy', false)
       // 原子分叉后若父页面尚未回传新 executionId，保持在已绑定的新历史对话上不回滚旧历史。
@@ -768,37 +1033,53 @@ async function send() {
   const question = input.value.trim()
   if (!question || sending.value) return
   const generation = sessionGeneration
-  const hasOutput = turns.value.length > 0 || Boolean(error.value)
-  pinnedToBottom.value = !hasOutput || isAtBottom()
+  // 用户发出新对话后无条件重新锚定并自动弹回最底部，确保立即看到刚发出的消息与 AI 回复
+  pinnedToBottom.value = true
   lastScrollTop = output.value?.scrollTop ?? 0
   const executionId = activeExecutionId
   const taskId = props.taskId === executionId ? props.taskId : undefined
   const previous = turns.value.slice()
   const message: TaskChatMessage = { role: 'user', content: question }
-  turns.value = [...previous.slice(-39), message]
+  // 按对话轮数判断：发送新消息后上下文对话 >= 5 轮即立刻清空旧缓存，仅保留发送新消息的前 1 轮对话
+  const pruned = pruneContextForNewMessage(previous, message)
+  const effectiveBaseTurns = pruned.baseTurns
+  turns.value = pruned.displayTurns
+  if (pruned.compressed) {
+    if (executionId) {
+      persistConversation(chatTranscriptKey(props.scope, executionId), pruned.displayTurns)
+    }
+    resolveToastStore()?.push(
+      'info',
+      '已压缩当前对话记录',
+      `上下文对话已达 ${CONTEXT_TRIGGER_ROUNDS} 轮，已清空 ${pruned.archivedRounds} 轮旧缓存并仅保留上一轮对话。`,
+    )
+  }
   input.value = ''
 
-  const context: TaskChatMessage[] = [message]
-  let size = question.length
-  for (let index = previous.length - 2; index >= 0 && context.length < 13; index -= 2) {
-    const pair = previous.slice(index, index + 2).map(turn => ({
+  const context: TaskChatMessage[] = [
+    ...effectiveBaseTurns.map(turn => ({
       role: turn.role,
       content: turn.content.slice(0, 16000),
-    }))
-    const length = pair.reduce((sum, turn) => sum + turn.content.length, 0)
-    if (size + length > 32000) break
-    size += length
-    context.unshift(...pair)
+    })),
+    { role: message.role, content: message.content.slice(0, 16000) },
+  ]
+  // 仅防极端超长报文越过后端 200k 安全上限（不按短字符数提前截断正常 1~7 轮对话）
+  let totalContextChars = context.reduce((sum, turn) => sum + turn.content.length, 0)
+  while (totalContextChars > 195_000 && context.length > 3) {
+    const removed = context.shift()
+    totalContextChars -= removed?.content.length ?? 0
   }
 
   sending.value = true
   statusPhase.value = 'thinking'
   liveBlocks.value = []
+  liveMemoryRefs.value = []
   startDotAnimation()
   emit('busy', true)
-  modelMenu.value?.hidePopover()
+  modelMenu.value?.hidePopover?.()
   partial.value = ''
   error.value = ''
+  snapToBottom()
 
   if (pendingModel && !(await pendingModel)) {
     if (generation === sessionGeneration) {
@@ -812,7 +1093,14 @@ async function send() {
   if (unmounted || generation !== sessionGeneration) return
 
   if (!hasServerAssistantApi) {
-    await runLegacyChat({ executionId, taskId, previous, message, context, generation })
+    await runLegacyChat({
+      executionId,
+      taskId,
+      previous: effectiveBaseTurns,
+      message,
+      context,
+      generation,
+    })
     return
   }
 
@@ -842,13 +1130,21 @@ async function send() {
       scope,
       initialHistoryId: started.history_id ?? executionId,
       triggeringUserMessage: message,
-      baseTurns: previous,
+      baseTurns: effectiveBaseTurns,
       isReconnect: false,
+      alreadyCompressedOnSend: pruned.compressed,
     })
   } catch (failure) {
     if (unmounted || generation !== sessionGeneration) return
     if (isApiStatus(failure, [404, 405])) {
-      await runLegacyChat({ executionId, taskId, previous, message, context, generation })
+      await runLegacyChat({
+        executionId,
+        taskId,
+        previous: effectiveBaseTurns,
+        message,
+        context,
+        generation,
+      })
       return
     }
     error.value = describeError(failure)
@@ -862,7 +1158,7 @@ async function send() {
   }
 }
 
-watch([turns, partial, liveBlocks, sending, statusPhase, error], scrollToBottom, { flush: 'post' })
+watch([turns, partial, liveBlocks, sending, statusPhase, error], () => scrollToBottom(), { flush: 'post' })
 
 /** Send on plain Enter while preserving Shift+Enter newlines and IME composition. */
 function onInputKeydown(event: KeyboardEvent) {
@@ -870,20 +1166,89 @@ function onInputKeydown(event: KeyboardEvent) {
   event.preventDefault()
   void send()
 }
+/** 点击快捷选项时将对应提示词写入输入框并聚焦，供用户完善后手动发送（绝不自动提交）。 */
+function fillPrompt(promptText: string): void {
+  const cleaned = promptText.trim()
+  if (!cleaned) return
+  input.value = cleaned
+  requestAnimationFrame(() => {
+    const el = textareaEl.value
+    if (!el) return
+    el.focus()
+    const end = el.value.length
+    el.setSelectionRange?.(end, end)
+  })
+}
+
+/** 点击快捷选项：支持直接触发（如工作台两步测试按钮）或写入输入框供用户补充后再发送。 */
+function handleQuickPromptClick(item: ChatQuickPrompt): void {
+  if (item.disabled || sending.value) return
+  if (item.autoSend) {
+    const base = item.prompt.trim()
+    if (!base) return
+    const userDraft = input.value.trim()
+    let combined = base
+    if (userDraft && userDraft !== base) {
+      combined = /补充要求[：:]$/.test(base) ? `${base}${userDraft}` : `${base}\n补充要求：${userDraft}`
+    } else if (/补充要求[：:]$/.test(base)) {
+      combined = base.replace(/\s*补充要求[：:]$/, '').trim()
+    }
+    askPrompt(combined)
+    return
+  }
+  fillPrompt(item.prompt)
+}
+
+/** 供宿主工作台一键带入节点级证据并自动发起提问（如「让 Agent 解释」）。 */
+function askPrompt(question: string): void {
+  const cleaned = question.trim()
+  if (!cleaned) return
+  if (sending.value) {
+    input.value = cleaned
+    return
+  }
+  input.value = cleaned
+  void send()
+}
+
+function emitRememberTurn(turn: TaskChatMessage, index: number): void {
+  let previousUserTurn: TaskChatMessage | null = null
+  for (let i = index - 1; i >= 0; i--) {
+    if (turns.value[i]?.role === 'user') {
+      previousUserTurn = turns.value[i]
+      break
+    }
+  }
+  emit('remember-turn', { turn, index, previousUserTurn })
+}
+
+defineExpose({ askPrompt, fillPrompt })
 </script>
 
 <template>
-  <section class="task-chat" aria-labelledby="task-ai-heading">
-    <header class="ai-heading">
-      <h2 id="task-ai-heading">
-        <AssistantAvatar :size="30" :state="avatarState" />
-        <span>{{ COPY.assistant.heading }}</span>
-      </h2>
-    </header>
+  <section
+    class="task-chat"
+    :class="{ 'is-empty': !displayTurns.length && !sending && !error }"
+    aria-labelledby="task-ai-heading"
+  >
+    <div class="ai-top-bar">
+      <header class="ai-heading">
+        <h2 id="task-ai-heading">
+          <AssistantAvatar :size="30" :state="avatarState" />
+          <span>{{ COPY.assistant.heading }}</span>
+        </h2>
+      </header>
+      <slot name="context-banner" />
+    </div>
     <div ref="output" class="ai-output scroll-y" role="region" aria-label="AI 对话输出" tabindex="0" @scroll="onOutputScroll">
       <div class="chat-transcript">
-        <article v-for="({ turn, multiRound }, index) in displayTurns" :key="turn.id || index" class="chat-turn">
-          <strong>{{ turn.role === 'user' ? '你' : COPY.assistant.replyName }}</strong>
+        <article
+          v-for="({ turn, multiRound }, index) in displayTurns"
+          :key="turn.id || index"
+          class="chat-turn"
+          :data-role="turn.role"
+          :aria-label="turn.role === 'user' ? '我的提问' : 'AI 回复'"
+        >
           <AiMarkdown v-if="turn.role === 'assistant'" :text="turn.content" />
           <p v-else>{{ turn.content }}</p>
           <div v-if="turn.role === 'assistant' && turn.blocks?.length" class="case-link-list" role="list" aria-label="子用例回放链接">
@@ -903,12 +1268,71 @@ function onInputKeydown(event: KeyboardEvent) {
               <span class="case-link-status">{{ block.status }}</span>
             </button>
           </div>
+          <div v-if="turn.role === 'assistant' && turn.memoryRefs?.length" class="memory-ref-list" role="list" aria-label="引用的历史验收发现证据">
+            <button
+              v-for="refBlock in turn.memoryRefs"
+              :key="`${refBlock.memory_id}:${refBlock.run_id}`"
+              type="button"
+              class="memory-ref-chip"
+              :class="{ 'is-historical': refBlock.is_historical_observation }"
+              data-testid="memory-ref-chip"
+              :data-run-id="refBlock.run_id"
+              :data-memory-id="refBlock.memory_id"
+              :title="refBlock.scope_note || `${COPY.projectMemory.viewSourceEvidence}：${refBlock.label}`"
+              @click="emit('select-memory-ref', refBlock)"
+            >
+              <ExternalLink :size="11" aria-hidden="true" />
+              <span v-if="refBlock.prompt_tag" class="memory-ref-tag mono">[{{ refBlock.prompt_tag }}]</span>
+              <span class="memory-ref-label truncate">{{ refBlock.label }}</span>
+              <span v-if="refBlock.catalog_version != null" class="memory-ref-meta mono">v{{ refBlock.catalog_version }}</span>
+              <span v-if="refBlock.is_historical_observation" class="memory-ref-badge">{{ COPY.projectMemory.historicalBadge }}</span>
+            </button>
+          </div>
+          <div
+            v-if="(turn.role === 'assistant' || allowRemember) && turn.content.trim()"
+            class="turn-actions"
+            :class="{ 'is-assistant': turn.role === 'assistant' }"
+          >
+            <button
+              v-if="turn.role === 'assistant'"
+              type="button"
+              class="turn-copy-btn"
+              :class="{ 'is-copied': copiedTurnKey === (turn.id || `idx:${index}`) }"
+              data-testid="btn-copy-turn"
+              :aria-label="copiedTurnKey === (turn.id || `idx:${index}`) ? '已复制该条回复' : '复制该条回复'"
+              :title="copiedTurnKey === (turn.id || `idx:${index}`) ? '已复制' : '复制该条消息'"
+              @click="copyAssistantTurn(turn, index)"
+            >
+              <Check v-if="copiedTurnKey === (turn.id || `idx:${index}`)" :size="11" aria-hidden="true" />
+              <Copy v-else :size="11" aria-hidden="true" />
+              <span>{{ copiedTurnKey === (turn.id || `idx:${index}`) ? '已复制' : '复制' }}</span>
+            </button>
+            <button
+              v-if="allowRemember"
+              type="button"
+              class="turn-remember-btn"
+              data-testid="btn-remember-turn"
+              :title="COPY.projectMemory.rememberTurn"
+              @click="emitRememberTurn(turn, index)"
+            >
+              <BookmarkPlus :size="12" aria-hidden="true" />
+              <span>{{ COPY.projectMemory.rememberTurn }}</span>
+            </button>
+          </div>
         </article>
-        <article v-if="sending" class="chat-turn" role="status">
-          <strong>{{ COPY.assistant.replyName }}</strong>
+        <article
+          v-if="sending"
+          class="chat-turn"
+          data-role="assistant"
+          role="status"
+          aria-label="AI 正在回复"
+        >
           <AiMarkdown v-if="partial" :text="partial" />
           <p v-else class="chat-status-line" :data-phase="statusPhase || 'thinking'">
-            <span class="chat-status-dot" aria-hidden="true" />
+            <LazyStatusSvg
+              :variant="statusPhase === 'testing' ? 'testing' : 'thinking'"
+              :size="15"
+            />
             <span class="chat-status-label">{{ statusLabel }}</span><span class="chat-status-dots" aria-hidden="true">{{ statusDots }}</span>
           </p>
           <div v-if="liveBlocks.length" class="case-link-list" role="list" aria-label="实时子用例回放链接">
@@ -928,49 +1352,101 @@ function onInputKeydown(event: KeyboardEvent) {
               <span class="case-link-status">{{ block.status }}</span>
             </button>
           </div>
+          <div v-if="liveMemoryRefs.length" class="memory-ref-list" role="list" aria-label="实时引用的历史发现证据">
+            <button
+              v-for="refBlock in liveMemoryRefs"
+              :key="`${refBlock.memory_id}:${refBlock.run_id}`"
+              type="button"
+              class="memory-ref-chip"
+              :class="{ 'is-historical': refBlock.is_historical_observation }"
+              data-testid="memory-ref-chip"
+              @click="emit('select-memory-ref', refBlock)"
+            >
+              <ExternalLink :size="11" aria-hidden="true" />
+              <span v-if="refBlock.prompt_tag" class="memory-ref-tag mono">[{{ refBlock.prompt_tag }}]</span>
+              <span class="memory-ref-label truncate">{{ refBlock.label }}</span>
+            </button>
+          </div>
         </article>
         <p v-if="error" class="chat-error" role="alert">{{ error }}</p>
       </div>
     </div>
-    <form class="composer" aria-label="AI 对话" @submit.prevent="send">
-      <textarea v-model="input" class="textarea" rows="1" maxlength="4000" :placeholder="COPY.assistant.inputPlaceholder" :aria-label="COPY.assistant.inputPlaceholder" @keydown="onInputKeydown" />
-      <div class="chat-actions">
-        <button ref="trigger" class="btn btn-ghost btn-sm model-choice" type="button" :popovertarget="menuId"
-          :aria-label="`对话模型：${model || '默认模型'}`" :disabled="modelDisabled" @click="loadModels">
-          <span class="truncate">{{ model || '默认模型' }}</span><ChevronDown :size="13" aria-hidden="true" />
-        </button>
-        <div :id="menuId" ref="modelMenu" class="model-menu" popover="auto" role="group" aria-label="切换对话模型">
-          <button v-for="item in modelOptions" :key="item" class="model-option" type="button" :aria-pressed="model === item"
-            :disabled="modelDisabled" :title="item" @click="selectModel(item)">
-            <span class="truncate">{{ item }}</span><Check v-if="model === item" :size="14" aria-hidden="true" />
-          </button>
-          <p v-if="loadingModels" class="hint model-loading" role="status">正在加载模型…</p>
-          <div class="custom-model">
-            <input v-model.trim="customModel" class="input" maxlength="120" aria-label="模型名称" placeholder="模型名称"
-              :disabled="modelDisabled" @keydown.enter.prevent="selectModel(customModel)" />
-            <button class="btn btn-sm btn-icon" type="button" aria-label="应用模型" title="应用模型"
-              :disabled="modelDisabled || !customModel" @click="selectModel(customModel)"><Check :size="14" aria-hidden="true" /></button>
-          </div>
-        </div>
+    <div class="composer-dock">
+      <div
+        v-if="quickPrompts && quickPrompts.length > 0"
+        class="quick-prompts-bar"
+        role="group"
+        aria-label="快捷提问选项"
+        data-testid="quick-prompts-bar"
+      >
         <button
-          v-if="sending && currentRunId"
-          class="btn btn-ghost btn-icon chat-cancel"
+          v-for="item in quickPrompts"
+          :key="item.id"
           type="button"
-          aria-label="停止"
-          title="停止当前 AI 运行"
-          :disabled="cancelling"
-          @click="cancelRun"
-        ><Square :size="13" aria-hidden="true" /></button>
-        <button
-          v-else
-          class="btn btn-primary btn-icon chat-send"
-          type="submit"
-          aria-label="发送"
-          title="发送"
-          :disabled="sending || !input.trim()"
-        ><ArrowUp :size="17" aria-hidden="true" /></button>
+          class="quick-prompt-chip"
+          :class="{ 'is-primary': item.primary }"
+          :disabled="sending || Boolean(item.disabled)"
+          :data-prompt-id="item.id"
+          data-testid="quick-prompt-chip"
+          :title="item.title || item.prompt"
+          @click="handleQuickPromptClick(item)"
+        >
+          {{ item.label }}
+        </button>
       </div>
-    </form>
+      <form class="composer" aria-label="AI 对话" @submit.prevent="send">
+        <textarea
+          ref="textareaEl"
+          v-model="input"
+          class="textarea"
+          rows="1"
+          maxlength="4000"
+          :placeholder="COPY.assistant.inputPlaceholder"
+          :aria-label="COPY.assistant.inputPlaceholder"
+          data-testid="chat-input"
+          @keydown="onInputKeydown"
+        />
+        <div class="chat-actions">
+          <button ref="trigger" class="btn btn-ghost btn-sm model-choice" type="button" :popovertarget="menuId"
+            :aria-label="`对话模型：${model || '默认模型'}`" :disabled="modelDisabled" @click="loadModels(false)">
+            <span class="truncate">{{ model || '默认模型' }}</span><ChevronDown :size="13" aria-hidden="true" />
+          </button>
+          <div :id="menuId" ref="modelMenu" class="model-menu" popover="auto" role="group" aria-label="切换对话模型">
+            <button v-for="item in modelOptions" :key="item" class="model-option" type="button" :aria-pressed="model === item"
+              :disabled="modelDisabled" :title="item" @click="selectModel(item)">
+              <span class="truncate">{{ item }}</span><Check v-if="model === item" :size="14" aria-hidden="true" />
+            </button>
+            <p v-if="loadingModels" class="hint model-loading" role="status">正在加载模型…</p>
+            <div class="custom-model">
+              <input v-model.trim="customModel" class="input" maxlength="120" aria-label="模型名称" placeholder="模型名称"
+                :disabled="modelDisabled" @keydown.enter.prevent="selectModel(customModel)" />
+              <button class="btn btn-sm btn-icon" type="button" aria-label="刷新模型列表" title="重新拉取模型列表"
+                :disabled="modelDisabled || loadingModels" @click="loadModels(true)"><RefreshCw :size="13" :class="{ spinning: loadingModels }" aria-hidden="true" /></button>
+              <button class="btn btn-sm btn-icon" type="button" aria-label="应用模型" title="应用模型"
+                :disabled="modelDisabled || !customModel" @click="selectModel(customModel)"><Check :size="14" aria-hidden="true" /></button>
+            </div>
+          </div>
+          <button
+            v-if="sending && currentRunId"
+            class="btn btn-ghost btn-icon chat-cancel"
+            type="button"
+            aria-label="停止"
+            title="停止当前 AI 运行"
+            :disabled="cancelling"
+            @click="cancelRun"
+          ><Square :size="13" aria-hidden="true" /></button>
+          <button
+            v-else
+            class="btn btn-primary btn-icon chat-send"
+            type="submit"
+            aria-label="发送"
+            title="发送"
+            data-testid="chat-send-btn"
+            :disabled="sending || !input.trim()"
+          ><ArrowUp :size="17" aria-hidden="true" /></button>
+        </div>
+      </form>
+    </div>
   </section>
 </template>
 
@@ -978,19 +1454,38 @@ function onInputKeydown(event: KeyboardEvent) {
 .task-chat {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
+  flex: 1;
   height: 100%;
   min-width: 0;
+  min-height: 0;
   padding: 9px 18px 10px;
   background: var(--bg-surface);
   container-type: size;
 }
+.task-chat.is-empty .ai-output {
+  padding: 0;
+  overflow: hidden;
+}
+.ai-top-bar { display: flex; flex-direction: column; min-width: 0; }
 .ai-heading { display: flex; align-items: center; gap: 8px; min-height: 32px; }
 .ai-heading h2 { display: inline-flex; align-items: center; gap: 8px; font-size: 15px; margin: 0; }
 .ai-output { min-width: 0; padding: 6px clamp(12px, 5cqw, 48px) 10px; overscroll-behavior: contain; scrollbar-gutter: stable both-edges; }
 .ai-output:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
-.chat-transcript { width: min(100%, 850px); margin-inline: auto; }
-.chat-turn { padding: 6px 0; border-bottom: 1px solid var(--border-subtle); }
-.chat-turn > p { margin: 3px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.chat-transcript { width: min(100%, 850px); margin-inline: auto; display: flex; flex-direction: column; gap: 8px; }
+.chat-turn {
+  padding: 9px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px 7px 12px 8px / 8px 12px 7px 11px;
+}
+.chat-turn[data-role='user'] {
+  background: color-mix(in srgb, var(--accent) 6%, var(--bg-canvas));
+  border-color: color-mix(in srgb, var(--accent) 20%, var(--border-subtle));
+}
+.chat-turn[data-role='assistant'] {
+  background: color-mix(in srgb, var(--text-primary) 3%, var(--bg-canvas));
+  border-color: var(--border-subtle);
+}
+.chat-turn > p { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .case-link-list {
   display: flex;
   flex-wrap: wrap;
@@ -1017,9 +1512,9 @@ function onInputKeydown(event: KeyboardEvent) {
   border-color: var(--border-strong);
 }
 .case-link-chip[aria-current='true'] {
-  border-color: var(--accent);
+  border-color: var(--ink-blue);
   background: var(--accent-soft);
-  box-shadow: 0 0 0 1px var(--accent-border);
+  box-shadow: none;
 }
 .case-link-chip[data-tone='success'] {
   border-color: var(--success-border);
@@ -1060,6 +1555,109 @@ function onInputKeydown(event: KeyboardEvent) {
 .case-link-chip[data-tone='danger'] .case-link-status { color: var(--danger); }
 .case-link-chip[data-tone='warning'] .case-link-status { color: var(--warning); }
 .case-link-chip[data-tone='info'] .case-link-status { color: var(--info); }
+.memory-ref-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+.memory-ref-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-height: 25px;
+  padding: 2px 9px;
+  border: 1.2px solid var(--info-border);
+  border-radius: 999px;
+  background: var(--info-soft);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+.memory-ref-chip:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+.memory-ref-chip.is-historical {
+  border-color: var(--warning-border);
+  background: var(--warning-soft);
+}
+.memory-ref-tag,
+.memory-ref-meta {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+}
+.memory-ref-label {
+  min-width: 0;
+  max-width: 240px;
+}
+.memory-ref-badge {
+  font-size: 10px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  color: var(--warning);
+  font-weight: 600;
+}
+.turn-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 6px;
+  opacity: 0.72;
+  transition: opacity var(--motion-fast, 140ms) ease;
+}
+.turn-actions.is-assistant {
+  justify-content: flex-start;
+}
+.chat-turn:hover .turn-actions,
+.chat-turn:focus-within .turn-actions {
+  opacity: 1;
+}
+.turn-copy-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 21px;
+  padding: 0 7px;
+  border: 1px solid transparent;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  line-height: 1;
+  cursor: pointer;
+  transition: color var(--motion-fast, 140ms) ease, background var(--motion-fast, 140ms) ease, border-color var(--motion-fast, 140ms) ease;
+}
+.turn-copy-btn:hover {
+  border-color: var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+.turn-copy-btn.is-copied {
+  border-color: var(--success-border);
+  background: var(--success-soft);
+  color: var(--success);
+}
+.turn-remember-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+.turn-remember-btn:hover {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
 .chat-status-line {
   display: inline-flex;
   align-items: center;
@@ -1074,40 +1672,69 @@ function onInputKeydown(event: KeyboardEvent) {
 .chat-status-line[data-phase='cooling_down'] {
   color: var(--warning);
 }
-.chat-status-dot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: currentColor;
-  animation: status-pulse 1.1s ease-in-out infinite;
-}
 .chat-status-dots {
   display: inline-block;
   min-width: 1.5em;
   text-align: left;
   font-family: var(--font-mono);
 }
-@keyframes status-pulse {
-  0%, 100% { transform: scale(0.8); opacity: 0.45; }
-  50% { transform: scale(1.2); opacity: 1; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .chat-status-dot {
-    animation-duration: 1.1s !important;
-    animation-iteration-count: infinite !important;
-  }
-}
 .chat-error { color: var(--danger); }
-.composer {
+.composer-dock {
   justify-self: center;
+  align-self: end;
   width: min(100%, 850px);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
   margin-top: 6px;
-  padding: 4px 7px 6px;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-xl);
-  background: var(--bg-subtle);
 }
-.composer:focus-within { border-color: var(--accent-border); }
+.quick-prompts-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.quick-prompt-chip {
+  border: 1.3px solid var(--ink-stroke);
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 3px 10px;
+  cursor: pointer;
+  line-height: 1.35;
+  transition: border-color var(--motion-fast, 140ms) ease, background var(--motion-fast, 140ms) ease, color var(--motion-fast, 140ms) ease;
+}
+.quick-prompt-chip:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+.quick-prompt-chip.is-primary {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.quick-prompt-chip.is-primary:hover:not(:disabled) {
+  background: var(--action-fill);
+  border-color: var(--ink-stroke);
+  color: var(--text-on-accent);
+}
+.quick-prompt-chip:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+.composer {
+  width: 100%;
+  padding: 4px 7px 6px;
+  border-style: solid;
+  border-width: var(--ink-border-thin);
+  border-color: var(--ink-stroke);
+  border-radius: var(--radius-ink-lg);
+  background: var(--bg-surface);
+}
+.composer:focus-within { border-color: var(--ink-blue); }
 .composer textarea {
   display: block;
   min-height: 28px;
@@ -1145,11 +1772,13 @@ function onInputKeydown(event: KeyboardEvent) {
   margin: 0 0 6px;
   padding: 4px;
   overflow: auto;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-md);
+  border-style: solid;
+  border-width: var(--ink-border-width);
+  border-color: var(--ink-stroke);
+  border-radius: var(--radius-ink-md);
   background: var(--bg-surface);
   color: var(--text-primary);
-  box-shadow: var(--shadow-md);
+  box-shadow: none;
 }
 .model-option { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; min-height: 30px; padding: 4px 8px; border: 0; border-radius: var(--radius-sm); background: transparent; color: inherit; text-align: left; }
 .model-option:hover:not(:disabled) { background: var(--bg-hover); }

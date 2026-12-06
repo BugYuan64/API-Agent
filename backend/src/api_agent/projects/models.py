@@ -2,10 +2,19 @@
 
 from datetime import datetime
 
-from sqlalchemy import JSON, ForeignKey, Integer, String, UniqueConstraint, func
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Integer,
+    String,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.orm import Mapped, mapped_column
 
-from api_agent.infrastructure.orm import Base, CreatedAtMixin, IdMixin
+from api_agent.infrastructure.orm import Base, CreatedAtMixin, IdMixin, utc_now
 
 
 class Project(IdMixin, CreatedAtMixin, Base):
@@ -66,3 +75,39 @@ class EnvironmentVersion(IdMixin, CreatedAtMixin, Base):
     created_at: Mapped[datetime] = mapped_column(nullable=False, server_default=func.now())
 
     __table_args__ = (UniqueConstraint("environment_id", "version"),)
+
+
+class ProjectConfig(IdMixin, CreatedAtMixin, Base):
+    """项目级持久化配置（与全局 Agent 记忆严格分离）。
+
+    保存当前项目的：
+    - ``allow_writes``：是否允许执行 POST/PUT/PATCH/DELETE 写操作；
+    - ``test_account_json``：项目级测试账号与登录接口配置（响应层永不回传明文密码）；
+    - ``runtime_auth_json``：通过登录接口动态获取的运行态 JWT/Token 元数据（响应层脱敏）；
+    - ``workbench_selection_json``：工作台各目标 URL 下的接口勾选状态缓存。
+    """
+
+    __tablename__ = "project_configs"
+
+    project_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("projects.id", ondelete="CASCADE"),
+        nullable=False,
+        unique=True,
+        index=True,
+    )
+    allow_writes: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="0"
+    )
+    test_account_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    runtime_auth_json: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    workbench_selection_json: Mapped[dict] = mapped_column(
+        JSON, nullable=False, default=dict, server_default="{}"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=utc_now,
+        onupdate=utc_now,
+        server_default=func.now(),
+        nullable=False,
+    )

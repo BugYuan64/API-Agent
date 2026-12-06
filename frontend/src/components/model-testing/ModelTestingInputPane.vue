@@ -15,6 +15,7 @@ import {
 import TestSettingsFields from '@/components/TestSettingsFields.vue'
 import UrlInput from '@/components/UrlInput.vue'
 import type { LLMConfig, ModelProtocol, ProbeCheckName } from '@/api/types'
+import { COPY } from '@/lib/copy'
 import {
   CHECK_OPTIONS,
   PROTOCOL_OPTIONS,
@@ -56,6 +57,7 @@ const emit = defineEmits<{
   'toggle-check': [key: ProbeCheckName, checked: boolean]
   'fill-system-settings': []
   'toggle-use-saved-key': []
+  'apply-sample': [preset: 'crm_rag_llm' | 'crm_full_probe']
   'request-clear-all': []
   discover: []
   'run-probe': [ids: string[]]
@@ -69,7 +71,7 @@ const emit = defineEmits<{
       <div class="title-wrap">
         <div class="title-icon"><Cpu :size="18" /></div>
         <div class="title-copy">
-          <h1>大模型测试</h1>
+          <h1>{{ COPY.navigation.modelTesting }}</h1>
           <p class="subtitle">拉取模型清单并探测可用性、工具调用与多模态支持</p>
         </div>
       </div>
@@ -112,6 +114,30 @@ const emit = defineEmits<{
       >
         <KeyRound :size="13" />
         <span class="system-btn-label">{{ reuseSavedKeyActive ? '已复用系统同源密钥' : '复用系统同源密钥' }}</span>
+      </button>
+    </div>
+
+    <div class="mt-samples" role="group" aria-label="CRM 模型探测快捷示例">
+      <span class="mt-samples-lbl">示例</span>
+      <button
+        type="button"
+        class="mt-sample-chip"
+        data-testid="btn-mt-sample-crm-rag"
+        :disabled="isReadOnlyReplay"
+        title="填入 CRM RAG 所用大模型兼容服务（复用系统配置地址与密钥）及核心探测项"
+        @click="emit('apply-sample', 'crm_rag_llm')"
+      >
+        CRM RAG 模型探测
+      </button>
+      <button
+        type="button"
+        class="mt-sample-chip"
+        data-testid="btn-mt-sample-crm-full"
+        :disabled="isReadOnlyReplay"
+        title="填入 CRM 联调全维能力探测（含流式 SSE、工具调用与结构化输出）"
+        @click="emit('apply-sample', 'crm_full_probe')"
+      >
+        全维能力预设
       </button>
     </div>
 
@@ -172,8 +198,16 @@ const emit = defineEmits<{
         </select>
       </label>
 
-      <div class="check-section" role="group" aria-label="模型能力探测项">
-        <span class="field-label">探测项</span>
+      <details
+        class="fold-panel check-panel"
+        data-testid="probe-checks-panel"
+        role="group"
+        aria-label="模型能力探测项"
+      >
+        <summary class="fold-summary">
+          <span>探测项</span>
+          <span class="fold-meta mono">{{ enabledChecksCount }}/{{ CHECK_OPTIONS.length }}</span>
+        </summary>
         <div class="check-grid">
           <label
             v-for="item in CHECK_OPTIONS"
@@ -191,9 +225,9 @@ const emit = defineEmits<{
             <span>{{ item.label }}</span>
           </label>
         </div>
-      </div>
+      </details>
 
-      <details class="settings-panel">
+      <details class="fold-panel settings-panel">
         <summary>设置</summary>
         <div class="settings-body">
           <TestSettingsFields group="model_testing" :disabled="isReadOnlyReplay" />
@@ -260,25 +294,25 @@ const emit = defineEmits<{
 .input-pane {
   height: 100%;
   min-height: 0;
-  padding: 16px 16px 24px;
+  padding: 14px 14px 20px;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 11px;
   background: var(--bg-surface);
   box-sizing: border-box;
 }
 
 .pane-head {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
 }
 
 .title-wrap {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
+  align-items: center;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -287,11 +321,10 @@ const emit = defineEmits<{
 }
 
 .title-icon {
-  width: 32px;
-  height: 32px;
-  border-radius: var(--radius-md);
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
   background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
   color: var(--accent);
   display: grid;
   place-items: center;
@@ -300,15 +333,15 @@ const emit = defineEmits<{
 
 .title-wrap h1 {
   margin: 0;
-  font-size: 15px;
+  font-size: 14px;
   font-weight: 650;
 }
 
 .subtitle {
-  margin: 2px 0 0;
-  font-size: 11.5px;
+  margin: 1px 0 0;
+  font-size: 11px;
   color: var(--text-tertiary);
-  line-height: 1.45;
+  line-height: 1.35;
 }
 
 .clear-btn {
@@ -362,6 +395,35 @@ const emit = defineEmits<{
   gap: 12px;
 }
 
+.mt-samples {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.mt-samples-lbl {
+  font-size: 11px;
+  color: var(--text-tertiary);
+}
+
+.mt-sample-chip {
+  height: 22px;
+  padding: 0 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.mt-sample-chip:hover:not(:disabled) {
+  border-color: var(--accent-border);
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .key-input-wrap {
   position: relative;
   display: flex;
@@ -379,65 +441,101 @@ const emit = defineEmits<{
   height: 28px;
 }
 
-.check-section {
+.fold-panel {
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-canvas);
+  padding: 7px 10px;
+}
+
+.fold-panel > summary {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
   display: flex;
-  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
   gap: 6px;
 }
 
+.fold-panel > summary::-webkit-details-marker {
+  display: none;
+}
+
+.fold-panel > summary::before {
+  content: '▸';
+  font-size: 10px;
+  color: var(--text-tertiary);
+  flex: none;
+  transition: transform 140ms ease;
+}
+
+.fold-panel[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.fold-summary {
+  flex: 1;
+}
+
+.fold-meta {
+  margin-left: auto;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-tertiary);
+}
+
 .check-grid {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  gap: 5px;
 }
 
 .check-pill {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 6px 9px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
   background: var(--bg-subtle);
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--text-secondary);
   cursor: pointer;
+}
+
+.check-pill:hover {
+  border-color: var(--border-subtle);
+  color: var(--text-primary);
 }
 
 .check-pill-disabled {
-  opacity: 0.65;
+  opacity: 0.6;
   cursor: not-allowed;
 }
 
-.settings-panel {
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
-  background: var(--bg-subtle);
-  padding: 8px 10px;
-}
-
-.settings-panel > summary {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--text-secondary);
-  cursor: pointer;
-  user-select: none;
-}
-
 .settings-body {
-  margin-top: 10px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
 }
 
 .config-actions {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
   margin-top: 2px;
 }
 
 .action-btn {
   width: 100%;
   justify-content: center;
-  height: 34px;
+  height: 32px;
 }
 </style>

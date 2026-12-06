@@ -61,6 +61,17 @@ const taskApiMocks = vi.hoisted(() => ({
   chatWithAssistant: vi.fn(),
 }))
 
+const wbApiMocks = vi.hoisted(() => ({
+  listProjectOverviews: vi.fn(),
+  listProjectTargets: vi.fn(),
+  listAcceptanceRuns: vi.fn(),
+  deleteProject: vi.fn(),
+  deleteAcceptanceRun: vi.fn(),
+  acceptanceReportUrl: (id: string) => `/api/acceptance-runs/${id}/report`,
+}))
+
+vi.mock('@/api/workbench', () => wbApiMocks)
+
 vi.mock('vue-router', () => ({
   useRoute: () => ({ query: {}, meta: {} }),
   useRouter: () => ({ push: vi.fn(async () => {}), replace: vi.fn(async () => {}) }),
@@ -2016,7 +2027,7 @@ describe('workflow regressions', () => {
     expect(sent).toEqual(['第一行'])
   })
 
-  test('assistant output auto-follows only when at bottom or empty before sending, and stops when scrolled up', async () => {
+  test('assistant output snaps to bottom whenever user sends a message, and stops auto-following if scrolled up mid-stream', async () => {
     let reply = deferred<string>()
     let emitChunk: (text: string) => void = () => {}
     taskApiMocks.chatWithAssistant.mockImplementation(
@@ -2072,7 +2083,7 @@ describe('workflow regressions', () => {
     await nextTick()
     expect(outputEl.scrollTop).toBe(620)
 
-    // 4. 发送对话前未显示最后一行时，发送与输出均不自动跟进
+    // 4. 用户此前向上翻看历史时，发送新对话后应自动弹到最底部并持续跟进后续输出
     outputEl.scrollTop = 40
     await wrapper.find('.ai-output').trigger('scroll')
     reply = deferred<string>()
@@ -2080,17 +2091,70 @@ describe('workflow regressions', () => {
     currentScrollHeight = 980
     await wrapper.find('.composer').trigger('submit')
     await nextTick()
-    expect(outputEl.scrollTop).toBe(40)
+    expect(outputEl.scrollTop).toBe(780)
 
     currentScrollHeight = 1120
     emitChunk('新的流式内容')
     await nextTick()
-    expect(outputEl.scrollTop).toBe(40)
+    expect(outputEl.scrollTop).toBe(920)
 
+    currentScrollHeight = 1200
     reply.resolve('第二条回复')
     await flushPromises()
     await nextTick()
-    expect(outputEl.scrollTop).toBe(40)
+    expect(outputEl.scrollTop).toBe(1000)
+  })
+
+  test('refreshing or mounting TaskChat with persisted history automatically snaps output to the bottom', async () => {
+    window.localStorage.setItem(
+      'api-agent.chat.console.exec-reload-1',
+      JSON.stringify([
+        { role: 'user', content: '旧消息 1' },
+        { role: 'assistant', content: '旧回复 1' },
+        { role: 'user', content: '最新消息 2' },
+        { role: 'assistant', content: '最新回复 2' },
+      ]),
+    )
+
+    const wrapper = trackMount(
+      mount(TaskChat, {
+        props: { scope: 'console', executionId: 'exec-reload-1' },
+      }),
+    )
+    const outputEl = wrapper.find('.ai-output').element as HTMLElement
+
+    let currentScrollHeight = 900
+    let currentScrollTop = 0
+    Object.defineProperties(outputEl, {
+      clientHeight: { configurable: true, get: () => 200 },
+      scrollHeight: { configurable: true, get: () => currentScrollHeight },
+      scrollTop: {
+        configurable: true,
+        get: () => currentScrollTop,
+        set: (value: number) => {
+          currentScrollTop = Math.max(0, Math.min(value, Math.max(0, currentScrollHeight - 200)))
+        },
+      },
+    })
+
+    await flushPromises()
+    await nextTick()
+    expect(outputEl.scrollTop).toBe(700)
+
+    // Each assistant turn renders a mini copy button at the bottom; user turns do not
+    const copyButtons = wrapper.findAll('[data-testid="btn-copy-turn"]')
+    expect(copyButtons).toHaveLength(2)
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    })
+    await copyButtons[1].trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith('最新回复 2')
+    expect(copyButtons[1].text()).toContain('已复制')
+    expect(copyButtons[0].text()).toContain('复制')
+    expect(copyButtons[0].text()).not.toContain('已复制')
   })
 
   test('deleting an active WebSocket session stops polling and resets live state', async () => {
@@ -2152,12 +2216,40 @@ describe('workflow regressions', () => {
     apiMocks.listStreams.mockResolvedValue({
       items: [makeStreamHistory({ id: 's1', url: 'ws://127.0.0.1:9100/ws', status: 'closed', event_count: 1, byte_count: 9 })],
     })
-    taskApiMocks.listTasks.mockResolvedValue({
-      items: [{ ...makeTaskRecord('t1', 'completed') }],
+    wbApiMocks.listProjectOverviews.mockResolvedValue({
+      items: [
+        {
+          id: 'p1',
+          name: '工作台测试项目',
+          description: '项目详情描述',
+          created_at: '2026-12-04T10:00:00Z',
+          endpoint_count: 2,
+          pending_endpoints_count: 0,
+          latest_catalog_version: 1,
+          latest_catalog_title: 'API',
+          latest_source_type: 'openapi',
+          latest_imported_at: '2026-12-04T10:00:00Z',
+          environments_count: 1,
+          target_urls_count: 1,
+          unbound_targets_count: 0,
+          cases_count: 2,
+          approved_cases_count: 2,
+          needs_review_cases_count: 0,
+          scenarios_count: 0,
+          acceptance_runs_count: 0,
+          last_acceptance_run_id: null,
+          last_acceptance_verdict: 'passed',
+          last_acceptance_status: 'completed',
+          last_acceptance_at: null,
+        },
+      ],
+      page: { limit: 100, offset: 0, total: 1 },
     })
-    taskApiMocks.readTask.mockResolvedValue({
-      ...makeTaskRecord('t1', 'completed'),
-      summary: '## 结论',
+    wbApiMocks.listProjectTargets.mockResolvedValue([])
+    wbApiMocks.listAcceptanceRuns.mockResolvedValue([])
+    wbApiMocks.deleteProject.mockImplementation(async (id: string) => {
+      deleted.push(['project', id])
+      return null
     })
     apiMocks.clearConsoleHistory.mockImplementation(async () => {
       cleared++
@@ -2207,18 +2299,17 @@ describe('workflow regressions', () => {
     expect(wrapper.find('.stream-event-item').exists()).toBe(false)
     expect(window.localStorage.getItem('api-agent.chat.websocket.c2')).toBeNull()
 
-    await findButton(wrapper, '智能群测').trigger('click')
+    await findButton(wrapper, '项目列表').trigger('click')
     await wrapper.find('.row').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('结论')
+    expect(wrapper.text()).toContain('项目详情描述')
 
-    await wrapper.find('button[aria-label="删除这条任务"]').trigger('click')
+    await wrapper.find('button[aria-label="删除该项目"]').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).not.toContain('结论')
-    expect(window.localStorage.getItem('api-agent.chat.tasks.c3')).toBeNull()
+    expect(wrapper.text()).not.toContain('项目详情描述')
     expect(deleted).toEqual([
       ['stream', 's1'],
-      ['task', 't1'],
+      ['project', 'p1'],
     ])
   })
 
@@ -2238,12 +2329,82 @@ describe('workflow regressions', () => {
         makeStreamHistory({ id: 's3', url: 'ws://127.0.0.1:9100/live', status: 'connecting', stop_reason: null }),
       ],
     })
-    taskApiMocks.listTasks.mockResolvedValue({
+    wbApiMocks.listProjectOverviews.mockResolvedValue({
       items: [
-        { ...makeTaskRecord('t1', 'completed'), title: 'CRM 冒烟', origin: 'http://127.0.0.1:8088' },
-        { ...makeTaskRecord('t2', 'partial'), title: '订单测试', origin: 'http://127.0.0.1:9100' },
-        { ...makeTaskRecord('t3', 'timed_out'), title: '超时回归', origin: 'http://127.0.0.1:9100' },
+        {
+          id: 'p1',
+          name: 'CRM 冒烟项目',
+          description: '8088 服务',
+          created_at: '2026-12-04T10:00:00Z',
+          endpoint_count: 3,
+          pending_endpoints_count: 0,
+          latest_catalog_version: 1,
+          latest_catalog_title: 'CRM',
+          latest_source_type: 'openapi',
+          latest_imported_at: null,
+          environments_count: 1,
+          target_urls_count: 1,
+          unbound_targets_count: 0,
+          cases_count: 3,
+          approved_cases_count: 3,
+          needs_review_cases_count: 0,
+          scenarios_count: 0,
+          acceptance_runs_count: 1,
+          last_acceptance_run_id: null,
+          last_acceptance_verdict: 'passed',
+          last_acceptance_status: 'completed',
+          last_acceptance_at: null,
+        },
+        {
+          id: 'p2',
+          name: '订单测试 9100',
+          description: '9100 节点',
+          created_at: '2026-12-04T10:00:00Z',
+          endpoint_count: 2,
+          pending_endpoints_count: 0,
+          latest_catalog_version: 1,
+          latest_catalog_title: 'Orders',
+          latest_source_type: 'openapi',
+          latest_imported_at: null,
+          environments_count: 1,
+          target_urls_count: 2,
+          unbound_targets_count: 0,
+          cases_count: 2,
+          approved_cases_count: 2,
+          needs_review_cases_count: 0,
+          scenarios_count: 0,
+          acceptance_runs_count: 1,
+          last_acceptance_run_id: null,
+          last_acceptance_verdict: 'failed',
+          last_acceptance_status: 'completed',
+          last_acceptance_at: null,
+        },
+        {
+          id: 'p3',
+          name: '空白回归 9100',
+          description: '未测试',
+          created_at: '2026-12-04T10:00:00Z',
+          endpoint_count: 0,
+          pending_endpoints_count: 0,
+          latest_catalog_version: null,
+          latest_catalog_title: '',
+          latest_source_type: null,
+          latest_imported_at: null,
+          environments_count: 0,
+          target_urls_count: 0,
+          unbound_targets_count: 0,
+          cases_count: 0,
+          approved_cases_count: 0,
+          needs_review_cases_count: 0,
+          scenarios_count: 0,
+          acceptance_runs_count: 0,
+          last_acceptance_run_id: null,
+          last_acceptance_verdict: 'none',
+          last_acceptance_status: null,
+          last_acceptance_at: null,
+        },
       ],
+      page: { limit: 100, offset: 0, total: 3 },
     })
 
     const pinia = createPinia()
@@ -2283,19 +2444,19 @@ describe('workflow regressions', () => {
     await statusSelect.setValue('error')
     expect(visibleUrls()).toEqual(['ws://127.0.0.1:9100/reject'])
 
-    await findButton(wrapper, '智能群测').trigger('click')
+    await findButton(wrapper, '项目列表').trigger('click')
     await nextTick()
     expect((statusSelect.element as HTMLSelectElement).value).toBe('all')
-    expect(visibleUrls()).toEqual(['task: 订单测试', 'task: 超时回归'])
+    expect(visibleUrls()).toEqual(['订单测试 9100', '空白回归 9100'])
 
-    await statusSelect.setValue('partial')
-    expect(visibleUrls()).toEqual(['task: 订单测试'])
+    await statusSelect.setValue('failed')
+    expect(visibleUrls()).toEqual(['订单测试 9100'])
 
-    await statusSelect.setValue('timed_out')
-    expect(visibleUrls()).toEqual(['task: 超时回归'])
+    await statusSelect.setValue('none')
+    expect(visibleUrls()).toEqual(['空白回归 9100'])
 
     await wrapper.find('.filter-clear').trigger('click')
-    expect(visibleUrls()).toEqual(['task: CRM 冒烟', 'task: 订单测试', 'task: 超时回归'])
+    expect(visibleUrls()).toEqual(['CRM 冒烟项目', '订单测试 9100', '空白回归 9100'])
   })
 
   test('WebSocket headers and subprotocols start collapsed and timeline events toggle independently', async () => {
@@ -2342,11 +2503,11 @@ describe('workflow regressions', () => {
     await flushPromises()
 
     const sampleChip = wrapper.find('.sample-chip')
-    expect(sampleChip.text()).toBe('CRM 实时对话')
+    expect(sampleChip.text()).toBe('CRM Java WS 双向对话')
     await sampleChip.trigger('click')
     expect(wrapper.findComponent(UrlInput).props('modelValue')).toBe('')
     expect((wrapper.find('input[aria-label="长连接地址"]').element as HTMLInputElement).value).toBe(
-      'ws://127.0.0.1:8088/api/ws/chat?room=lobby&name=API测试端',
+      'ws://127.0.0.1:8081/api/ws/chat?room=lobby&name=API测试端',
     )
     expect(started).toEqual([])
 
@@ -2377,6 +2538,64 @@ describe('workflow regressions', () => {
 
     await findButton(wrapper, '全部展开').trigger('click')
     expect(wrapper.findAll('.event-body')).toHaveLength(3)
+  })
+
+  test('WebSocket timeline keeps compact single-line short JSON, auto-collapses verbose payloads, skips chevron on empty lifecycle frames, and toggles cleanly', async () => {
+    const verboseWelcome = JSON.stringify({
+      type: 'welcome',
+      sessionId: 'ws-d0de6cae',
+      room: 'lobby',
+      name: 'API测试端',
+      peers: ['API测试端', '客服A', '客服B', '客服C'],
+      welcomeMessage: '欢迎加入 CRM WebSocket 实时聊天室，这是一条较长的欢迎初始化载荷用于测试默认折叠效果。',
+    })
+    const liveEvents: StreamEvent[] = [
+      { sequence: 1, direction: 'in', kind: 'open', event_name: null, event_id: null, data: '', data_bytes: 0, truncated: false, elapsed_ms: 12, created_at: '2026-12-06T00:00:00Z' },
+      { sequence: 2, direction: 'in', kind: 'text', event_name: null, event_id: null, data: verboseWelcome, data_bytes: verboseWelcome.length, truncated: false, elapsed_ms: 28, created_at: '2026-12-06T00:00:00Z' },
+      { sequence: 3, direction: 'out', kind: 'text', event_name: null, event_id: null, data: '{"type":"ping"}', data_bytes: 15, truncated: false, elapsed_ms: 31, created_at: '2026-12-06T00:00:00Z' },
+    ]
+
+    apiMocks.startStream.mockResolvedValue(
+      makeStreamSession({ id: 'ws-crm-compact', status: 'open', finished: false, url: 'ws://127.0.0.1:8081/api/ws/chat', event_count: 3, sent_count: 1, byte_count: verboseWelcome.length + 15 }),
+    )
+    apiMocks.readStream.mockResolvedValue({
+      session: makeStreamSession({ id: 'ws-crm-compact', status: 'open', finished: false, url: 'ws://127.0.0.1:8081/api/ws/chat', event_count: 3, sent_count: 1, byte_count: verboseWelcome.length + 15 }),
+      events: liveEvents,
+      next_cursor: 3,
+      has_more: false,
+      finished: true,
+    })
+
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const wrapper = trackMount(
+      mount(LongConnection, { global: { plugins: [pinia], stubs: { TaskChat: true } } }),
+    )
+    await flushPromises()
+    await wrapper.find('.actions .start-button').trigger('click')
+    await flushPromises()
+
+    const cards = wrapper.findAll('.event')
+    expect(cards).toHaveLength(3)
+    // #1 empty lifecycle event is static (no expandable chevron button)
+    expect(cards[0].classes()).toContain('event-static')
+    expect(cards[0].find('button.event-head').exists()).toBe(false)
+    // #2 verbose 200+ byte welcome JSON auto-collapses with type badge & inline preview
+    expect(cards[1].classes()).toContain('event-collapsed')
+    expect(cards[1].find('.event-type-tag').text()).toBe('welcome')
+    expect(cards[1].find('.event-preview').text()).toContain('ws-d0de6cae')
+    expect(cards[1].find('.event-body').exists()).toBe(false)
+    // #3 short JSON stays expanded on a single compact line (no multi-line bloat)
+    expect(cards[2].classes()).not.toContain('event-collapsed')
+    expect(cards[2].find('.event-body').text()).toBe('{"type":"ping"}')
+    expect(cards[2].find('.event-body').text()).not.toContain('\n')
+
+    // Clicking #2's expand button expands formatted JSON cleanly; clicking again collapses it back
+    await cards[1].find('button.event-head').trigger('click')
+    expect(cards[1].classes()).not.toContain('event-collapsed')
+    expect(cards[1].find('.event-body').text()).toContain('"sessionId": "ws-d0de6cae"')
+    await cards[1].find('button.event-head').trigger('click')
+    expect(cards[1].classes()).toContain('event-collapsed')
   })
 
   test('unified UrlInput renders quick protocol prefixes and powers ModelTestingView and SettingsView without model test history', async () => {

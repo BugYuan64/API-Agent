@@ -620,3 +620,38 @@ def test_stream_suite_runner_forget_removes_completed_cache():
     runner.forget("suite-del-1")
     assert "suite-del-1" not in runner._completed
     assert "suite-del-1" not in runner.live
+
+
+async def test_active_stream_url_redacted_immediately_on_start(tmp_path):
+    """活跃态 ActiveStream.url 在连接期间即应脱敏查询串凭据，同时向底层连接传递原始 URL。"""
+    from api_agent.streams.schemas import StreamStart
+    from api_agent.streams.service import StreamManager
+
+    cfg = load_settings(env_file=None, project_root=tmp_path)
+    db = Database(cfg)
+    db.migrate()
+    manager = StreamManager(db, cfg)
+    captured_connect_urls: list[str] = []
+
+    async def fake_run(stream, payload, url):
+        captured_connect_urls.append(url)
+        await asyncio.sleep(0.05)
+
+    manager._run = fake_run  # type: ignore[method-assign]
+    try:
+        secret = "live-ws-secret-token-98765"
+        stream = await manager.start(
+            StreamStart(
+                kind="websocket",
+                url=f"ws://127.0.0.1:8081/api/ws/chat?token={secret}",
+            ),
+            allowed_origins=("http://127.0.0.1:8081",),
+        )
+        assert secret not in stream.url
+        assert "token=[REDACTED]" in stream.url
+        if stream.task is not None:
+            await stream.task
+        assert captured_connect_urls == [f"ws://127.0.0.1:8081/api/ws/chat?token={secret}"]
+    finally:
+        await manager.shutdown()
+        await db.dispose()

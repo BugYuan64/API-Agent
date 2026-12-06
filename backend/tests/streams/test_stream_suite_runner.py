@@ -14,9 +14,11 @@ from api_agent.streams.models import StreamEventRecord, StreamSessionRecord
 from api_agent.streams.runner import StreamSuiteRunner
 from api_agent.streams.schemas import StreamStart
 from api_agent.streams.tools import (
+    DEFAULT_WS_PROBE_MESSAGES,
     WEBSOCKET_TOOL_DEFINITIONS,
     StreamAiCaseSpec,
     StreamAiSuiteSpec,
+    fill_websocket_form,
     read_websocket_sub_case,
     run_websocket_ai_suite,
 )
@@ -308,7 +310,11 @@ async def test_suite_recover_and_shutdown(app, target):
 async def test_websocket_tools_run_suite_and_read_sub_case(app, target):
     """验证 streams/tools.py 导出的定义、冷却收敛、回调绑定与子用例快照读取。"""
     tool_names = [tool.function.name for tool in WEBSOCKET_TOOL_DEFINITIONS]
-    assert tool_names == ["run_websocket_ai_suite", "read_websocket_sub_case"]
+    assert tool_names == [
+        "run_websocket_ai_suite",
+        "read_websocket_sub_case",
+        "fill_websocket_form",
+    ]
 
     runner = StreamSuiteRunner(app.state.streams)
     bound_events: list[dict] = []
@@ -471,3 +477,75 @@ async def test_sub_case_replay_and_tool_preserve_verdict_notes_on_deadline_windo
     assert tool_snapshot["notes"] == failed_item["notes"]
     assert tool_snapshot["session"]["status"] == "failed"
     assert tool_snapshot["session"]["result_code"] == "ASSERTION_FAILED"
+
+
+async def test_websocket_ai_suite_auto_sends_probe_data_and_fill_form(app, target):
+    """未显式传 send/messages 时，run_websocket_ai_suite 自动注入探测消息确保真实发数据。"""
+    runner = StreamSuiteRunner(app.state.streams)
+
+    # 1. 不提供 send/messages 且无上下文 -> 自动使用 DEFAULT_WS_PROBE_MESSAGES
+    res_default = await run_websocket_ai_suite(
+        runner,
+        {
+            "url": f"{target.ws_url}/ws",
+            "title": "自动发包探针测试",
+            "rounds": 1,
+            "cooldown_ms": 0,
+            "cases": [
+                {
+                    "label": "默认发消息测试",
+                    "max_events": 8,
+                    "max_duration_ms": 3_000,
+                }
+            ],
+        },
+    )
+    assert res_default["status"] == "completed"
+    assert res_default["passed_cases"] == 1
+    first_case_id = res_default["case_links"][0]["case_id"]
+    snap = await read_websocket_sub_case(
+        app.state.streams.repo, res_default["history_id"], first_case_id
+    )
+    assert snap["found"] is True
+    out_events = [ev for ev in snap["events"] if ev["direction"] == "out"]
+    assert len(out_events) >= len(DEFAULT_WS_PROBE_MESSAGES)
+    assert json.loads(out_events[0]["data"]) == json.loads(DEFAULT_WS_PROBE_MESSAGES[0])
+
+    # 2. 不提供 send/messages 但 settings_context 带 scheduled_messages -> 优先继承页面消息
+    res_ctx = await run_websocket_ai_suite(
+        runner,
+        {
+            "url": f"{target.ws_url}/ws",
+            "title": "上下文消息继承测试",
+            "rounds": 1,
+            "cooldown_ms": 0,
+            "cases": [{"label": "继承上下文发包", "max_events": 6, "max_duration_ms": 3_000}],
+        },
+        settings_context={"scheduled_messages": ["ctx-crm-ping"]},
+    )
+    assert res_ctx["status"] == "completed"
+    assert res_ctx["passed_cases"] == 1
+    ctx_snap = await read_websocket_sub_case(
+        app.state.streams.repo,
+        res_ctx["history_id"],
+        res_ctx["case_links"][0]["case_id"],
+    )
+    ctx_out = [ev["data"] for ev in ctx_snap["events"] if ev["direction"] == "out"]
+    assert "ctx-crm-ping" in ctx_out
+
+    # 3. fill_websocket_form 填表工具校验
+    filled = await fill_websocket_form(
+        {
+            "url": "ws://127.0.0.1:8081/api/ws/chat?room=lobby&name=API测试端",
+            "send": ['{"type":"ping"}', "你好 CRM"],
+            "headers": {"X-Demo": "1"},
+        }
+    )
+    assert filled["ok"] is True
+    assert filled["applied_to_form"] is True
+    assert filled["form_patch"]["url"].startswith("ws://127.0.0.1:8081/api/ws/chat")
+    assert filled["form_patch"]["scheduled"] == '{"type":"ping"}\n你好 CRM'
+    assert filled["form_patch"]["headers"] == {"X-Demo": "1"}
+
+    with pytest.raises(ValueError, match="url is required"):
+        await fill_websocket_form({"url": ""})

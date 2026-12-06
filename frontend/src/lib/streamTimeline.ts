@@ -19,15 +19,22 @@ export interface StreamSample {
   url: string
   subprotocols: string
   scheduled: string
+  headers?: Record<string, string>
 }
 
-/** 一组示例值，与接口测试页保持一致，方便一键填入常用回环 WebSocket 演示参数。 */
+/** CRM Java 后端真实 WebSocket 快捷示例（直连 8081，Python RAG 8002 无 WS 端点）。 */
 export const STREAM_SAMPLES: readonly StreamSample[] = [
   {
-    label: 'CRM 实时对话',
-    url: 'ws://127.0.0.1:8088/api/ws/chat?room=lobby&name=API测试端',
+    label: 'CRM Java WS 双向对话',
+    url: 'ws://127.0.0.1:8081/api/ws/chat?room=lobby&name=API测试端',
     subprotocols: '',
-    scheduled: '你好，我是 API-Agent！',
+    scheduled: '{"type":"ping"}\n{"type":"peers"}\n你好，来自 API-Agent WebSocket 客户端',
+  },
+  {
+    label: 'CRM WS 自定义消息测试',
+    url: 'ws://127.0.0.1:8081/api/ws/chat?room=qa-room&name=测试节点',
+    subprotocols: '',
+    scheduled: '{"type":"ping"}\n{"content":"这是一条 CRM WebSocket 实时测试消息"}',
   },
 ]
 
@@ -133,7 +140,38 @@ export function eventLabel(event: StreamEvent): string {
   return labels[event.kind] ?? event.kind
 }
 
-/** 生成事件正文展示：二进制显示截断的 base64 预览，合法 JSON 单次解析美化并按事件对象缓存。 */
+/** 判断事件是否携带可展开的正文或截断提示（纯生命周期事件如无正文「已连接」不需要展开按钮）。 */
+export function isEventExpandable(event: StreamEvent): boolean {
+  return Boolean((event.data && event.data.length > 0) || event.truncated)
+}
+
+/** 较长或明显多行的帧（如 welcome / peers 大 JSON）默认折叠为紧凑单行摘要，避免刷屏占满时间线。 */
+export function shouldAutoCollapseEvent(event: StreamEvent): boolean {
+  if (!event.data) return false
+  if (event.data.length >= 160) return true
+  const newlineCount = (event.data.match(/\n/g) ?? []).length
+  return newlineCount >= 4
+}
+
+/** 若帧内容是包含字符串 type 字段的 JSON 对象，提取简短类型标签（如 welcome / ping / peers）供标题栏速览。 */
+export function eventJsonTypeBadge(event: StreamEvent): string | null {
+  const raw = (event.data ?? '').trim()
+  if (!raw.startsWith('{') || raw.length > 16384) return null
+  try {
+    const parsed = JSON.parse(raw) as unknown
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const t = (parsed as Record<string, unknown>).type
+      if (typeof t === 'string' && t.trim() && t.trim().length <= 28) {
+        return t.trim()
+      }
+    }
+  } catch {
+    // 非标准 JSON 时忽略类型标签
+  }
+  return null
+}
+
+/** 生成事件正文展示：短小 JSON 保持单行紧凑不浪费垂直空间，复杂长 JSON 单次美化并按事件对象缓存。 */
 export function eventBody(event: StreamEvent): string {
   const cached = eventBodyCache.get(event)
   if (cached !== undefined) return cached
@@ -145,7 +183,9 @@ export function eventBody(event: StreamEvent): string {
     const trimmed = data.trim()
     if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
       try {
-        formatted = JSON.stringify(JSON.parse(trimmed), null, 2)
+        const parsed = JSON.parse(trimmed)
+        const compact = JSON.stringify(parsed)
+        formatted = compact.length <= 96 ? compact : JSON.stringify(parsed, null, 2)
       } catch {
         formatted = data
       }
@@ -160,7 +200,7 @@ export function eventPreview(event: StreamEvent): string {
   const raw = (event.data ?? '').replace(/\s+/g, ' ').trim()
   if (!raw) return ''
   const text = event.kind === 'binary' ? `base64: ${raw}` : raw
-  return text.length > 80 ? `${text.slice(0, 80)}…` : text
+  return text.length > 120 ? `${text.slice(0, 120)}…` : text
 }
 
 /** 按生命周期与收发方向映射色彩语义，突出区分接收、发送、连接、关闭与错误帧。 */

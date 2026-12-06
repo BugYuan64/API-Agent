@@ -1,4 +1,4 @@
-"""AI 助手小Y 向量知识库服务：Embedding 调用、Chroma 向量构建与混合检索。"""
+"""智能助手 Agent 向量知识库服务：Embedding 调用、Chroma 向量构建与混合检索。"""
 
 import asyncio
 import math

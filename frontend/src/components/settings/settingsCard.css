@@ -1,18 +1,19 @@
 /* 系统设置页多张卡片共用的容器与头尾样式（由 SettingsView 单次引入，避免多张卡片 scoped CSS 重复打包）。 */
 :where(.settings-page) .card {
   position: relative;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-lg);
-  background: var(--surface-gradient);
-  box-shadow: var(--shadow-sm);
+  border-style: solid;
+  border-width: var(--ink-border-width);
+  border-color: var(--ink-stroke);
+  border-radius: var(--radius-ink-lg);
+  background: var(--bg-surface);
+  box-shadow: none;
   overflow: hidden;
-  transition: border-color var(--motion-normal) var(--ease-out),
-    box-shadow var(--motion-normal) var(--ease-out);
+  transition: border-color var(--motion-normal) var(--ease-out);
 }
 
 :where(.settings-page) .card:hover {
-  border-color: color-mix(in srgb, var(--accent-border) 55%, var(--border-default));
-  box-shadow: var(--shadow-md);
+  border-color: var(--ink-stroke);
+  box-shadow: none;
 }
 
 :where(.settings-page) .card-header {
@@ -21,8 +22,8 @@
   justify-content: space-between;
   gap: 16px;
   padding: 16px 20px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--panel-header-gradient);
+  border-bottom: 1.5px solid var(--border-subtle);
+  background: var(--bg-rail);
 }
 
 :where(.settings-page) .card-title-group {

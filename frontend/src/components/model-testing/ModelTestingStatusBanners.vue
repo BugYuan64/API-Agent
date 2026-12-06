@@ -7,6 +7,7 @@ import {
   capabilityTone,
   PROTOCOL_LABELS,
   runStatusMeta,
+  subCaseStatusLabel,
   type ModelTestingStats,
 } from '@/lib/modelTesting'
 import type { ModelTestingReadonlyReplay } from '@/stores/modelTestingWorkbench'
@@ -37,7 +38,7 @@ const emit = defineEmits<{
       <span class="badge badge-neutral mono">R{{ readonlyReplay.round }}</span>
       <span class="badge badge-neutral mono">{{ readonlyReplay.modelId }}</span>
       <span class="badge" :class="`badge-${capabilityTone(readonlyReplay.status)}`">
-        {{ readonlyReplay.status }}
+        {{ subCaseStatusLabel(readonlyReplay.status) }}
       </span>
     </div>
     <button type="button" class="btn btn-sm btn-accent" @click="emit('retest')">
@@ -80,26 +81,31 @@ const emit = defineEmits<{
     <span class="banner-meta">{{ Math.round(discoverMeta.latency_ms) }} ms</span>
   </div>
 
-  <!-- 概览统计条 -->
-  <section class="stats-row">
-    <div class="stat-card">
-      <span class="stat-label">已拉取模型</span>
+  <!-- 紧凑单行概览统计条（缩小面积，保持页面清爽通透） -->
+  <section class="stats-row" data-testid="model-stats-strip" aria-label="模型探测统计概览">
+    <div class="stat-cell" title="已拉取模型总数">
+      <span class="stat-dot is-neutral" aria-hidden="true" />
+      <span class="stat-label">已拉取</span>
       <strong class="stat-value">{{ stats.total }}</strong>
     </div>
-    <div class="stat-card stat-card-success">
-      <span class="stat-label">实测可用</span>
-      <strong class="stat-value">{{ stats.available }}</strong>
+    <div class="stat-cell" title="实测可用模型数">
+      <span class="stat-dot is-success" aria-hidden="true" />
+      <span class="stat-label">可用</span>
+      <strong class="stat-value is-success">{{ stats.available }}</strong>
     </div>
-    <div class="stat-card stat-card-danger">
-      <span class="stat-label">不可用 / 错误</span>
-      <strong class="stat-value">{{ stats.unavailable }}</strong>
+    <div class="stat-cell" title="不可用或探测出错的模型数">
+      <span class="stat-dot is-danger" aria-hidden="true" />
+      <span class="stat-label">不可用</span>
+      <strong class="stat-value is-danger">{{ stats.unavailable }}</strong>
     </div>
-    <div class="stat-card stat-card-accent">
-      <span class="stat-label">支持工具调用</span>
+    <div class="stat-cell" title="支持工具调用的模型数">
+      <span class="stat-dot is-accent" aria-hidden="true" />
+      <span class="stat-label">工具调用</span>
       <strong class="stat-value">{{ stats.toolSupported }}</strong>
     </div>
-    <div class="stat-card stat-card-info">
-      <span class="stat-label">含多模态输入</span>
+    <div class="stat-cell" title="含多模态输入的模型数">
+      <span class="stat-dot is-info" aria-hidden="true" />
+      <span class="stat-label">多模态</span>
       <strong class="stat-value">{{ stats.multimodal }}</strong>
     </div>
   </section>
@@ -112,9 +118,9 @@ const emit = defineEmits<{
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  flex-wrap: wrap;
-  padding: 9px 12px;
-  border-radius: var(--radius-md);
+  flex-wrap: nowrap;
+  padding: 7px 11px;
+  border-radius: 9px;
   border: 1px solid var(--info-border);
   background: var(--info-soft);
   flex: none;
@@ -122,7 +128,13 @@ const emit = defineEmits<{
 
 .run-summary-banner {
   border-color: var(--border-subtle);
-  background: var(--bg-subtle);
+  background: var(--bg-surface);
+}
+
+.replay-banner > button,
+.run-summary-banner > button {
+  flex: none;
+  white-space: nowrap;
 }
 
 .replay-banner-main {
@@ -131,6 +143,7 @@ const emit = defineEmits<{
   gap: 8px;
   flex-wrap: wrap;
   min-width: 0;
+  flex: 1;
 }
 
 .replay-title {
@@ -172,43 +185,53 @@ const emit = defineEmits<{
   opacity: 0.9;
 }
 
-/* 统计条 */
+/* 紧凑轻量化统计条（换行不产生孤立竖线） */
 .stats-row {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 10px;
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  align-self: flex-start;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  padding: 4px 10px;
   flex: none;
 }
 
-.stat-card {
-  background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  border-left: 3px solid var(--border-strong);
-  border-radius: var(--radius-md);
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+.stat-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 4px;
 }
 
-.stat-card-success { border-left-color: var(--success); }
-.stat-card-danger { border-left-color: var(--danger); }
-.stat-card-accent { border-left-color: var(--accent); }
-.stat-card-info { border-left-color: var(--info); }
+.stat-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.stat-dot.is-neutral { background: var(--text-tertiary); }
+.stat-dot.is-success { background: var(--success); }
+.stat-dot.is-danger { background: var(--danger); }
+.stat-dot.is-accent { background: var(--accent); }
+.stat-dot.is-info { background: var(--info, var(--accent)); }
 
 .stat-label {
-  font-size: 11px;
+  font-size: 11.5px;
   color: var(--text-tertiary);
+  white-space: nowrap;
 }
 
 .stat-value {
-  font-size: 18px;
+  font-size: 13px;
   font-weight: 700;
   font-family: var(--font-mono);
   color: var(--text-primary);
 }
 
-@media (max-width: 1180px) {
-  .stats-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-}
+.stat-value.is-success { color: var(--success); }
+.stat-value.is-danger { color: var(--danger); }
 </style>

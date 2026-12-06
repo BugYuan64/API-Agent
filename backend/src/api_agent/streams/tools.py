@@ -23,6 +23,10 @@ from api_agent.streams.schemas import (
 DEFAULT_COOLDOWN_MS = 500
 MIN_COOLDOWN_MS = 0
 MAX_COOLDOWN_MS = 60_000
+DEFAULT_WS_PROBE_MESSAGES: tuple[str, ...] = (
+    '{"type":"ping"}',
+    "你好，来自 API-Agent WebSocket 自动化测试",
+)
 
 WEBSOCKET_TOOL_DEFINITIONS: list[ToolDefinition] = [
     ToolDefinition(
@@ -34,6 +38,9 @@ WEBSOCKET_TOOL_DEFINITIONS: list[ToolDefinition] = [
                 "支持配置目标 ws:// 或 wss:// URL、请求头、子协议、多条测试用例"
                 "（含预发送消息、观察时长、期望收到的文本片段或最小事件数）、"
                 "轮数 rounds 以及每轮/用例冷却间隔 cooldown_ms（默认 500ms）。"
+                "注意：每条非握手拒绝（expect_handshake_reject!=true）的测试都必须通过 send 发送"
+                "至少一条实际测试数据帧（如 ping JSON 或业务消息）并验证服务端返回，"
+                "不能仅做空握手。"
                 "所有子用例归档在单条带「AI 测试」徽标的历史下，返回总结与可点击回放链接。"
             ),
             parameters={
@@ -97,7 +104,11 @@ WEBSOCKET_TOOL_DEFINITIONS: list[ToolDefinition] = [
                                 "send": {
                                     "type": "array",
                                     "items": {"type": "string"},
-                                    "description": "握手成功后按序发送的文本消息列表。",
+                                    "description": (
+                                        "握手成功后按序发送的文本/JSON 消息列表"
+                                        "（常规测试务必传入至少一条测试数据帧，"
+                                        '如 \'{"type":"ping"}\'）。'
+                                    ),
                                 },
                                 "send_interval_ms": {
                                     "type": "integer",
@@ -178,6 +189,49 @@ WEBSOCKET_TOOL_DEFINITIONS: list[ToolDefinition] = [
             },
         ),
     ),
+    ToolDefinition(
+        type="function",
+        function=FunctionDefinition(
+            name="fill_websocket_form",
+            description=(
+                "将 WebSocket 连接地址、握手请求头、子协议以及连接后自动发送的消息内容"
+                "直接填入当前长连接调试表单，不自动建立连接，方便用户确认后点击「开始连接」测试。"
+                "当用户要求「帮我填好 WebSocket 参数」「帮我输入长连接地址和消息」"
+                "或「先配好我自己点连接」时调用。"
+            ),
+            parameters={
+                "type": "object",
+                "required": ["url"],
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "目标 WebSocket 地址（ws:// 或 wss://，可含查询参数）。",
+                    },
+                    "headers": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": "可选握手请求头键值对。",
+                    },
+                    "subprotocols": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选 WebSocket 子协议列表。",
+                    },
+                    "send": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "连接建立后自动发送的消息列表（每条一行，默认填入探测数据帧）。"
+                        ),
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "给用户看的简短提示。",
+                    },
+                },
+            },
+        ),
+    ),
 ]
 
 
@@ -216,14 +270,41 @@ def _normalize_str_list(raw: Any) -> list[str]:
     return [str(item) for item in raw if item is not None]
 
 
-def _build_case_spec(raw: Any, index: int) -> StreamAiCaseSpec:
-    """将松散工具参数规范为强校验的 ``StreamAiCaseSpec``。"""
+def _extract_context_send_messages(settings_context: dict[str, Any] | None) -> list[str]:
+    """从页面上下文提取用户已填写的待发消息（若有），供 AI 未传 send 时优先复用。"""
+    if not isinstance(settings_context, dict):
+        return []
+    for key in ("scheduled_messages", "scheduledMessages", "send", "messages"):
+        val = settings_context.get(key)
+        if isinstance(val, list):
+            cleaned = [str(x) for x in val if x is not None and str(x).strip()]
+            if cleaned:
+                return cleaned[:20]
+    for key in ("scheduled", "outgoing"):
+        val = settings_context.get(key)
+        if isinstance(val, str) and val.strip():
+            lines = [line for line in val.splitlines() if line.strip()]
+            if lines:
+                return lines[:20]
+    return []
+
+
+def _build_case_spec(
+    raw: Any,
+    index: int,
+    *,
+    default_send: list[str] | None = None,
+) -> StreamAiCaseSpec:
+    """将松散工具参数规范为强校验的 ``StreamAiCaseSpec``；非握手拒绝用例默认必发探测数据帧。"""
     item = raw if isinstance(raw, dict) else {}
     label = str(item.get("label") or item.get("name") or f"用例 {index + 1}").strip()[:200]
     if not label:
         label = f"用例 {index + 1}"
+    expect_handshake_reject = bool(item.get("expect_handshake_reject", False))
     raw_send = item.get("send") if "send" in item else item.get("messages")
     send = _normalize_str_list(raw_send)[:20]
+    if not send and not expect_handshake_reject:
+        send = list(default_send) if default_send else list(DEFAULT_WS_PROBE_MESSAGES)
     raw_url = item.get("url")
     url = str(raw_url).strip() if isinstance(raw_url, str) and raw_url.strip() else None
 
@@ -256,7 +337,7 @@ def _build_case_spec(raw: Any, index: int) -> StreamAiCaseSpec:
         expect_contains=expect_contains,
         expect_min_events=expect_min_events,
         expect_close_code=expect_close_code,
-        expect_handshake_reject=bool(item.get("expect_handshake_reject", False)),
+        expect_handshake_reject=expect_handshake_reject,
     )
 
 
@@ -271,15 +352,21 @@ def _parse_suite_spec(
     if not url:
         raise ValueError("url is required for run_websocket_ai_suite")
 
+    context_send = _extract_context_send_messages(settings_context)
+    top_level_send = _normalize_str_list(payload.get("send") or payload.get("messages"))[:20]
+    default_send = top_level_send or context_send or list(DEFAULT_WS_PROBE_MESSAGES)
+
     raw_cases = payload.get("cases")
     if isinstance(raw_cases, list) and raw_cases:
-        cases = [_build_case_spec(item, idx) for idx, item in enumerate(raw_cases[:50])]
+        cases = [
+            _build_case_spec(item, idx, default_send=default_send)
+            for idx, item in enumerate(raw_cases[:50])
+        ]
     else:
-        fallback_send = _normalize_str_list(payload.get("send") or payload.get("messages"))[:20]
         cases = [
             StreamAiCaseSpec(
-                label="连通性探测",
-                send=fallback_send,
+                label="连通性与双向消息收发探测",
+                send=default_send,
                 max_events=_clamp_int(payload.get("max_events"), 50, 1, 2000),
                 max_duration_ms=_clamp_int(payload.get("max_duration_ms"), 5_000, 1000, 900_000),
             )
@@ -459,10 +546,50 @@ async def read_websocket_sub_case(
     }
 
 
+async def fill_websocket_form(args: dict[str, Any]) -> dict[str, Any]:
+    """校验并生成 WebSocket 长连接页表单回填补丁（不自动建连），供前端直接填入表单。"""
+    if not isinstance(args, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    url = str(args.get("url") or "").strip()
+    if not url:
+        raise ValueError("url is required for fill_websocket_form")
+    headers = _normalize_str_dict(args.get("headers"))
+    subprotocols = _normalize_str_list(args.get("subprotocols"))[:5]
+    raw_send = args.get("send") if "send" in args else args.get("scheduled_messages")
+    if isinstance(raw_send, str):
+        send_list = [line for line in raw_send.splitlines() if line.strip()][:20]
+    else:
+        send_list = _normalize_str_list(raw_send)[:20]
+    if not send_list:
+        send_list = list(DEFAULT_WS_PROBE_MESSAGES)
+
+    default_summary = (
+        f"已填入 WebSocket 地址 {url} 与 {len(send_list)} 条待发消息，点击「开始连接」即可测试。"
+    )
+    summary = str(args.get("summary") or default_summary).strip()
+    form_patch = {
+        "scope": "websocket",
+        "url": url,
+        "headers": headers,
+        "subprotocols": subprotocols,
+        "scheduled": "\n".join(send_list),
+        "summary": summary[:240],
+    }
+    return {
+        "ok": True,
+        "applied_to_form": True,
+        "scope": "websocket",
+        "form_patch": form_patch,
+        "message": form_patch["summary"],
+    }
+
+
 __all__ = [
+    "DEFAULT_WS_PROBE_MESSAGES",
     "StreamAiCaseSpec",
     "StreamAiSuiteSpec",
     "WEBSOCKET_TOOL_DEFINITIONS",
+    "fill_websocket_form",
     "read_websocket_sub_case",
     "run_websocket_ai_suite",
 ]

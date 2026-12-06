@@ -1,5 +1,5 @@
 /**
- * 构造发送给 AI 助手小Y 的当前测试页实时数据快照，
+ * 构造发送给智能助手 Agent 的当前测试页实时数据快照，
  * 在浏览器侧先行脱敏敏感请求头、URL 凭据并截断超大响应体，配合后端二次清洗确保零凭据泄漏。
  */
 import type { AssistantCurrentTestContext, TaskRecord } from '@/api/tasks'
@@ -105,11 +105,65 @@ export interface ModelTestingContext {
   models_preview: ModelTestingContextModelPreview[]
 }
 
+export interface WorkbenchNodeContext {
+  page: 'workbench'
+  has_result: boolean
+  project_id?: string
+  project_name?: string
+  run_id?: string | null
+  environment_id?: string | null
+  environment_name?: string
+  catalog_version?: number | null
+  service_key?: string
+  service_name: string
+  target_url_id: string
+  target_label: string
+  target_url: string
+  endpoint: string
+  endpoint_key: string
+  case_id?: string | null
+  case_name?: string
+  round_index?: number | null
+  status?: string
+  verdict?: string
+  http_status?: number | null
+  latency_ms?: number | null
+  error_kind?: string | null
+  assertions?: Array<{
+    kind?: string
+    pointer?: string
+    expected?: unknown
+    actual?: unknown
+    passed?: boolean | null
+    message?: string | null
+  }>
+  peer_nodes?: Array<{
+    label: string
+    base_url: string
+    verdict: string
+    http_status: number | null
+  }>
+  applied_skills?: Array<{ id?: string; scope?: string; name: string }>
+  selected_target_url_ids?: string[]
+  selected_endpoint_keys?: string[]
+  selected_endpoints_by_url?: Record<string, string[]>
+  allow_writes?: boolean
+  uploaded_documents?: Array<{
+    version: number
+    source_label: string
+    title: string
+    endpoint_count: number
+    source_type: string
+  }>
+  result_highlights?: Record<string, unknown> | null
+}
+
 export type AnyAssistantTestContext =
   | ConsoleTestContext
   | WebSocketTestContext
   | TaskTestContext
   | ModelTestingContext
+  | WorkbenchNodeContext
 
 /** 对请求头/响应头中的敏感字段进行浏览器端前置脱敏。 */
 export function redactSnapshotHeaders(

@@ -39,8 +39,9 @@ function updateNumber(event: Event, field: TestNumberField) {
 </template>
 
 <style scoped>
-.test-settings-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr)); gap: 10px 12px; }
-.number-field { display: grid; gap: 4px; align-content: start; min-width: 0; }
+.test-settings-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr)); align-items: end; gap: 10px 12px; }
+.number-field { display: grid; grid-template-rows: 1fr auto auto; gap: 4px; align-items: end; min-width: 0; height: 100%; }
+.number-field > span:first-child { font-size: 12px; color: var(--text-secondary); line-height: 1.4; }
 .number-field > .input { width: 100%; }
 .check-field { grid-column: 1 / -1; display: flex; gap: 6px; align-items: center; }
 </style>

@@ -20,7 +20,12 @@ import type {
 import type { HistoryEntry } from '@/components/HistoryList.vue'
 import type { HeaderRow } from '@/composables/useHeaderRows'
 import { removeTestChat } from '@/lib/chatHistory'
-import { mapStreamHistoryEntries, type StreamHistoryRecord } from '@/lib/streamTimeline'
+import {
+  isStreamHistoryRunning,
+  mapStreamHistoryEntries,
+  shouldAutoCollapseEvent,
+  type StreamHistoryRecord,
+} from '@/lib/streamTimeline'
 import type { StreamReadonlyReplayMeta } from '@/stores/streamWorkbench'
 import { useToastStore } from '@/stores/toasts'
 import type { useWorkbenchRunsStore } from '@/stores/workbenchRuns'
@@ -86,8 +91,11 @@ export interface UseStreamHistoryReplayReturn {
   applyReplayInputs: (inputs: StreamReplayInputPayload) => void
   loadHistory: () => Promise<void>
   loadSubCases: (sessionId: string) => Promise<void>
-  replay: (record: StreamHistoryRecord) => Promise<void>
+  replay: (record: StreamHistoryRecord, options?: { silent?: boolean }) => Promise<void>
   replayById: (id: string) => void
+  openById: (id: string, options?: { silent?: boolean }) => Promise<void>
+  scheduleDetachedPollIfNeeded: () => void
+  clearDetachedPollTimer: () => void
   inspectSubCase: (historyId: string, caseId: string, meta?: StreamSubCaseMeta) => Promise<void>
   handleSelectCase: (block: CaseLinkBlock) => Promise<void>
   removeHistory: (record: StreamHistoryRecord) => Promise<void>
@@ -113,6 +121,34 @@ export function useStreamHistoryReplay(
   let historyLoadSeq = 0
   let replayAbort: AbortController | null = null
   let subCaseAbort: AbortController | null = null
+  let detachedPollTimer: ReturnType<typeof setTimeout> | null = null
+  const DETACHED_POLL_INTERVAL_MS = 2500
+
+  function clearDetachedPollTimer(): void {
+    if (detachedPollTimer !== null) {
+      clearTimeout(detachedPollTimer)
+      detachedPollTimer = null
+    }
+  }
+
+  /** 当最近会话列表存在未处于当前轮询/套件观察中的后台运行会话时，低频刷新直到终态可见。 */
+  function scheduleDetachedPollIfNeeded(): void {
+    clearDetachedPollTimer()
+    const bridge = getSession()
+    if (bridge.isUnmounted()) return
+    const hasDetachedRunning = history.value.some(
+      (item) =>
+        isStreamHistoryRunning(item) &&
+        item.id !== bridge.activeSessionId.value &&
+        item.id !== bridge.activeSuiteId.value,
+    )
+    if (!hasDetachedRunning) return
+    detachedPollTimer = setTimeout(() => {
+      detachedPollTimer = null
+      if (getSession().isUnmounted()) return
+      void loadHistory()
+    }, DETACHED_POLL_INTERVAL_MS)
+  }
 
   /** 当前是否处于单条 AI 子用例只读回放锁定态。 */
   const isReadOnlyReplay = computed(() => readonlyReplay.value !== null)
@@ -161,6 +197,7 @@ export function useStreamHistoryReplay(
       const page = await listStreams(20)
       if (bridge.isUnmounted() || seq !== historyLoadSeq) return
       history.value = page.items.filter((item) => item.kind === 'websocket')
+      scheduleDetachedPollIfNeeded()
     } catch {
       // 历史加载失败不影响当前连接，保留已有列表。
     }
@@ -196,7 +233,10 @@ export function useStreamHistoryReplay(
   }
 
   /** 回放指定历史的事件并更新会话摘要；AI 分组记录自动加载子用例并按运行状态续接套件观察流。 */
-  async function replay(record: StreamHistoryRecord): Promise<void> {
+  async function replay(
+    record: StreamHistoryRecord,
+    replayOptions: { silent?: boolean } = {},
+  ): Promise<void> {
     const bridge = getSession()
     if (bridge.connecting.value) return
     bridge.stopPolling()
@@ -229,6 +269,12 @@ export function useStreamHistoryReplay(
         bridge.session.value = page.session
         if (page.events.length) {
           bridge.events.value.push(...page.events)
+          const verboseSeqs = page.events.filter(shouldAutoCollapseEvent).map((item) => item.sequence)
+          if (verboseSeqs.length) {
+            bridge.collapsedSequences.value = Array.from(
+              new Set([...bridge.collapsedSequences.value, ...verboseSeqs]),
+            )
+          }
           bridge.cursor.value = page.next_cursor
         }
         hasMore = page.has_more
@@ -244,7 +290,10 @@ export function useStreamHistoryReplay(
           bridge.startSuiteObserver(record.id)
         }
         syncToStore()
-        useToastStore().push('info', '已加载 AI 测试记录', '点击下方子用例或助手中的用例链接可进入只读回放。')
+        scheduleDetachedPollIfNeeded()
+        if (!replayOptions.silent) {
+          useToastStore().push('info', '已加载 AI 测试记录', '点击下方子用例或助手中的用例链接可进入只读回放。')
+        }
         return
       }
       if (bridge.session.value && !bridge.session.value.finished) {
@@ -253,13 +302,16 @@ export function useStreamHistoryReplay(
         bridge.startPolling(record.id)
       }
       syncToStore()
-      useToastStore().push(
-        'info',
-        '已回填历史连接',
-        inputs.scheduled_messages === null
-          ? '这条旧记录未保存自动发送的消息，可手动补填后重新连接。'
-          : '请确认参数后重新连接，已脱敏的凭据需重新填写。',
-      )
+      scheduleDetachedPollIfNeeded()
+      if (!replayOptions.silent) {
+        useToastStore().push(
+          'info',
+          '已回填历史连接',
+          inputs.scheduled_messages === null
+            ? '这条旧记录未保存自动发送的消息，可手动补填后重新连接。'
+            : '请确认参数后重新连接，已脱敏的凭据需重新填写。',
+        )
+      }
     } catch (error) {
       if (generation === replayGeneration && !controller?.signal.aborted && !bridge.isUnmounted()) {
         useToastStore().push('danger', '回放失败', describeError(error))
@@ -274,6 +326,35 @@ export function useStreamHistoryReplay(
   function replayById(id: string): void {
     const target = history.value.find((item) => item.id === id)
     if (target) void replay(target)
+  }
+
+  /** 按 ID 打开任意长连接会话（支持从「执行结果」跳转打开超过最近 20 条的历史记录）。 */
+  async function openById(id: string, replayOptions: { silent?: boolean } = {}): Promise<void> {
+    const target = history.value.find((item) => item.id === id)
+    const fallback: StreamHistoryRecord = target ?? {
+      id,
+      kind: 'websocket',
+      url: '',
+      request_headers: {},
+      status: 'closed',
+      stop_reason: null,
+      error_kind: null,
+      error_message: null,
+      http_status: null,
+      content_type: null,
+      subprotocol: null,
+      close_code: null,
+      close_reason: null,
+      event_count: 0,
+      byte_count: 0,
+      sent_count: 0,
+      truncated_count: 0,
+      settings: {},
+      opened_at: null,
+      closed_at: null,
+      created_at: '',
+    }
+    await replay(fallback, replayOptions)
   }
 
   /** 读取单条 WebSocket AI 子用例完整快照，回填表单与事件时间线并进入只读回放锁定态。 */
@@ -297,7 +378,9 @@ export function useStreamHistoryReplay(
       bridge.session.value = detail.session
       bridge.events.value = detail.events.slice()
       bridge.cursor.value = detail.events.length ? detail.events[detail.events.length - 1].sequence : 0
-      bridge.collapsedSequences.value = []
+      bridge.collapsedSequences.value = detail.events
+        .filter(shouldAutoCollapseEvent)
+        .map((item) => item.sequence)
       activeHistoryId.value = historyId
       bridge.activeSessionId.value = null
       const replayMeta: StreamReadonlyReplayMeta = {
@@ -431,6 +514,9 @@ export function useStreamHistoryReplay(
     loadSubCases,
     replay,
     replayById,
+    openById,
+    scheduleDetachedPollIfNeeded,
+    clearDetachedPollTimer,
     inspectSubCase,
     handleSelectCase,
     removeHistory,

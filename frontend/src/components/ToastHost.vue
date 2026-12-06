@@ -45,11 +45,13 @@ const items = computed(() => toastStore.items)
   display: flex;
   align-items: flex-start;
   gap: 9px;
-  padding: 10px 11px;
-  border-radius: var(--radius-md);
-  background: var(--surface-gradient);
-  border: 1px solid var(--border-default);
-  box-shadow: var(--shadow-lg);
+  padding: 10px 12px;
+  border-style: solid;
+  border-width: var(--ink-border-width);
+  border-color: var(--ink-stroke);
+  border-radius: var(--radius-ink-md);
+  background: var(--bg-surface);
+  box-shadow: none;
 }
 
 .toast-icon {

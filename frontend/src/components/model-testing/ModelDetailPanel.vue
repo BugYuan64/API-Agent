@@ -2,6 +2,7 @@
 /** 大模型测试详情面板：展示只读子用例请求/观测快照、选中模型能力与原始元数据明细、以及多轮子用例快速切换卡片。 */
 
 import { computed } from 'vue'
+import { MessageSquareText } from 'lucide-vue-next'
 import type {
   ModelProfile,
   ModelTestRunDetail,
@@ -13,6 +14,7 @@ import {
   capOf,
   CATEGORY_LABELS,
   MODALITY_LABELS,
+  subCaseStatusLabel,
   type ModelProbeQueueState,
 } from '@/lib/modelTesting'
 import type { ModelTestingReadonlyReplay } from '@/stores/modelTestingWorkbench'
@@ -28,6 +30,8 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   'select-subcase': [runId: string, subCase: ModelTestSubCaseSnapshot]
+  'explain-model': [model: ModelProfile]
+  'explain-subcase': [subCase: ModelTestSubCaseSnapshot]
 }>()
 
 const readonlyObservationJson = computed(() =>
@@ -52,7 +56,7 @@ const activeModelRawMetadataJson = computed(() =>
         </span>
       </div>
       <span class="badge" :class="`badge-${capabilityTone(readonlyReplay.subCase.status)}`">
-        {{ readonlyReplay.subCase.status }}
+        {{ subCaseStatusLabel(readonlyReplay.subCase.status) }}
       </span>
     </div>
     <div class="detail-grid">
@@ -111,6 +115,16 @@ const activeModelRawMetadataJson = computed(() =>
         </span>
       </div>
       <div class="legend">
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          data-testid="btn-model-detail-explain"
+          title="让 Agent 结合详细探测证据解释该模型表现"
+          @click="emit('explain-model', activeModel)"
+        >
+          <MessageSquareText :size="12" aria-hidden="true" />
+          <span>让 Agent 解释</span>
+        </button>
         <span class="mod-chip mod-probed">实测支持</span>
         <span class="mod-chip mod-meta">元数据声明</span>
         <span class="mod-chip mod-inferred">规则推断</span>
@@ -152,12 +166,12 @@ const activeModelRawMetadataJson = computed(() =>
           </dd>
         </dl>
       </div>
-
-      <div class="detail-box detail-raw">
-        <h3>/models 原始元数据</h3>
-        <pre class="mono raw-json">{{ activeModelRawMetadataJson }}</pre>
-      </div>
     </div>
+
+    <details class="raw-meta-fold">
+      <summary>原始元数据 (/models)</summary>
+      <pre class="mono raw-json">{{ activeModelRawMetadataJson }}</pre>
+    </details>
   </section>
 
   <!-- 当前运行的多轮子用例快照快速切换列表 -->
@@ -177,7 +191,7 @@ const activeModelRawMetadataJson = computed(() =>
       >
         <span class="mono">R{{ sub.round_index }}</span>
         <span class="mono">{{ sub.model_id }}</span>
-        <span class="badge" :class="`badge-${capabilityTone(sub.status)}`">{{ sub.status }}</span>
+        <span class="badge" :class="`badge-${capabilityTone(sub.status)}`">{{ subCaseStatusLabel(sub.status) }}</span>
         <span v-if="sub.latency_ms != null" class="hint mono">{{ Math.round(sub.latency_ms) }}ms</span>
       </button>
     </div>
@@ -222,8 +236,28 @@ const activeModelRawMetadataJson = computed(() =>
 
 .detail-grid {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.raw-meta-fold {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 8px;
+}
+
+.raw-meta-fold > summary {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-tertiary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.raw-meta-fold[open] .raw-json {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
 }
 
 .replay-snapshot-card .detail-grid {

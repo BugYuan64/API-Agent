@@ -56,6 +56,17 @@ const taskApiMocks = vi.hoisted(() => ({
   deleteTask: vi.fn(),
 }))
 
+const wbApiMocks = vi.hoisted(() => ({
+  listProjectOverviews: vi.fn(),
+  listProjectTargets: vi.fn(),
+  listAcceptanceRuns: vi.fn(),
+  deleteProject: vi.fn(),
+  deleteAcceptanceRun: vi.fn(),
+  acceptanceReportUrl: (id: string) => `/api/acceptance-runs/${id}/report`,
+}))
+
+vi.mock('@/api/workbench', () => wbApiMocks)
+
 vi.mock('vue-router', () => ({
   useRoute: () => routerMocks.route,
   useRouter: () => ({
@@ -315,6 +326,15 @@ describe('model-testing-workbench', () => {
     expect(wrapper.findComponent(TestWorkspace).props('resultsMax')).toBe(1400)
     expect(wrapper.findComponent(HistoryList).exists()).toBe(true)
     expect(wrapper.findComponent(TaskChatStub).props('scope')).toBe('model_testing')
+
+    const checksDetails = wrapper.find('[data-testid="probe-checks-panel"]')
+    expect(checksDetails.exists()).toBe(true)
+    expect(checksDetails.attributes('open')).toBeUndefined()
+    expect(checksDetails.find('summary').text()).toContain('探测项')
+
+    const statsStrip = wrapper.find('[data-testid="model-stats-strip"]')
+    expect(statsStrip.exists()).toBe(true)
+    expect(statsStrip.findAll('.stat-cell')).toHaveLength(5)
 
     const settingsDetails = wrapper.find('details.settings-panel')
     expect(settingsDetails.exists()).toBe(true)
@@ -813,21 +833,37 @@ describe('model-testing-workbench', () => {
         },
       ],
     })
-    taskApiMocks.listTasks.mockResolvedValue({
+    wbApiMocks.listProjectOverviews.mockResolvedValue({
       items: [
         {
-          id: 't-ai',
-          title: 'AI 群测回归',
-          origin: 'http://127.0.0.1:8080',
-          source: 'ai',
-          badge: 'AI 测试',
-          status: 'completed',
-          stage: 'finished',
-          created_at: '2026-11-27T10:00:00Z',
-          error_kind: null,
+          id: 'proj-wb-1',
+          name: '工作台保存项目',
+          description: '电商多节点项目',
+          created_at: '2026-12-04T10:00:00Z',
+          endpoint_count: 3,
+          pending_endpoints_count: 0,
+          latest_catalog_version: 1,
+          latest_catalog_title: '电商 API',
+          latest_source_type: 'openapi',
+          latest_imported_at: '2026-12-04T10:00:00Z',
+          environments_count: 1,
+          target_urls_count: 2,
+          unbound_targets_count: 0,
+          cases_count: 3,
+          approved_cases_count: 3,
+          needs_review_cases_count: 0,
+          scenarios_count: 0,
+          acceptance_runs_count: 1,
+          last_acceptance_run_id: 'run-1',
+          last_acceptance_verdict: 'passed',
+          last_acceptance_status: 'completed',
+          last_acceptance_at: '2026-12-04T10:05:00Z',
         },
       ],
+      page: { limit: 100, offset: 0, total: 1 },
     })
+    wbApiMocks.listProjectTargets.mockResolvedValue([])
+    wbApiMocks.listAcceptanceRuns.mockResolvedValue([])
     endpointMocks.listModelTestRuns.mockResolvedValue({
       items: [modelDetail],
       page: { limit: 60, offset: 0, total: 1 },
@@ -845,23 +881,52 @@ describe('model-testing-workbench', () => {
     const { wrapper, workbenchRuns } = mountHistory()
     await flushPromises()
 
-    // Verify 4 tabs and AI badge on HTTP tab
+    // Verify 4 tabs (智能群测 removed, 项目列表 added) and AI badge on HTTP tab
     const tabs = wrapper.findAll('.tabs .tab')
     expect(tabs.map(t => t.text())).toEqual([
       'HTTP 请求 1',
       '长连接会话 1',
-      '智能群测 1',
+      '项目列表 1',
       '大模型测试 1',
     ])
     expect(wrapper.find('.ai-badge').text()).toBe('AI 测试')
 
-    // Verify AI badge on Stream tab (derived from source === 'ai')
+    // Verify HTTP tab has 「在接口测试页打开」 button
+    await wrapper.find('.list .row').trigger('click')
+    await flushPromises()
+    const openHttpBtn = wrapper.find('[data-testid="btn-open-http-page"]')
+    expect(openHttpBtn.exists()).toBe(true)
+    expect(openHttpBtn.text()).toContain('在接口测试页打开')
+    await openHttpBtn.trigger('click')
+    expect(workbenchRuns.activeHistoryId.console).toBe('h-ai')
+    expect(routerMocks.push).toHaveBeenCalledWith({
+      path: '/request',
+      query: { historyId: 'h-ai' },
+    })
+
+    // Verify AI badge and 「在长连接测试页打开」 button on Stream tab
     await tabs[1].trigger('click')
     expect(wrapper.find('.ai-badge').text()).toBe('AI 测试')
+    await wrapper.find('.list .row').trigger('click')
+    await flushPromises()
+    const openStreamBtn = wrapper.find('[data-testid="btn-open-stream-page"]')
+    expect(openStreamBtn.exists()).toBe(true)
+    expect(openStreamBtn.text()).toContain('在长连接测试页打开')
+    await openStreamBtn.trigger('click')
+    expect(workbenchRuns.activeHistoryId.websocket).toBe('s-ai')
+    expect(routerMocks.push).toHaveBeenCalledWith({
+      path: '/long-connection',
+      query: { historyId: 's-ai' },
+    })
 
-    // Verify AI badge on Task tab
+    // Verify 项目列表 tab shows workbench saved project and opens it in workbench
     await tabs[2].trigger('click')
-    expect(wrapper.find('.ai-badge').text()).toBe('AI 测试')
+    await flushPromises()
+    expect(wrapper.text()).toContain('工作台保存项目')
+    await wrapper.find('.list .row').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="btn-open-project-workbench"]').trigger('click')
+    expect(routerMocks.push).toHaveBeenCalledWith({ path: '/projects/proj-wb-1' })
 
     // Verify 4th tab 大模型测试: filter, detail, AI badge, and open in workbench
     await tabs[3].trigger('click')
@@ -879,15 +944,16 @@ describe('model-testing-workbench', () => {
     await wrapper.find('.list .row').trigger('click')
     await flushPromises()
 
-    expect(wrapper.find('.detail').text()).toContain('在工作台打开')
+    expect(wrapper.find('.detail').text()).toContain('在大模型测试页打开')
     expect(wrapper.find('.detail').text()).toContain('gpt-4o')
     expect(wrapper.find('.detail').text()).toContain('TTFT 68ms')
     expect(wrapper.find('.ai-badge').text()).toBe('AI 测试')
 
-    // Click 「在工作台打开」
-    const openBtn = wrapper.findAll('.detail button').find(btn => btn.text().includes('在工作台打开'))
-    expect(openBtn).toBeDefined()
-    await openBtn!.trigger('click')
+    // Click 「在大模型测试页打开」
+    const openBtn = wrapper.find('[data-testid="btn-open-model-testing-page"]')
+    expect(openBtn.exists()).toBe(true)
+    expect(openBtn.text()).toContain('在大模型测试页打开')
+    await openBtn.trigger('click')
     expect(workbenchRuns.activeHistoryId.model_testing).toBe('mt-1')
     expect(routerMocks.push).toHaveBeenCalledWith({
       path: '/model-testing',

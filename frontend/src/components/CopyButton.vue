@@ -3,6 +3,7 @@
 
 import { computed, onBeforeUnmount, ref } from 'vue'
 import { Check, Copy } from 'lucide-vue-next'
+import { copyTextToClipboard } from '@/lib/clipboard'
 
 const props = withDefaults(
   defineProps<{
@@ -18,21 +19,11 @@ const copied = ref(false)
 // 连续点击会清理旧计时器，使反馈从最后一次复制起计时。
 let timer: number | undefined
 
-/** 优先用 Clipboard API；它需要安全上下文，失败时回退到临时 textarea。 */
+/** 调用共享剪贴板工具执行复制并在成功后展示短暂视觉反馈。 */
 async function copy() {
   const value = typeof props.text === 'function' ? props.text() : props.text
-  try {
-    await navigator.clipboard.writeText(value)
-  } catch {
-    const area = document.createElement('textarea')
-    area.value = value
-    area.style.position = 'fixed'
-    area.style.opacity = '0'
-    document.body.append(area)
-    area.select()
-    document.execCommand('copy')
-    area.remove()
-  }
+  const ok = await copyTextToClipboard(value)
+  if (!ok && value) return
   copied.value = true
   window.clearTimeout(timer)
   timer = window.setTimeout(() => (copied.value = false), 1600)

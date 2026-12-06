@@ -181,7 +181,7 @@ export function useConsoleExecution(options: UseConsoleExecutionOptions): Consol
         if (controller.signal.aborted || unmounted || observerAbort !== controller) return
         if (frame.type === 'sse_start') {
           if (!responseCleared.value && !hooks.isReadOnlyReplay()) {
-            liveEvents.value ??= []
+            liveEvents.value = []
           }
           return
         }
@@ -382,12 +382,23 @@ export function useConsoleExecution(options: UseConsoleExecutionOptions): Consol
 
     try {
       const summary = await startConsoleRun(payload)
-      if (controller.signal.aborted || unmounted || generation !== sendGeneration) {
+      if (unmounted) {
+        // 切页卸载期间启动请求刚好返回：保存后台运行句柄，保障切回或查看历史时可见且可续接。
+        if (generation === sendGeneration) {
+          workbenchRuns?.setActiveRun('console', summary.id)
+          workbenchRuns?.setActiveHistory('console', summary.id)
+          consoleStore?.setActiveRun(summary.id, summary)
+          consoleStore?.setActiveHistory(summary.id)
+        }
+        return
+      }
+      if (controller.signal.aborted || generation !== sendGeneration) {
         if (activeRequest === controller) {
           activeRequest = undefined
           sending.value = false
           hooks.syncStoreState()
         }
+        void hooks.loadHistory()
         return
       }
       activeRequest = undefined

@@ -13,6 +13,8 @@ from pydantic import BaseModel
 from starlette.routing import Match
 
 from api_agent import __version__
+from api_agent.acceptance.routes import router as acceptance_router
+from api_agent.acceptance.runner import AcceptanceRunManager
 from api_agent.agent.manager import AgentManager
 from api_agent.agent.routes import router as agent_router
 from api_agent.agent.store import AgentStore
@@ -31,6 +33,9 @@ from api_agent.knowledge.routes import router as knowledge_router
 from api_agent.knowledge.service import KnowledgeBaseService
 from api_agent.llm.routes import router as llm_router
 from api_agent.llm.testing_manager import ModelTestManager
+from api_agent.memory.routes import router as memory_router
+from api_agent.memory.service import ProjectMemoryManager
+from api_agent.projects.catalog_routes import router as catalog_router
 from api_agent.projects.document_routes import router as documents_router
 from api_agent.projects.document_store import DocumentStore
 from api_agent.projects.documents import DocumentManager
@@ -154,6 +159,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             resources.push_async_callback(model_tests.shutdown)
             await model_tests.recover()
 
+            acceptance_runs = AcceptanceRunManager(database, settings, streams=streams)
+            app.state.acceptance_runs = acceptance_runs
+            resources.push_async_callback(acceptance_runs.shutdown)
+            await acceptance_runs.recover()
+
+            project_memories = ProjectMemoryManager(database)
+            app.state.project_memories = project_memories
+
             assistant_runs = AssistantRunManager(
                 database=database,
                 settings=settings,
@@ -162,14 +175,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 stream_suites=stream_suites,
                 tasks=tasks,
                 model_tests=model_tests,
+                acceptance_runs=acceptance_runs,
                 knowledge=knowledge,
+                project_memories=project_memories,
             )
             app.state.assistant_runs = assistant_runs
             resources.push_async_callback(assistant_runs.shutdown)
             yield
 
     app.router.lifespan_context = lifespan
+    app.include_router(catalog_router)
     app.include_router(projects_router)
+    app.include_router(acceptance_router)
+    app.include_router(memory_router)
     app.include_router(documents_router)
     app.include_router(console_router)
     app.include_router(streams_router)
@@ -217,7 +235,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             candidate = (frontend / path).resolve()
             if path and candidate.is_file() and frontend in candidate.parents:
                 return FileResponse(candidate)
-            return FileResponse(frontend / "index.html")
+            return FileResponse(
+                frontend / "index.html",
+                headers={"Cache-Control": "no-cache, no-store, must-revalidate"},
+            )
 
         app.router.add_api_route(
             "/{path:path}",

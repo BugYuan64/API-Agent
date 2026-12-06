@@ -34,6 +34,7 @@ from api_agent.llm.testing_schemas import (
 from api_agent.llm.tools import (
     MODEL_TESTING_TOOL_DEFINITIONS,
     discover_model_testing_models,
+    fill_model_testing_form,
     read_model_testing_sub_case,
     run_model_testing_ai_suite,
 )
@@ -614,6 +615,7 @@ async def test_model_testing_ai_tools_discover_suite_and_read_sub_case(settings,
         "discover_model_testing_models",
         "run_model_testing_ai_suite",
         "read_model_testing_sub_case",
+        "fill_model_testing_form",
     ]
 
     async with Database(settings) as db:
@@ -711,3 +713,27 @@ async def test_model_testing_ai_tools_discover_suite_and_read_sub_case(settings,
         missing = await read_model_testing_sub_case(repo, suite_res["run_id"], "r9:missing")
         assert missing["ok"] is False
         assert missing["error"] == "not_found"
+
+        # 4. Fill form tool (zero plaintext secret persistence)
+        filled = await fill_model_testing_form(
+            {
+                "base_url": "https://saved.example/v1",
+                "checks": ["availability", "streaming", "invalid_check"],
+                "use_saved_key": True,
+                "timeout_seconds": 40,
+            }
+        )
+        assert filled["ok"] is True
+        assert filled["applied_to_form"] is True
+        assert filled["scope"] == "model_testing"
+        patch = filled["form_patch"]
+        assert patch["base_url"] == "https://saved.example/v1"
+        assert patch["checks"] == ["availability", "streaming"]
+        assert patch["use_saved_key"] is True
+        assert patch["timeout_seconds"] == 40.0
+        assert "api_key" not in patch
+
+        sys_filled = await fill_model_testing_form({"use_system_base_url": True})
+        assert sys_filled["ok"] is True
+        assert sys_filled["form_patch"]["use_system_base_url"] is True
+        assert sys_filled["form_patch"]["use_saved_key"] is True

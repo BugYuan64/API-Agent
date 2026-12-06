@@ -1,5 +1,5 @@
 /** 大模型测试历史加载、回放切换、子用例只读锁定及挂载期跨页重连组合式函数。 */
-import { computed, type ComputedRef, type Ref } from 'vue'
+import { computed, watch, type ComputedRef, type Ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { HistoryBadge, HistoryEntry } from '@/components/HistoryList.vue'
 import { ApiError, describeError } from '@/api/client'
@@ -24,6 +24,7 @@ import type {
 } from '@/api/types'
 import { removeTestChat } from '@/lib/chatHistory'
 import { formatRelative } from '@/lib/format'
+import type { ModelTestingSoloPrefill } from '@/lib/soloTestHandoff'
 import {
   applyChecksToMap,
   runStatusMeta,
@@ -141,6 +142,31 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
   let historyReadAbort: AbortController | null = null
   let historyReadGeneration = 0
   let caseSelectGeneration = 0
+  let detachedPollTimer: ReturnType<typeof setTimeout> | null = null
+  const DETACHED_POLL_INTERVAL_MS = 2500
+
+  function clearDetachedPollTimer(): void {
+    if (detachedPollTimer !== null) {
+      clearTimeout(detachedPollTimer)
+      detachedPollTimer = null
+    }
+  }
+
+  /** 当探测历史存在未处于当前流订阅中的后台运行任务时，低频刷新直到终态可见。 */
+  function scheduleDetachedPollIfNeeded(): void {
+    clearDetachedPollTimer()
+    if (isUnmounted()) return
+    const observing = getObservingRunId?.() ?? null
+    const hasDetachedRunning = history.value.some(
+      (item) => (item.status === 'queued' || item.status === 'running') && item.id !== observing,
+    )
+    if (!hasDetachedRunning) return
+    detachedPollTimer = setTimeout(() => {
+      detachedPollTimer = null
+      if (isUnmounted()) return
+      void loadHistory()
+    }, DETACHED_POLL_INTERVAL_MS)
+  }
 
   /** 映射持久化探测历史到共享 HistoryList 条目（含 AI 徽标与后台运行脉动指示）。 */
   const historyEntries = computed<HistoryEntry[]>(() =>
@@ -151,7 +177,7 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
         badges.push({
           label: item.badge || 'AI 测试',
           tone: 'info',
-          title: '由 AI 助手小Y编排执行',
+          title: '由 Agent 编排执行',
         })
       }
       if (item.total_rounds > 1) {
@@ -193,6 +219,7 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
       if (!isUnmounted()) {
         history.value = page.items ?? []
         syncToStore()
+        scheduleDetachedPollIfNeeded()
       }
     } catch {
       // 历史加载失败不阻断当前配置与探测交互。
@@ -272,6 +299,7 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
         liveStage.value = 'finished'
         probingStates.value = {}
         probingChecks.value = {}
+        scheduleDetachedPollIfNeeded()
       }
     } catch (error) {
       if (!controller?.signal.aborted && !isUnmounted()) {
@@ -313,7 +341,7 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
     }
   }
 
-  /** 处理 AI 助手小Y创建/分叉新测试历史事件：立即刷新历史并订阅多轮实时探测流。 */
+  /** 处理智能助手 Agent 创建/分叉新测试历史事件：立即刷新历史并订阅多轮实时探测流。 */
   async function handleRunBound(payload: AssistantRunBoundPayload): Promise<void> {
     const historyId =
       payload.history_id
@@ -445,11 +473,75 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
     enterSubCaseReadonlyReplay(historyId, matched, block.label)
   }
 
+  /** 应用从项目工作台「单独测试」带入的模型服务配置，准备就绪后可直接拉取模型并探测。 */
+  function applySoloPrefill(prefill: ModelTestingSoloPrefill): void {
+    invalidatePendingReads()
+    detachLocalObserver()
+    exitReadonlyReplayState()
+    activeRunId.value = null
+    activeHistoryId.value = null
+    currentRun.value = null
+    workbenchRuns?.setActiveHistory('model_testing', null)
+    liveRunning.value = false
+    liveStage.value = 'idle'
+    currentRound.value = 1
+    totalRounds.value = 1
+    completedRounds.value = 0
+    cooldownRemainingMs.value = null
+    probingCompleted.value = 0
+    probingTotal.value = 0
+    probingStates.value = {}
+    probingChecks.value = {}
+    discoverMeta.value = null
+    models.value = []
+    selectedIds.value = []
+    activeModelId.value = null
+    resetFilters()
+    urlPrefix.value = ''
+    form.baseUrl = prefill.baseUrl
+    form.protocol = VALID_PROTOCOLS.has(prefill.protocol) ? prefill.protocol : 'auto'
+    draftVersion.value += 1
+    syncToStore()
+    scheduleDetachedPollIfNeeded()
+    toast.push(
+      'success',
+      '已自动填入单独测试数据',
+      `用例「${prefill.caseName}」，点击「拉取模型列表」即可开始测试`,
+    )
+  }
+
+  if (route) {
+    watch(
+      () => route.query?.historyId,
+      (next) => {
+        const id =
+          typeof next === 'string' && next.trim()
+            ? next.trim()
+            : Array.isArray(next) && typeof next[0] === 'string' && next[0].trim()
+              ? next[0].trim()
+              : null
+        if (id && id !== activeHistoryId.value) {
+          void selectHistory(id, { preserveReplay: false }).then(() => {
+            if (router && typeof router.replace === 'function') {
+              void router.replace({ path: '/model-testing', query: {} }).catch(() => {})
+            }
+          })
+        }
+      },
+    )
+  }
+
   /** 切回本页或从「执行结果」跳转打开时，自动恢复历史上下文并重连后台在跑任务。 */
   async function restoreAndReconnectOnMount(onLoadSavedDefaults: () => Promise<void>): Promise<void> {
     void onLoadSavedDefaults()
     await loadHistory()
     if (isUnmounted()) return
+
+    const soloPrefill = workbenchRuns?.consumeSoloPrefill('model_testing') ?? null
+    if (soloPrefill && soloPrefill.scope === 'model_testing') {
+      applySoloPrefill(soloPrefill)
+      return
+    }
 
     const rawQueryId = route?.query?.historyId
     const queryHistoryId =
@@ -467,6 +559,8 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
       if (router && typeof router.replace === 'function') {
         void router.replace({ path: '/model-testing', query: {} }).catch(() => {})
       }
+      // 显式按 historyId 打开时不让其他后台在跑任务抢占当前查看记录；若本记录正在运行，selectHistory 已自动接管观察流。
+      return
     } else if (
       storeRequestedHistoryId
       && storeRequestedHistoryId !== currentRun.value?.id
@@ -552,6 +646,7 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
 
   /** 卸载时中止本地历史读取并失效挂起的子用例选择。 */
   function abortHistoryOnUnmount(): void {
+    clearDetachedPollTimer()
     caseSelectGeneration += 1
     if (historyReadAbort) {
       historyReadAbort.abort()
@@ -565,6 +660,8 @@ export function useModelTestingHistory(options: UseModelTestingHistoryOptions) {
     loadHistory,
     applyRunDetail,
     selectHistory,
+    applySoloPrefill,
+    scheduleDetachedPollIfNeeded,
     handleDeleteHistory,
     handleRunBound,
     handleRunCompleted,

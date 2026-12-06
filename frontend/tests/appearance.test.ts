@@ -23,6 +23,7 @@ import {
   savePalette,
 } from '@/lib/palette'
 import { COLOR_LABELS } from '@/lib/palettePresets'
+import { COPY } from '@/lib/copy'
 
 const routeState = reactive({ path: '/testcases' })
 
@@ -59,18 +60,18 @@ function contrastRatio(foreground: string, background: string): number {
 
 describe('appearance, theme palette, and AppSidebar', () => {
   it('theme and collapsed preference survive reload and reject unknown persisted values', () => {
-    expect(readTheme()).toBe('dark')
+    expect(readTheme()).toBe('light')
     expect(readSidebarCollapsed()).toBe(false)
-    writeTheme('light')
+    writeTheme('dark')
     writeSidebarCollapsed(true)
     initializeAppearance()
-    expect(readTheme()).toBe('light')
-    expect(document.documentElement.dataset.theme).toBe('light')
+    expect(readTheme()).toBe('dark')
+    expect(document.documentElement.dataset.theme).toBe('dark')
     expect(readSidebarCollapsed()).toBe(true)
 
     window.localStorage.setItem(THEME_STORAGE_KEY, 'invalid')
     window.localStorage.setItem(SIDEBAR_STORAGE_KEY, 'yes')
-    expect(readTheme()).toBe('dark')
+    expect(readTheme()).toBe('light')
     expect(readSidebarCollapsed()).toBe(false)
   })
 
@@ -81,12 +82,12 @@ describe('appearance, theme palette, and AppSidebar', () => {
     vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
       throw new Error('Storage denied')
     })
-    expect(readTheme()).toBe('dark')
+    expect(readTheme()).toBe('light')
     expect(readSidebarCollapsed()).toBe(false)
-    expect(() => writeTheme('light')).not.toThrow()
+    expect(() => writeTheme('dark')).not.toThrow()
     expect(() => writeSidebarCollapsed(true)).not.toThrow()
-    applyTheme('light')
-    expect(document.documentElement.dataset.theme).toBe('light')
+    applyTheme('dark')
+    expect(document.documentElement.dataset.theme).toBe('dark')
   })
 
   it('theme switching uses a view transition when supported', () => {
@@ -104,64 +105,191 @@ describe('appearance, theme palette, and AppSidebar', () => {
     expect(document.documentElement.dataset.theme).toBe('light')
   })
 
-  it('theme and sidebar transitions explicitly retain motion under reduced-motion preferences', () => {
+  it('theme, compact sidebar, and right history rail transitions explicitly retain motion under reduced-motion preferences', () => {
     const tokens = fs.readFileSync(path.join(FRONTEND_ROOT, 'src/styles/tokens.css'), 'utf8')
     const base = fs.readFileSync(path.join(FRONTEND_ROOT, 'src/styles/base.css'), 'utf8')
     const sidebar = fs.readFileSync(path.join(FRONTEND_ROOT, 'src/components/AppSidebar.vue'), 'utf8')
+    const workspace = fs.readFileSync(path.join(FRONTEND_ROOT, 'src/components/TestWorkspace.vue'), 'utf8')
     expect(tokens).toMatch(/prefers-reduced-motion: reduce[\s\S]*?transition-duration: 0\.01ms/)
     expect(base).toMatch(/prefers-reduced-motion: reduce[\s\S]*?view-transition-group\(root\)[\s\S]*?760ms !important/)
     expect(sidebar).toMatch(/prefers-reduced-motion: reduce[\s\S]*?\.sidebar[\s\S]*?transition-duration: 560ms !important/)
-    expect(sidebar).toMatch(/transition: width 560ms cubic-bezier/)
+    expect(workspace).toMatch(/transition: grid-template-columns 560ms cubic-bezier/)
+    expect(workspace).toMatch(/prefers-reduced-motion: reduce[\s\S]*?transition-duration: 560ms !important/)
   })
 
-  it('theme and logo collapse controls do not navigate, remove separate collapse button and show project tooltip bubble', async () => {
-    routeState.path = '/testcases'
+  it('sidebar stays permanently compact without expand state, uses Brand Logo for 首页 instead of a duplicate Home icon, puts theme toggle beside nav buttons, and syncs theme', async () => {
+    routeState.path = '/workbench'
     const wrapper = mount(AppSidebar)
     try {
-      const expanded = wrapper.html()
-      expect(expanded).toMatch(/aria-label="切换亮色主题"/)
-      expect(wrapper.find('.brand-trigger').attributes('aria-expanded')).toBe('true')
+      const initial = wrapper.html()
+      expect(wrapper.classes()).toContain('sidebar-compact')
+      expect(wrapper.classes()).not.toContain('sidebar-collapsed')
+      expect(wrapper.find('.sidebar-label').exists()).toBe(false)
+      expect(wrapper.find('.sidebar-foot').exists()).toBe(false)
+      expect(wrapper.find('nav .sidebar-control').exists()).toBe(true)
+      expect(initial).toMatch(/aria-label="切换暗色主题"/)
       expect(wrapper.find('.brand-tooltip').attributes('role')).toBe('tooltip')
-      expect(expanded).toContain('API-Agent · API 工作台')
+      expect(initial).toContain('API-Agent · API 工作台')
       expect(wrapper.find('.sidebar-toggle').exists()).toBe(false)
-      expect(wrapper.find('.brand-text').exists()).toBe(false)
-      expect(wrapper.find('a[href="/testcases"]').attributes('aria-current')).toBe('page')
+      expect(wrapper.find('a[href="/workbench"]').attributes('aria-current')).toBe('page')
       expect(wrapper.findAll('[aria-current="page"]')).toHaveLength(1)
 
-      await wrapper.find('.brand-trigger').trigger('click')
-      await wrapper.find('button[aria-label="切换亮色主题"]').trigger('click')
+      // /projects/:projectId highlights 工作台 rather than Brand Logo homepage
+      routeState.path = '/projects/proj-1'
+      await nextTick()
+      expect(wrapper.find('a[href="/workbench"]').attributes('aria-current')).toBe('page')
+      expect(wrapper.find('a.brand-trigger').attributes('aria-current')).toBeUndefined()
+
+      routeState.path = '/workbench'
+      await nextTick()
+      await wrapper.find('button[aria-label="切换暗色主题"]').trigger('click')
       await nextTick()
 
-      const collapsed = wrapper.html()
-      expect(routeState.path).toBe('/testcases')
-      expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('light')
-      expect(window.localStorage.getItem(SIDEBAR_STORAGE_KEY)).toBe('true')
-      expect(document.documentElement.dataset.theme).toBe('light')
-      expect(wrapper.classes()).toContain('sidebar-collapsed')
-      expect(wrapper.find('.brand-trigger').attributes('aria-expanded')).toBe('false')
-      expect(collapsed).toMatch(/aria-label="切换暗色主题"/)
+      const afterToggle = wrapper.html()
+      expect(routeState.path).toBe('/workbench')
+      expect(window.localStorage.getItem(THEME_STORAGE_KEY)).toBe('dark')
+      expect(document.documentElement.dataset.theme).toBe('dark')
+      expect(afterToggle).toMatch(/aria-label="切换亮色主题"/)
 
-      const expandedHrefs = [...expanded.matchAll(/href="([^"]+)"/g)].map(m => m[1])
-      const collapsedHrefs = [...collapsed.matchAll(/href="([^"]+)"/g)].map(m => m[1])
-      expect(collapsedHrefs).toEqual(expandedHrefs)
-      expect(collapsedHrefs).not.toContain('/executions')
-      expect(collapsedHrefs).not.toContain('/projects')
+      // Brand logo links directly to /projects homepage, marks active on /projects, scrolls .showcase-home to top, and separates icon categories
+      const brandLink = wrapper.find('a.brand-trigger')
+      expect(brandLink.exists()).toBe(true)
+      expect(brandLink.attributes('href')).toBe('/projects')
+      const groups = wrapper.findAll('nav .nav-group').map(g => g.attributes('data-nav-group'))
+      expect(groups).toEqual(['project', 'single-tests', 'model-testing', 'records', 'settings', 'appearance'])
+      expect(wrapper.findAll('nav .nav-divider')).toHaveLength(5)
 
-      for (const label of ['接口测试', '长连接测试', '智能群测', '大模型测试', '执行结果', '系统设置']) {
-        expect(collapsed).toContain(`title="${label}"`)
-        expect(collapsed).toContain(`aria-label="${label}"`)
+      const mainEl = document.createElement('main')
+      mainEl.className = 'content'
+      const showcaseEl = document.createElement('div')
+      showcaseEl.className = 'showcase-home'
+      const scrollSpy = vi.fn()
+      showcaseEl.scrollTo = scrollSpy
+      mainEl.appendChild(showcaseEl)
+      document.body.appendChild(mainEl)
+      try {
+        routeState.path = '/projects'
+        await nextTick()
+        expect(brandLink.attributes('aria-current')).toBe('page')
+        expect(brandLink.classes()).toContain('brand-trigger-active')
+        await brandLink.trigger('click')
+        expect(scrollSpy).toHaveBeenCalledWith({ top: 0, behavior: 'smooth' })
+      } finally {
+        mainEl.remove()
+        routeState.path = '/workbench'
+        await nextTick()
       }
-      expect(collapsed).toContain('API 工作台')
-      expect(collapsed).toContain('点击展开侧边栏')
-      expect(collapsed).toContain('单点测试')
 
-      // External theme change (e.g. ThemePaletteSettings "切换到暗色主题实时查看") syncs sidebar label
-      transitionTheme('dark')
+      const navHrefs = wrapper.findAll('nav a').map(el => el.attributes('href'))
+      expect(navHrefs).not.toContain('/projects')
+      expect(navHrefs).not.toContain('/executions')
+      expect(navHrefs).not.toContain('/testcases')
+      expect(navHrefs[0]).toBe('/workbench')
+      expect(navHrefs).toContain('/long-connection')
+
+      for (const label of ['工作台', '接口测试', '实时测试', '大模型测试', '执行结果', '系统设置']) {
+        expect(afterToggle).toContain(`aria-label="${label}"`)
+        expect(afterToggle).not.toContain(`title="${label}"`)
+      }
+      expect(afterToggle).not.toContain('aria-label="首页展示"')
+      expect(afterToggle).toContain('API 工作台')
+      expect(afterToggle).toContain(COPY.sidebarTooltips.brand)
+      expect(afterToggle).toContain('点击返回首页展示')
+
+      // External theme change (e.g. ThemePaletteSettings "切换到亮色主题实时查看") syncs sidebar label
+      transitionTheme('light')
       await nextTick()
       await nextTick()
-      expect(wrapper.find('button[aria-label="切换亮色主题"]').exists()).toBe(true)
+      expect(wrapper.find('button[aria-label="切换暗色主题"]').exists()).toBe(true)
     } finally {
       wrapper.unmount()
+    }
+  })
+
+  it('sidebar hover and focus bubbles show concrete feature descriptions (including 实时测试 and theme button) and clamp near bottom', async () => {
+    vi.useFakeTimers()
+    routeState.path = '/request'
+    const wrapper = mount(AppSidebar)
+    try {
+      const tooltip = wrapper.find('.sidebar-tooltip')
+      expect(tooltip.attributes('role')).toBe('tooltip')
+      expect(tooltip.classes()).not.toContain('is-visible')
+
+      // Mouse hover over nav item shows feature description after brief debounce
+      const requestLink = wrapper.find('nav a[href="/request"]')
+      await requestLink.trigger('mouseenter')
+      expect(tooltip.classes()).not.toContain('is-visible')
+      vi.advanceTimersByTime(190)
+      await nextTick()
+      await nextTick()
+
+      expect(tooltip.classes()).toContain('is-visible')
+      expect(tooltip.text()).toContain('接口测试')
+      expect(tooltip.text()).toContain(COPY.sidebarTooltips.request)
+      expect(requestLink.attributes('aria-describedby')).toBe('sidebar-nav-tooltip')
+
+      // Switching directly to other nav items updates immediately without flickering closed
+      const navChecks: Array<[string, string, string]> = [
+        ['/workbench', '工作台', COPY.sidebarTooltips.workbench],
+        ['/long-connection', '实时测试', COPY.sidebarTooltips.websocket],
+        ['/model-testing', '大模型测试', COPY.sidebarTooltips.modelTesting],
+        ['/history', '执行结果', COPY.sidebarTooltips.executionResults],
+        ['/settings', '系统设置', COPY.sidebarTooltips.systemSettings],
+      ]
+      for (const [href, label, description] of navChecks) {
+        const link = wrapper.find(`nav a[href="${href}"]`)
+        await link.trigger('mouseenter')
+        await nextTick()
+        await nextTick()
+        expect(tooltip.classes()).toContain('is-visible')
+        expect(tooltip.text()).toContain(label)
+        expect(tooltip.text()).toContain(description)
+        expect(link.attributes('aria-describedby')).toBe('sidebar-nav-tooltip')
+      }
+
+      // Theme control near bottom clamps tooltip inside sidebar height and updates reactively on theme switch
+      const sidebarEl = wrapper.element as HTMLElement
+      const themeBtn = wrapper.find('.sidebar-control')
+      const tipEl = tooltip.element as HTMLElement
+      vi.spyOn(sidebarEl, 'getBoundingClientRect').mockReturnValue({
+        top: 0, bottom: 800, left: 0, right: 206, width: 206, height: 800, x: 0, y: 0, toJSON: () => ({}),
+      })
+      vi.spyOn(themeBtn.element, 'getBoundingClientRect').mockReturnValue({
+        top: 755, bottom: 788, left: 9, right: 197, width: 188, height: 33, x: 9, y: 755, toJSON: () => ({}),
+      })
+      Object.defineProperty(tipEl, 'offsetHeight', { configurable: true, value: 84 })
+
+      await themeBtn.trigger('mouseenter')
+      await nextTick()
+      await nextTick()
+      expect(tooltip.text()).toContain('切换暗色主题')
+      expect(tooltip.text()).toContain(COPY.sidebarTooltips.themeToDark)
+      expect(Number.parseFloat(tipEl.style.top)).toBeLessThanOrEqual(800 - 84 - 10)
+      expect(Number.parseFloat(tipEl.style.getPropertyValue('--tooltip-arrow-top'))).toBeGreaterThanOrEqual(14)
+
+      // Escape dismisses visible tooltip; focus alone MUST NOT reopen tooltip (hover-only prevents window-return popup)
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))
+      await nextTick()
+      expect(tooltip.classes()).not.toContain('is-visible')
+
+      await themeBtn.trigger('focus')
+      await nextTick()
+      await nextTick()
+      expect(tooltip.classes()).not.toContain('is-visible')
+
+      // Hovering again shows tooltip, and moving to brand logo clears nav tooltip immediately
+      await themeBtn.trigger('mouseenter')
+      vi.advanceTimersByTime(200)
+      await nextTick()
+      await nextTick()
+      expect(tooltip.classes()).toContain('is-visible')
+
+      await wrapper.find('.brand-trigger').trigger('mouseenter')
+      await nextTick()
+      expect(tooltip.classes()).not.toContain('is-visible')
+    } finally {
+      wrapper.unmount()
+      vi.useRealTimers()
     }
   })
 
@@ -207,10 +335,10 @@ describe('appearance, theme palette, and AppSidebar', () => {
     const html = fs.readFileSync(path.join(FRONTEND_ROOT, 'index.html'), 'utf8')
     const script = html.match(/<script>([\s\S]*?)<\/script>/)?.[1] ?? ''
     for (const [stored, expected] of [
-      [null, 'dark'],
+      [null, 'light'],
       ['dark', 'dark'],
       ['light', 'light'],
-      ['wrong', 'dark'],
+      ['wrong', 'light'],
     ] as const) {
       const doc = { documentElement: { dataset: {} as Record<string, string> } }
       new Function('localStorage', 'document', script)({ getItem: () => stored }, doc)

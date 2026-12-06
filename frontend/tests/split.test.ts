@@ -189,10 +189,10 @@ function mountMeasuredWorkspace(saved = true, initialWidth = 850) {
   const splits = () => wrapper.findAllComponents(ResizableSplit)
   const readWidths = () => {
     const [outerSplit, , editorSplit] = splits()
-    const history = outerSplit.props('size')
+    const mainWidth = outerSplit.props('size')
     const editor = editorSplit.props('size')
     const total = Number.parseFloat((outerSplit.element as HTMLElement).style.maxWidth)
-    return { history, editor, results: total - history - editor }
+    return { history: total - mainWidth, editor, results: mainWidth - editor }
   }
   const resize = async (nextWidth: number) => {
     width = nextWidth
@@ -318,9 +318,10 @@ describe('split panes, layout bounds, and settings/modal regressions', () => {
     await nextTick()
     expect(workspace.readWidths()).toEqual({ history: 200, editor: 660, results: 440 })
 
-    outerSplit.vm.$emit('update:size', 240)
+    // Right-side history divider trades width directly with its adjacent neighbor (results)
+    outerSplit.vm.$emit('update:size', 1060)
     await nextTick()
-    expect(workspace.readWidths()).toEqual({ history: 240, editor: 620, results: 440 })
+    expect(workspace.readWidths()).toEqual({ history: 240, editor: 660, results: 400 })
     expect(window.localStorage.getItem('history')).toBe('205')
     expect(window.localStorage.getItem('editor')).toBe('325')
     expect(window.localStorage.getItem('editor.second')).toBe('320')
@@ -328,8 +329,8 @@ describe('split panes, layout bounds, and settings/modal regressions', () => {
     outerSplit.vm.$emit('size-commit')
     await nextTick()
     expect(window.localStorage.getItem('history')).toBe('240')
-    expect(window.localStorage.getItem('editor')).toBe('620')
-    expect(window.localStorage.getItem('editor.second')).toBe('440')
+    expect(window.localStorage.getItem('editor')).toBe('660')
+    expect(window.localStorage.getItem('editor.second')).toBe('400')
   })
 
   test('a fresh workspace opens with minimum history width and minimum assistant height', async () => {
@@ -633,10 +634,10 @@ describe('split panes, layout bounds, and settings/modal regressions', () => {
     )
     expect(source).toMatch(/\.split-handle:hover > \.split-grip/)
 
-    expect(source).toMatch(/\.split-horizontal > \.split-handle > \.split-grip \{[\s\S]*?width: 2px;/)
-    expect(source).toMatch(/\.split-vertical > \.split-handle > \.split-grip \{[\s\S]*?height: 2px;/)
-    expect(source).toMatch(/background: var\(--border-strong\)/)
-    expect(source).toMatch(/opacity: 0\.9/)
+    expect(source).toMatch(/\.split-horizontal > \.split-handle > \.split-grip \{[\s\S]*?width: 1px;/)
+    expect(source).toMatch(/\.split-vertical > \.split-handle > \.split-grip \{[\s\S]*?height: 1px;/)
+    expect(source).toMatch(/background: var\(--border-subtle\)/)
+    expect(source).toMatch(/opacity: 0\.55/)
 
     expect(source).not.toMatch(/\.split-handle:hover::before/)
     expect(source).not.toMatch(/\.split-handle:focus-visible::before/)
@@ -855,5 +856,58 @@ describe('split panes, layout bounds, and settings/modal regressions', () => {
     await wrapper.setProps({ open: false })
     await nextTick()
     expect(document.body.style.overflow).toBe('')
+  })
+
+  test('SettingsView organizes all sections into four accessible tabs and switches panels cleanly', async () => {
+    const pinia = createPinia()
+    setActivePinia(pinia)
+    const wrapper = trackMount(
+      mount(SettingsView, {
+        global: {
+          plugins: [pinia],
+          stubs: {
+            Teleport: true,
+            ThemePaletteSettings: true,
+            KnowledgeBaseSettings: true,
+            TestSettingsFields: true,
+            TestSkillSettingsCard: true,
+          },
+        },
+      }),
+    )
+    await flushPromises()
+
+    const tabs = wrapper.findAll('[role="tab"]')
+    expect(tabs.map((t) => t.text())).toEqual([
+      '模型与知识',
+      '测试与引擎',
+      '外观与交互',
+      '系统与会话',
+    ])
+
+    // Default tab is models
+    expect(wrapper.find('[data-testid="settings-tab-models"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-testid="settings-panel-models"]').isVisible()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-panel-testing"]').isVisible()).toBe(false)
+    expect(wrapper.find('[data-testid="settings-panel-appearance"]').isVisible()).toBe(false)
+    expect(wrapper.find('[data-testid="settings-panel-system"]').isVisible()).toBe(false)
+
+    // Click each remaining tab and verify single visible panel
+    await wrapper.find('[data-testid="settings-tab-testing"]').trigger('click')
+    expect(wrapper.find('[data-testid="settings-panel-testing"]').isVisible()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-panel-models"]').isVisible()).toBe(false)
+
+    await wrapper.find('[data-testid="settings-tab-appearance"]').trigger('click')
+    expect(wrapper.find('[data-testid="settings-panel-appearance"]').isVisible()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-panel-testing"]').isVisible()).toBe(false)
+
+    await wrapper.find('[data-testid="settings-tab-system"]').trigger('click')
+    expect(wrapper.find('[data-testid="settings-panel-system"]').isVisible()).toBe(true)
+    expect(wrapper.find('[data-testid="settings-panel-appearance"]').isVisible()).toBe(false)
+
+    // Keyboard ArrowRight wraps back from system -> models
+    await wrapper.find('[data-testid="settings-tab-system"]').trigger('keydown', { key: 'ArrowRight' })
+    expect(wrapper.find('[data-testid="settings-tab-models"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-testid="settings-panel-models"]').isVisible()).toBe(true)
   })
 })

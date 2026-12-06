@@ -11,7 +11,7 @@ from api_agent.assistant.models import PageScope
 from api_agent.infrastructure.api import ApiInput, ApiModel
 from api_agent.tasks.chat import MAX_CURRENT_TEST_BYTES, ReviewMessage
 
-MAX_ASSISTANT_MESSAGES = 20
+MAX_ASSISTANT_MESSAGES = 24
 MAX_ASSISTANT_SETTINGS_BYTES = 65_536
 MAX_ASSISTANT_BASE_CATALOG_BYTES = 524_288
 MAX_MIGRATE_MESSAGE_BLOCKS = 50
@@ -102,6 +102,7 @@ class AssistantActiveRunItem(ApiModel):
     tool: str | None = None
     started_at: str | None = None
     child_run_id: str | None = None
+    pending_user_message: str | None = None
 
 
 class AssistantActiveRunsResponse(ApiModel):
@@ -142,6 +143,9 @@ class AssistantThreadResponse(ApiModel):
     created_at: str | None = None
     updated_at: str | None = None
     active_run_id: str | None = None
+    pending_user_message: str | None = None
+    summary_text: str = ""
+    compressed_rounds: int = 0
     messages: list[AssistantMessageItem] = Field(default_factory=list)
 
 

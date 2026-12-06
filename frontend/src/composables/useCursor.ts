@@ -6,6 +6,7 @@
  * - 仅在真正长按进入分栏拖动（body.split-dragging）、触控输入、窗口失焦、页面隐藏及卸载时自动退让。
  */
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { createGreenTextHighlighter } from '@/lib/greenTextHighlight'
 import { useMotionSettings } from '@/lib/motionSettings'
 
 const CAPTURE_PASSIVE: AddEventListenerOptions = { capture: true, passive: true }
@@ -36,18 +37,116 @@ function isSplitDragging(): boolean {
   return typeof document !== 'undefined' && document.body.classList.contains('split-dragging')
 }
 
+/**
+ * 几何判定指针是否落在某个滚动容器（含根视口）的原生滚动条区域内。
+ * Chromium 拖动原生滚动条时会吞掉全部 pointermove/mousemove 事件，
+ * 及时退让给系统原生光标可避免自定义光标卡死在原位。
+ */
+function isPointOnElementScrollbar(
+  el: Element,
+  clientX: number,
+  clientY: number,
+  tolerance = 0,
+): boolean {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return false
+  if (el === document.documentElement || el === document.body) {
+    const root = document.documentElement
+    const rootV = window.innerWidth - root.clientWidth
+    if (
+      root.clientWidth > 0 &&
+      root.scrollHeight > root.clientHeight &&
+      rootV >= 5 &&
+      rootV <= 32 &&
+      clientX >= root.clientWidth - tolerance
+    ) {
+      return true
+    }
+    const rootH = window.innerHeight - root.clientHeight
+    if (
+      root.clientHeight > 0 &&
+      root.scrollWidth > root.clientWidth &&
+      rootH >= 5 &&
+      rootH <= 32 &&
+      clientY >= root.clientHeight - tolerance
+    ) {
+      return true
+    }
+    return false
+  }
+  if (!(el instanceof HTMLElement)) return false
+  const dw = el.offsetWidth - el.clientWidth
+  const dh = el.offsetHeight - el.clientHeight
+  const hasVBar = el.clientWidth > 0 && dw >= 5 && dw <= 32 && el.scrollHeight > el.clientHeight
+  const hasHBar = el.clientHeight > 0 && dh >= 5 && dh <= 32 && el.scrollWidth > el.clientWidth
+  if (!hasVBar && !hasHBar) return false
+
+  const rect = el.getBoundingClientRect()
+  if (hasVBar) {
+    const contentRight = rect.left + el.clientLeft + el.clientWidth
+    const inY = clientY >= rect.top - tolerance && clientY <= rect.bottom + tolerance
+    if (
+      inY &&
+      rect.right - contentRight >= 5 &&
+      clientX >= contentRight - tolerance &&
+      clientX <= rect.right + tolerance
+    ) {
+      return true
+    }
+    if (
+      inY &&
+      el.clientLeft >= 5 &&
+      clientX >= rect.left - tolerance &&
+      clientX <= rect.left + el.clientLeft + tolerance
+    ) {
+      return true
+    }
+  }
+  if (hasHBar) {
+    const contentBottom = rect.top + el.clientTop + el.clientHeight
+    const inX = clientX >= rect.left - tolerance && clientX <= rect.right + tolerance
+    if (
+      inX &&
+      rect.bottom - contentBottom >= 5 &&
+      clientY >= contentBottom - tolerance &&
+      clientY <= rect.bottom + tolerance
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function isEventOnScrollbar(event: MouseEvent | PointerEvent): boolean {
+  if (typeof document === 'undefined') return false
+  let el: Element | null =
+    event.target instanceof Element
+      ? event.target
+      : event.target instanceof Node
+        ? event.target.parentElement
+        : null
+  while (el) {
+    if (isPointOnElementScrollbar(el, event.clientX, event.clientY)) return true
+    el = el.parentElement
+  }
+  return isPointOnElementScrollbar(document.documentElement, event.clientX, event.clientY)
+}
+
 export function useCursor() {
   const dot = ref<HTMLElement | null>(null)
   const ring = ref<HTMLElement | null>(null)
   const ripple = ref<HTMLElement | null>(null)
   const { settings: motion } = useMotionSettings()
+  const textHighlighter = createGreenTextHighlighter()
 
   let pointerQuery: MediaQueryList | null = null
   let bodyObserver: MutationObserver | null = null
-  let enabled = false
+  let cursorEnabled = false
+  let lensEnabled = false
   let shown = false
+  let hasPointerPos = false
   let pressed = false
   let pressedAt = 0
+  let lastWheelAt = 0
   let releaseTimer: number | null = null
   let rippleTimer: number | null = null
   let raf: number | null = null
@@ -99,7 +198,7 @@ export function useCursor() {
   /** 逐帧推进追赶与弹性按压物理，收敛后自动停帧以节省性能。 */
   function frame(now: number): void {
     raf = null
-    if (!shown || !enabled || !dot.value || !ring.value) return
+    if (!shown || !cursorEnabled || !dot.value || !ring.value) return
 
     const rawDt = previousTime ? (now - previousTime) / 1000 : 1 / 60
     previousTime = now
@@ -128,7 +227,7 @@ export function useCursor() {
   }
 
   function start(): void {
-    if (raf !== null || !shown || !enabled) return
+    if (raf !== null || !shown || !cursorEnabled) return
     raf = window.requestAnimationFrame(frame)
   }
 
@@ -136,7 +235,7 @@ export function useCursor() {
     pressed = nextPressed
     targetScale = pressed ? PRESS_SCALE : REST_SCALE
     ring.value?.classList.toggle('is-down', pressed)
-    if (shown && enabled) start()
+    if (shown && cursorEnabled) start()
   }
 
   function finishRelease(): void {
@@ -160,74 +259,8 @@ export function useCursor() {
     }, RIPPLE_DURATION_MS)
   }
 
-  /** 鼠标事件统一显示圆点与光圈；触控输入或真正进入分栏拖拽时平滑退让给系统光标。 */
-  function onPointer(event: PointerEvent): boolean {
-    if (event.pointerType && event.pointerType !== 'mouse') {
-      hide()
-      return false
-    }
-    if (!enabled || !dot.value || !ring.value || isSplitDragging()) {
-      hide()
-      return false
-    }
-    mx = event.clientX
-    my = event.clientY
-    if (!shown) {
-      shown = true
-      rx = mx
-      ry = my
-      scale = REST_SCALE
-      targetScale = REST_SCALE
-      scaleVel = 0
-      previousTime = 0
-      applyTransforms()
-      dot.value.classList.add('is-visible')
-      ring.value.classList.add('is-visible')
-      document.body.classList.add('has-cursor')
-    }
-    start()
-    return true
-  }
-
-  function onPointerMove(event: PointerEvent): void {
-    if (!onPointer(event)) return
-    // 兜底：若原生拖拽或菜单吞掉了 pointerup，则在左键松开后的移动时自动弹回。
-    if (pressed && releaseTimer === null && (event.buttons & 1) === 0) {
-      finishRelease()
-    }
-  }
-
-  function onPointerDown(event: PointerEvent): void {
-    if (!onPointer(event)) return
-    if (event.button !== 0) return
-    triggerRipple(mx, my)
-    clearReleaseTimer()
-    pressedAt = performance.now()
-    if (pressed) {
-      scaleVel = Math.min(scaleVel, -1.2)
-      start()
-    } else {
-      setPressed(true)
-    }
-  }
-
-  function onPointerUp(event: PointerEvent): void {
-    if ((event.pointerType && event.pointerType !== 'mouse') || !pressed) return
-    const remaining = MIN_PRESS_MS - (performance.now() - pressedAt)
-    if (remaining <= 0) {
-      finishRelease()
-    } else {
-      clearReleaseTimer()
-      releaseTimer = window.setTimeout(finishRelease, remaining)
-    }
-  }
-
-  function onPointerCancel(): void {
-    finishRelease()
-  }
-
-  /** 隐藏后取消逐帧任务并复位物理状态，恢复系统原生光标（幂等，避免重复改写 body.class 触发观察器死循环）。 */
-  function hide(): void {
+  /** 仅隐藏自定义光标圆点/外圈并归还系统光标（幂等，避免重复改写 body.class 触发观察器死循环）。 */
+  function hideCursor(): void {
     const hasCursorClass = typeof document !== 'undefined' && document.body.classList.contains('has-cursor')
     if (!shown && !pressed && raf === null && releaseTimer === null && rippleTimer === null && !hasCursorClass) {
       return
@@ -250,17 +283,145 @@ export function useCursor() {
     }
   }
 
+  /** 鼠标事件统一驱动圆点/光圈与纯文字变绿高亮；触控输入、滚动条区域或分栏拖拽时平滑退让。 */
+  function onPointer(event: PointerEvent): boolean {
+    if (event.pointerType && event.pointerType !== 'mouse') {
+      hide()
+      return false
+    }
+    if ((!cursorEnabled && !lensEnabled) || isSplitDragging() || isEventOnScrollbar(event)) {
+      hide()
+      return false
+    }
+    mx = event.clientX
+    my = event.clientY
+    hasPointerPos = true
+
+    if (lensEnabled) {
+      textHighlighter.update(mx, my, motion.greenTextRadius)
+    } else {
+      textHighlighter.clear()
+    }
+
+    if (cursorEnabled && dot.value && ring.value) {
+      if (!shown) {
+        shown = true
+        rx = mx
+        ry = my
+        scale = REST_SCALE
+        targetScale = REST_SCALE
+        scaleVel = 0
+        previousTime = 0
+        applyTransforms()
+        dot.value.classList.add('is-visible')
+        ring.value.classList.add('is-visible')
+        document.body.classList.add('has-cursor')
+      }
+      start()
+    } else {
+      hideCursor()
+    }
+    return true
+  }
+
+  function onPointerMove(event: PointerEvent): void {
+    if (!onPointer(event)) return
+    // 兜底：若原生拖拽或菜单吞掉了 pointerup，则在左键松开后的移动时自动弹回。
+    if (pressed && releaseTimer === null && (event.buttons & 1) === 0) {
+      finishRelease()
+    }
+  }
+
+  function onPointerDown(event: PointerEvent): void {
+    if (!onPointer(event)) return
+    if (!cursorEnabled || event.button !== 0) return
+    triggerRipple(mx, my)
+    clearReleaseTimer()
+    pressedAt = performance.now()
+    if (pressed) {
+      scaleVel = Math.min(scaleVel, -1.2)
+      start()
+    } else {
+      setPressed(true)
+    }
+  }
+
+  function onMouseDown(event: MouseEvent): void {
+    if (isEventOnScrollbar(event)) {
+      hide()
+    }
+  }
+
+  function onWheel(): void {
+    lastWheelAt = performance.now()
+  }
+
+  function onPointerUp(event: PointerEvent): void {
+    if ((event.pointerType && event.pointerType !== 'mouse') || !pressed) return
+    const remaining = MIN_PRESS_MS - (performance.now() - pressedAt)
+    if (remaining <= 0) {
+      finishRelease()
+    } else {
+      clearReleaseTimer()
+      releaseTimer = window.setTimeout(finishRelease, remaining)
+    }
+  }
+
+  function onPointerCancel(): void {
+    hide()
+  }
+
+  function onScroll(event: Event): void {
+    if (shown) {
+      const targetEl =
+        event.target === document
+          ? document.documentElement
+          : event.target instanceof Element
+            ? event.target
+            : null
+      const draggedWithoutWheel = pressed && performance.now() - lastWheelAt > 120
+      const nearTargetScrollbar =
+        targetEl !== null && isPointOnElementScrollbar(targetEl, mx, my, 4)
+      if (draggedWithoutWheel || nearTargetScrollbar) {
+        hide()
+        return
+      }
+    }
+    if (!lensEnabled || !hasPointerPos || isSplitDragging()) return
+    textHighlighter.update(mx, my, motion.greenTextRadius, true)
+  }
+
+  /** 隐藏后取消逐帧任务并复位物理状态，同步清空纯文字变绿高亮并恢复系统原生光标。 */
+  function hide(): void {
+    hasPointerPos = false
+    textHighlighter.clear()
+    hideCursor()
+  }
+
   function syncPreferences(): void {
     const fine = Boolean(pointerQuery?.matches)
-    enabled = fine && motion.customCursor
-    if (!enabled || (typeof document !== 'undefined' && document.hidden)) {
+    cursorEnabled = fine && motion.customCursor
+    lensEnabled = fine && motion.greenTextLens
+    if (typeof document !== 'undefined' && document.hidden) {
       hide()
-    } else {
+      return
+    }
+    if (!lensEnabled) {
+      textHighlighter.clear()
+    } else if (hasPointerPos && !isSplitDragging()) {
+      textHighlighter.update(mx, my, motion.greenTextRadius, true)
+    }
+    if (!cursorEnabled) {
+      hideCursor()
+    } else if (shown) {
       start()
     }
   }
 
-  const stopMotionWatch = watch(() => motion.customCursor, syncPreferences)
+  const stopMotionWatch = watch(
+    () => [motion.customCursor, motion.greenTextLens, motion.greenTextRadius],
+    syncPreferences,
+  )
 
   onMounted(() => {
     if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return
@@ -268,16 +429,22 @@ export function useCursor() {
     syncPreferences()
     document.addEventListener('pointermove', onPointerMove, { passive: true })
     window.addEventListener('pointerdown', onPointerDown, CAPTURE_PASSIVE)
+    window.addEventListener('mousedown', onMouseDown, CAPTURE_PASSIVE)
+    window.addEventListener('wheel', onWheel, CAPTURE_PASSIVE)
     window.addEventListener('pointerup', onPointerUp, CAPTURE_PASSIVE)
     window.addEventListener('pointercancel', onPointerCancel, CAPTURE_PASSIVE)
     window.addEventListener('dragstart', onPointerCancel, CAPTURE_PASSIVE)
+    window.addEventListener('scroll', onScroll, CAPTURE_PASSIVE)
     document.documentElement.addEventListener('pointerleave', hide)
     window.addEventListener('blur', hide)
     document.addEventListener('visibilitychange', syncPreferences)
     pointerQuery.addEventListener?.('change', syncPreferences)
     if (typeof MutationObserver !== 'undefined') {
       bodyObserver = new MutationObserver(() => {
-        if (isSplitDragging() && (shown || pressed || document.body.classList.contains('has-cursor'))) {
+        if (
+          isSplitDragging() &&
+          (shown || hasPointerPos || pressed || document.body.classList.contains('has-cursor'))
+        ) {
           hide()
         }
       })
@@ -290,9 +457,12 @@ export function useCursor() {
     hide()
     document.removeEventListener('pointermove', onPointerMove)
     window.removeEventListener('pointerdown', onPointerDown, true)
+    window.removeEventListener('mousedown', onMouseDown, true)
+    window.removeEventListener('wheel', onWheel, true)
     window.removeEventListener('pointerup', onPointerUp, true)
     window.removeEventListener('pointercancel', onPointerCancel, true)
     window.removeEventListener('dragstart', onPointerCancel, true)
+    window.removeEventListener('scroll', onScroll, true)
     document.documentElement.removeEventListener('pointerleave', hide)
     window.removeEventListener('blur', hide)
     document.removeEventListener('visibilitychange', syncPreferences)

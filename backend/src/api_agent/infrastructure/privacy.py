@@ -124,6 +124,8 @@ class Context:
 
     def assertion_value(self, pointer, value):
         """Scrub assertion scalars even when their credential only appears in the pointer."""
+        if value is None:
+            return None
         return REDACTED if is_sensitive_pointer(pointer) else self.clean(value)
 
     def clean(self, value, *, schema=False, sensitive_schema=False):
@@ -145,7 +147,7 @@ class Context:
                 if (sensitive_schema and key in SCHEMA_SAMPLES) or (
                     sensitive_assertion and key in ASSERTION_VALUES
                 ):
-                    output[key] = REDACTED
+                    output[key] = None if item is None else REDACTED
                     continue
                 sensitive_field = is_sensitive_field(key, item)
                 is_schema = schema and isinstance(item, dict) and bool(SCHEMA_KEYS & item.keys())

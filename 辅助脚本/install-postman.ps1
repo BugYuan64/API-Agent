@@ -1,3 +1,4 @@
+#Requires -Version 7.3
 param([string]$Version = '1.82.0')
 $ErrorActionPreference = 'Stop'
 if (-not $IsWindows -or [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {

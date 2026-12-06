@@ -177,26 +177,64 @@ describe('layout and topbar regressions', () => {
 
     expect(outerEl.classList.contains('history-hidden')).toBe(false)
 
-    // Simulate 900x800 viewport where sidebar leaves ~690px for TestWorkspace (< 840px 3-pane min)
+    // Simulate narrow viewport where TestWorkspace collapses right history rail to 42px compact toggle strip
     width = 690
     triggerAllResizeObservers()
     await nextTick()
 
     expect(outerEl.classList.contains('history-hidden')).toBe(true)
-    expect(outerSplit.props('size')).toBe(0)
+    const compactMain = outerSplit.props('size')
     const compactEditor = editorSplit.props('size')
     const compactTotal = Number.parseFloat(outerEl.style.maxWidth)
-    const compactResults = compactTotal - compactEditor
+    const compactRail = compactTotal - compactMain
+    const compactResults = compactMain - compactEditor
+    expect(compactRail).toBe(42)
     expect(compactEditor).toBeGreaterThanOrEqual(320)
     expect(compactResults).toBeGreaterThanOrEqual(320)
 
-    // Expanding back restores history rail
+    // Expanding back restores full flush-right history rail
     width = 1200
     triggerAllResizeObservers()
     await nextTick()
 
     expect(outerEl.classList.contains('history-hidden')).toBe(false)
-    expect(outerSplit.props('size')).toBeGreaterThanOrEqual(200)
+    const restoredTotal = Number.parseFloat(outerEl.style.maxWidth)
+    expect(restoredTotal - outerSplit.props('size')).toBeGreaterThanOrEqual(200)
+
+    // User clicking the right-edge hide button smoothly collapses to icon-only rail (tooltip-only copy),
+    // trades width ONLY with the adjacent results pane (editor width and total workspace width stay pixel-identical),
+    // and persists preference.
+    const beforeTotal = Number.parseFloat(outerEl.style.maxWidth)
+    const beforeEditor = editorSplit.props('size')
+    const beforeResults = outerSplit.props('size') - beforeEditor
+    const beforeHistory = beforeTotal - outerSplit.props('size')
+
+    const toggleBtn = wrapper.find('[data-testid="btn-toggle-history"]')
+    expect(toggleBtn.attributes('aria-expanded')).toBe('true')
+    await toggleBtn.trigger('click')
+    await nextTick()
+    expect(outerEl.classList.contains('history-hidden')).toBe(true)
+    expect(toggleBtn.attributes('aria-expanded')).toBe('false')
+    expect(window.localStorage.getItem('h.collapsed')).toBe('true')
+    expect(toggleBtn.find('.history-rail-tag').exists()).toBe(false)
+    expect(toggleBtn.find('.history-toggle-icon').text().trim()).toBe('')
+    expect(toggleBtn.find('.history-tooltip').text()).toContain('展开请求历史')
+
+    const collapsedTotal = Number.parseFloat(outerEl.style.maxWidth)
+    const collapsedEditor = editorSplit.props('size')
+    const collapsedResults = outerSplit.props('size') - collapsedEditor
+    expect(collapsedTotal).toBe(beforeTotal)
+    expect(collapsedEditor).toBe(beforeEditor)
+    expect(collapsedResults).toBe(beforeResults + (beforeHistory - 42))
+
+    await toggleBtn.trigger('click')
+    await nextTick()
+    expect(outerEl.classList.contains('history-hidden')).toBe(false)
+    expect(toggleBtn.attributes('aria-expanded')).toBe('true')
+    expect(window.localStorage.getItem('h.collapsed')).toBe('false')
+    expect(Number.parseFloat(outerEl.style.maxWidth)).toBe(beforeTotal)
+    expect(editorSplit.props('size')).toBe(beforeEditor)
+    expect(outerSplit.props('size') - editorSplit.props('size')).toBe(beforeResults)
   })
 
   test('AppTopbar watches selectedEngine and refreshes engine version on switch', async () => {

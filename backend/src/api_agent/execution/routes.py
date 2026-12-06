@@ -1,4 +1,4 @@
-"""Endpoints that run plans through the existing Postman execution engine."""
+"""计划执行与执行历史 HTTP 路由层（支持内置 native 与 Postman CLI 双执行引擎）。"""
 
 import asyncio
 import hashlib

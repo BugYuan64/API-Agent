@@ -2,9 +2,10 @@
 /** 接口测试响应展示区：渲染状态统计、AI 子用例概览、SSE 实时流、重定向链、响应体与响应头分栏。 */
 
 import { computed } from 'vue'
-import { ArrowDownLeft, ArrowUpRight, FileCode2, Loader2 } from 'lucide-vue-next'
+import { ArrowDownLeft, ArrowUpRight, FileCode2, MessageSquareText } from 'lucide-vue-next'
 import CopyButton from '@/components/CopyButton.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import LazyStatusSvg from '@/components/LazyStatusSvg.vue'
 import ResponseDetails from '@/components/ResponseDetails.vue'
 import ConsoleSuiteOverview from '@/components/console/ConsoleSuiteOverview.vue'
 import type {
@@ -37,6 +38,8 @@ const props = defineProps<{
 const emit = defineEmits<{
   'clear-response': []
   'select-case': [subCase: ConsoleSubCase]
+  'explain-result': [prompt?: string]
+  'explain-subcase': [subCase: ConsoleSubCase]
 }>()
 
 const responseBodyText = computed(() => formatResponseBody(props.result?.response?.body))
@@ -92,7 +95,7 @@ const totalRounds = computed(
       <h2 class="panel-title"><ArrowDownLeft :size="15" aria-hidden="true" /> 响应</h2>
       <div class="response-stats">
         <span v-if="sending && !responseCleared" class="tag tag-info" role="status">
-          <Loader2 :size="14" class="spinning" aria-hidden="true" />
+          <LazyStatusSvg variant="testing" :size="15" />
           {{
             activeRunProgress?.stage === 'cooling_down'
               ? `轮间冷却中 · ${activeRunProgress.cooldown_remaining_ms ?? activeRunProgress.cooldown_ms}ms`
@@ -115,6 +118,17 @@ const totalRounds = computed(
           <span v-if="result.response?.sse" class="tag tag-accent">SSE · {{ result.response.sse.events.length }} 事件 · {{ result.response.sse.stop_reason }}</span>
           <CopyButton v-if="responseBodyText" :text="responseBodyText" label="复制响应" />
         </template>
+        <button
+          v-if="result || localFailure || (responseEvents && responseEvents.length > 0)"
+          type="button"
+          class="btn btn-ghost btn-sm"
+          data-testid="btn-console-explain"
+          title="让 Agent 读取当前响应证据并解释状态码、正文或错误原因"
+          @click="emit('explain-result')"
+        >
+          <MessageSquareText :size="12" aria-hidden="true" />
+          <span>让 Agent 解释</span>
+        </button>
         <ResponseDetails
           :key="detailRequest ? 'response' : 'empty'"
           :data="responseDetails"
@@ -141,6 +155,7 @@ const totalRounds = computed(
       :suite-cases="suiteCases"
       :active-sub-case-id="activeSubCase?.id ?? null"
       @select-case="emit('select-case', $event)"
+      @explain-case="emit('explain-subcase', $event)"
     />
 
     <div class="response-split">
@@ -318,7 +333,10 @@ const totalRounds = computed(
 
 .response-empty :deep(.empty-icon) {
   margin-bottom: 5px;
-  box-shadow: 0 0 0 6px var(--bg-rail), 0 0 0 7px var(--border-subtle);
+  border: 1.6px solid var(--ink-stroke);
+  border-radius: var(--radius-ink-md);
+  background: var(--bg-rail);
+  box-shadow: none;
 }
 
 .response-error {

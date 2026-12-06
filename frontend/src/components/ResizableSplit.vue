@@ -9,7 +9,7 @@
  * range 由父级提供实际尺寸与拖动阈值，避免嵌套分栏各自分配同一份空间。
  * resizeMinOther 仅约束用户调整；resize 传出实际位移供嵌套布局分配相邻区域。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { clampSize, readStoredSize, writeStoredSize } from '@/lib/split'
 
 /** 长按阈值：按住这么久才真正进入拖动，避免“碰到边界就误改布局”。 */
@@ -262,12 +262,16 @@ function keydown(event: KeyboardEvent): void {
 }
 
 let observer: ResizeObserver | undefined
+let unmounted = false
 onMounted(() => {
   if (props.range) return
   const saved = readStoredSize(props.persistKey, props.size)
   requestedSize.value = saved
   if (saved !== props.size) emit('update:size', saved)
   readAvailable()
+  void nextTick(() => {
+    if (!unmounted) readAvailable()
+  })
   if (root.value) {
     observer = new ResizeObserver(readAvailable)
     observer.observe(root.value)
@@ -284,6 +288,7 @@ watch(() => props.size, value => {
 })
 
 onBeforeUnmount(() => {
+  unmounted = true
   observer?.disconnect()
   if (pointerId !== null) endSession(pointerId)
   clearBodyDraggingClasses()
@@ -387,67 +392,68 @@ onBeforeUnmount(() => {
   transform: translateY(-50%);
 }
 
-/* Keep the divider visible at rest; interaction states strengthen its accent and glow. */
+/* Keep the divider fine and subtle at rest; hover/drag gently highlights with #1E90FF. */
 .split-handle > .split-grip {
   display: block;
   position: absolute;
   pointer-events: none;
-  background: var(--border-strong);
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--bg-canvas) 70%, transparent);
-  opacity: 0.9;
-  transition: background 0.14s ease, width 0.14s ease, height 0.14s ease;
+  background: var(--border-subtle);
+  box-shadow: none;
+  opacity: 0.55;
+  transition: background 0.14s ease, width 0.14s ease, height 0.14s ease, opacity 0.14s ease;
 }
 
 .split-horizontal > .split-handle > .split-grip {
   inset-block: 0;
   left: 50%;
   transform: translateX(-50%);
-  width: 2px;
+  width: 1px;
 }
 
 .split-vertical > .split-handle > .split-grip {
   inset-inline: 0;
   top: 50%;
   transform: translateY(-50%);
-  height: 2px;
+  height: 1px;
 }
 
 /* Hover and keyboard focus highlight only the divider, not its full hit area. */
 .split-handle:hover > .split-grip,
 .split-handle:focus-visible > .split-grip {
-  background: var(--accent);
+  background: var(--ink-blue, var(--accent));
+  opacity: 0.85;
 }
 
 .split-horizontal > .split-handle:hover > .split-grip,
 .split-horizontal > .split-handle:focus-visible > .split-grip {
-  width: 3px;
+  width: 2px;
 }
 
 .split-vertical > .split-handle:hover > .split-grip,
 .split-vertical > .split-handle:focus-visible > .split-grip {
-  height: 3px;
+  height: 2px;
 }
 
-/* 长按待命与拖动：线条保持紫并加粗（hover 已是同样状态），
-   拖动时再叠一圈柔和外发光，作为“正在改变尺寸”的额外确认。
-   使用直接子级选择器，避免父分隔组件的方向和状态影响嵌套手柄。 */
+/* 长按待命与拖动：线条保持亮蓝并略微加粗，使用直接子级选择器避免父分隔组件影响嵌套手柄。 */
 .holding > .split-handle > .split-grip,
 .dragging > .split-handle > .split-grip {
-  background: var(--accent);
+  background: var(--ink-blue, var(--accent));
+  opacity: 0.95;
 }
 
 .split-horizontal.holding > .split-handle > .split-grip,
 .split-horizontal.dragging > .split-handle > .split-grip {
-  width: 3px;
+  width: 2px;
 }
 
 .split-vertical.holding > .split-handle > .split-grip,
 .split-vertical.dragging > .split-handle > .split-grip {
-  height: 3px;
+  height: 2px;
 }
 
 .dragging > .split-handle > .split-grip {
-  box-shadow: 0 0 0 2px var(--accent-soft);
+  background: var(--ink-blue, var(--accent));
+  opacity: 1;
 }
 
 :global(body.split-dragging) {

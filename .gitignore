@@ -6,9 +6,12 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .pytest-*/
+pytest-*/
 .pt-*/
 .ruff_cache/
 .playwright-mcp/
+.playwright-cli/
+.zcode/
 *.egg-info/
 backend/dist/
 backend/build/
@@ -20,6 +23,6 @@ backend/build/
 data/
 *.log
 
-# Frontend (created in a later stage)
+# Frontend build artifacts & dependencies
 node_modules/
 frontend/dist/

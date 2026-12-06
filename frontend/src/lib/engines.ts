@@ -90,6 +90,7 @@ function writeStored(id: string): void {
  */
 const engines = ref<EngineInfo[]>([])
 const loading = ref(false)
+const loaded = ref(false)
 const selected = ref('native')
 let pendingRefresh: Promise<void> | null = null
 /** 按共享选中 ID 查找最新探测条目；列表未加载或没有匹配项时返回 null。 */
@@ -105,6 +106,7 @@ function refresh(): Promise<void> {
     try {
       const payload = await engineList()
       engines.value = payload.items
+      loaded.value = true
       const stored = readStored()
       selected.value =
         stored && payload.items.some((item) => item.id === stored) ? stored : payload.default
@@ -116,6 +118,12 @@ function refresh(): Promise<void> {
   return pendingRefresh
 }
 
+/** 若引擎列表已在当前会话中加载过则直接复用内存快照，避免进设置页重复触发子进程探活。 */
+function ensureLoaded(): Promise<void> {
+  if (loaded.value && engines.value.length > 0) return Promise.resolve()
+  return refresh()
+}
+
 /** 更新共享选中 ID 并尝试保存；不重新探测引擎或校验 ID，实际可用性由调用方展示。 */
 function select(id: string): void {
   selected.value = id
@@ -124,5 +132,5 @@ function select(id: string): void {
 
 /** 多个页面共用同一份引擎状态与「存储值失效时回落默认」规则。 */
 export function useEngineSelection() {
-  return { engines, loading, selected, activeEngine, refresh, select }
+  return { engines, loading, loaded, selected, activeEngine, refresh, ensureLoaded, select }
 }

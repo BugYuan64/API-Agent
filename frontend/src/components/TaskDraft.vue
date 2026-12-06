@@ -250,7 +250,7 @@ summary { padding: 5px 8px; font-weight: 600; cursor: pointer; overflow-wrap: an
 small { margin-inline-start: 6px; color: var(--text-secondary); font-weight: 400; }
 ol { margin: 0; padding: 3px 8px 6px 29px; }
 .draft-case { margin: 3px 0; border-radius: var(--radius-sm); background: var(--bg-surface); font-size: 12px; border: 1px solid transparent; }
-.draft-case-focused { border-color: var(--accent); background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-surface)); box-shadow: 0 0 0 1px var(--accent-border); }
+.draft-case-focused { border-color: var(--ink-blue); border-width: 1.6px; background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-surface)); }
 .focused-badge { margin-inline-start: 6px; font-size: 10.5px; }
 .request-data, form { display: grid; gap: 6px; padding: 4px 8px 8px; min-width: 0; overflow-wrap: anywhere; }
 .readonly-fields { display: grid; gap: 6px; }

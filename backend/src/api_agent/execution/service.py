@@ -127,7 +127,13 @@ class ExecutionService:
             return {"status": "error", "error_kind": str(error)}
         return await self.run_plan(plan, driver)
 
-    async def run_plan(self, plan: ExecutionPlan, driver: TestEngine) -> dict:
+    async def run_plan(
+        self,
+        plan: ExecutionPlan,
+        driver: TestEngine,
+        *,
+        runtime_secrets: dict[str, str] | None = None,
+    ) -> dict:
         """用已解析的计划与已解析的驱动执行一次。
 
         作用：路由层为了区分“计划被拒”与“计划跑了但没通过”，必须先
@@ -135,7 +141,7 @@ class ExecutionService:
         序列化、重复做 256 KiB 体积检查与全量字符串扫描。因此拆出本方法，
         让“已校验的计划”只被使用、不被重新校验。
 
-        实现：凭据只在本方法内从进程环境读取并做四项校验——
+        实现：凭据只在本方法内从进程环境（或受控内存 ``runtime_secrets``）读取并做四项校验——
         非空、长度≤4096、全部可打印 ASCII（32..126，杜绝换行导致请求头注入）、
         不含 ``{{``（避免被当成变量展开）。任一不满足即返回
         ``auth_reference_unavailable``，绝不退化为无凭据执行。
@@ -143,7 +149,10 @@ class ExecutionService:
         """
         secrets = {}
         if plan.auth_ref:
-            value = os.environ.get(plan.auth_ref.env_var, "")
+            if runtime_secrets and plan.auth_ref.env_var in runtime_secrets:
+                value = runtime_secrets[plan.auth_ref.env_var]
+            else:
+                value = os.environ.get(plan.auth_ref.env_var, "")
             if (
                 not value
                 or len(value) > 4096

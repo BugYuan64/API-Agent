@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import re
 from copy import deepcopy
 from typing import Any, Literal
@@ -10,6 +9,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from api_agent.agent.service import AgentService
+from api_agent.infrastructure.live import clamp_int, invoke_callback
 from api_agent.infrastructure.targets import redact_headers
 from api_agent.llm.schemas import FunctionDefinition, ToolDefinition
 from api_agent.tasks.generation import operation_key
@@ -270,21 +270,10 @@ def _extract_setting(settings_context: dict[str, Any] | None, *keys: str) -> Any
     return None
 
 
-def _coerce_bounded_int(value: Any, *, default: int, minimum: int, maximum: int) -> int:
-    """Coerce an optional non-boolean integer-like value and clamp to [minimum, maximum]."""
-    if value is None or isinstance(value, bool):
-        return default
-    try:
-        parsed = int(value)
-    except (TypeError, ValueError):
-        return default
-    return max(minimum, min(maximum, parsed))
-
-
 def resolve_tests_per_url(settings_context: dict[str, Any] | None) -> int:
     """Extract ``tests_per_url`` strictly from page settings (default 3, clamped 1..10)."""
     raw = _extract_setting(settings_context, "tests_per_url", "testsPerUrl")
-    return _coerce_bounded_int(
+    return clamp_int(
         raw,
         default=DEFAULT_TESTS_PER_URL,
         minimum=MIN_TESTS_PER_URL,
@@ -305,7 +294,7 @@ def resolve_cooldown_ms(
             raw = args.get("cooldownMs")
     if raw is None:
         raw = _extract_setting(settings_context, "cooldown_ms", "cooldownMs")
-    return _coerce_bounded_int(
+    return clamp_int(
         raw,
         default=DEFAULT_COOLDOWN_MS,
         minimum=MIN_COOLDOWN_MS,
@@ -350,24 +339,22 @@ def build_task_case_link(
     ).model_dump()
 
 
-async def _invoke_callback(callback: Any, payload: dict[str, Any]) -> None:
-    """Invoke a sync or async callback if supplied."""
-    if callback is None:
-        return
-    outcome = callback(payload)
-    if inspect.isawaitable(outcome):
-        await outcome
-
-
 def _prepare_spec(
     args: dict[str, Any] | TasksAiSuiteSpec,
     settings_context: dict[str, Any] | None,
 ) -> TasksAiSuiteSpec:
-    """Normalize tool args with page-settings fallbacks and strip AI tests_per_url overrides."""
+    """Normalize tool args with page-settings fallbacks and enforce UI safety bounds."""
     raw = args.model_dump() if isinstance(args, TasksAiSuiteSpec) else dict(args or {})
     # Never allow AI arguments to override the user's configured tests_per_url setting.
     raw.pop("tests_per_url", None)
     raw.pop("testsPerUrl", None)
+
+    # Enforce page-level allow_writes=False as an upper bound so AI cannot escalate writes.
+    ctx_allow_writes = _extract_setting(settings_context, "allow_writes", "allowWrites")
+    if isinstance(ctx_allow_writes, bool) and not ctx_allow_writes:
+        raw["allow_writes"] = False
+    elif raw.get("allow_writes") is None and isinstance(ctx_allow_writes, bool):
+        raw["allow_writes"] = ctx_allow_writes
 
     if not raw.get("origin"):
         fallback_origin = _extract_setting(settings_context, "origin")
@@ -383,7 +370,7 @@ def _prepare_spec(
     if raw.get("observation_ms") is None:
         obs = _extract_setting(settings_context, "observation_ms", "observationMs")
         if obs is not None:
-            raw["observation_ms"] = _coerce_bounded_int(
+            raw["observation_ms"] = clamp_int(
                 obs,
                 default=DEFAULT_OBSERVATION_MS,
                 minimum=MIN_OBSERVATION_MS,
@@ -393,7 +380,7 @@ def _prepare_spec(
     if raw.get("wall_time_seconds") is None:
         wall = _extract_setting(settings_context, "wall_time_seconds", "wallTimeSeconds")
         if wall is not None:
-            raw["wall_time_seconds"] = _coerce_bounded_int(
+            raw["wall_time_seconds"] = clamp_int(
                 wall,
                 default=DEFAULT_WALL_TIME_SECONDS,
                 minimum=MIN_WALL_TIME_SECONDS,
@@ -551,7 +538,7 @@ async def run_tasks_ai_suite(
     task_id = started["id"]
     total_rounds = int(started.get("total_rounds") or spec.rounds)
 
-    await _invoke_callback(
+    await invoke_callback(
         on_run_bound,
         {
             "scope": "tasks",
@@ -580,7 +567,7 @@ async def run_tasks_ai_suite(
                 continue
             seen_case_ids.add(link["case_id"])
             case_links.append(link)
-            await _invoke_callback(on_case_done, link)
+            await invoke_callback(on_case_done, link)
 
     final_record = await manager.wait_for_completion(task_id, on_progress=handle_progress)
     final_results = list(final_record.get("results") or [])
@@ -590,7 +577,7 @@ async def run_tasks_ai_suite(
             continue
         seen_case_ids.add(link["case_id"])
         case_links.append(link)
-        await _invoke_callback(on_case_done, link)
+        await invoke_callback(on_case_done, link)
 
     snapshot = final_record.get("snapshot") or {}
     snapshot_cases = list(snapshot.get("cases") or [])

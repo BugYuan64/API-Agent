@@ -1,5 +1,8 @@
-param([string]$SourceRoot = 'D:\Days\Days-项目\CRM管理系统\CRM阶段2')
+param([string]$SourceRoot = $env:CRM_SOURCE_ROOT)
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
+    throw 'Please pass -SourceRoot <path-to-crm-repo> or set the CRM_SOURCE_ROOT environment variable.'
+}
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $sourceBackend = Join-Path $SourceRoot 'crm-backend'
 if (-not (Test-Path -LiteralPath (Join-Path $sourceBackend 'pom.xml'))) { throw 'CRM pom.xml not found.' }

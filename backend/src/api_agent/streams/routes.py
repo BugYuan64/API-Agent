@@ -36,7 +36,7 @@ from api_agent.streams.schemas import (
     sub_case_notes,
 )
 from api_agent.streams.service import StreamManager
-from api_agent.streams.state import serialize_event, serialize_stream
+from api_agent.streams.state import ActiveStream, serialize_event, serialize_stream
 
 router = APIRouter(prefix="/api/streams", tags=["streams"])
 
@@ -57,7 +57,7 @@ def _repo(request: Request) -> StreamRepository:
 
 
 def _get_stream_suites(request: Request) -> StreamSuiteRunner:
-    """读取或懒缓存应用级多轮 WebSocket AI 套件运行器（Stage 2 接入 lifespan）。"""
+    """读取或懒缓存应用级多轮 WebSocket AI 套件运行器。"""
     suites = getattr(request.app.state, "stream_suites", None)
     if suites is None:
         suites = StreamSuiteRunner(_manager(request))
@@ -91,11 +91,16 @@ async def list_sessions(
     limit: LimitParam = 50,
     offset: OffsetParam = 0,
 ):
-    """分页列出顶层历史长连接会话（自动排除分组 AI 套件的子用例行）。"""
+    """分页列出顶层历史长连接会话（自动排除分组 AI 套件的子用例行，并叠加内存活跃态）。"""
+    manager = _manager(request)
     repo = _repo(request)
     records, total = await repo.list_sessions(limit=limit, offset=offset)
     counts = await repo.count_sub_cases_map([record.id for record in records])
-    items = [_history_item(record, counts.get(record.id, 0)) for record in records]
+    active_map = getattr(manager, "active", {}) or {}
+    items = [
+        _history_item(record, counts.get(record.id, 0), live=active_map.get(record.id))
+        for record in records
+    ]
     return paginate(StreamHistoryResponse, items, limit, offset, total)
 
 
@@ -285,6 +290,8 @@ async def send_message(session_id: str, payload: StreamSendRequest, request: Req
         status = 404 if code == "stream_not_found" else 409
         raise ApiError(status, code, "Message could not be sent on this session") from None
     stream = manager.find(session_id)
+    if stream is None:
+        raise not_found("Stream session")
     return StreamSessionResponse.model_validate(_live_state(stream, manager))
 
 
@@ -429,29 +436,34 @@ def _stored_state(
     }
 
 
-def _history_item(record: StreamSessionRecord, sub_case_count: int) -> StreamHistoryResponse:
-    """将数据库会话行投影为包含分组标签与子用例计数的历史响应模型。"""
+def _history_item(
+    record: StreamSessionRecord,
+    sub_case_count: int,
+    *,
+    live: ActiveStream | None = None,
+) -> StreamHistoryResponse:
+    """将数据库会话行投影为包含分组标签与子用例计数的历史响应模型；若会话仍在内存活跃则叠加实时状态与计数。"""
     return StreamHistoryResponse(
         id=record.id,
         kind=record.kind,
         url=record.url,
         request_headers=record.request_headers,
-        status=record.status,
-        stop_reason=record.stop_reason,
-        error_kind=record.error_kind,
-        error_message=record.error_message,
-        http_status=record.http_status,
-        content_type=record.content_type,
-        subprotocol=record.subprotocol,
-        close_code=record.close_code,
-        close_reason=record.close_reason,
-        event_count=record.event_count,
-        byte_count=record.byte_count,
-        sent_count=record.sent_count,
-        truncated_count=record.truncated_count,
+        status=live.status if live is not None else record.status,
+        stop_reason=live.stop_reason if live is not None else record.stop_reason,
+        error_kind=live.error_kind if live is not None else record.error_kind,
+        error_message=live.error_message if live is not None else record.error_message,
+        http_status=live.http_status if live is not None else record.http_status,
+        content_type=live.content_type if live is not None else record.content_type,
+        subprotocol=live.subprotocol if live is not None else record.subprotocol,
+        close_code=live.close_code if live is not None else record.close_code,
+        close_reason=live.close_reason if live is not None else record.close_reason,
+        event_count=live.event_count if live is not None else record.event_count,
+        byte_count=live.byte_count if live is not None else record.byte_count,
+        sent_count=live.sent_count if live is not None else record.sent_count,
+        truncated_count=live.truncated_count if live is not None else record.truncated_count,
         settings=record.settings,
-        opened_at=record.opened_at,
-        closed_at=record.closed_at,
+        opened_at=live.opened_at if live is not None else record.opened_at,
+        closed_at=live.closed_at if live is not None else record.closed_at,
         created_at=record.created_at,
         source=record.source,
         title=record.title,

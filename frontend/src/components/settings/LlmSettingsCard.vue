@@ -32,7 +32,10 @@ import type { LLMConfig } from '@/api/types'
 import { useUrlPrefix } from '@/composables/useUrlPrefix'
 import { COPY } from '@/lib/copy'
 import { useToastStore } from '@/stores/toasts'
+import { useOptionalAppResourcesStore } from '@/stores/appResources'
 import { vMagnetic, vSpotlight } from '@/directives/pointerEffects'
+
+const appResources = useOptionalAppResourcesStore()
 
 const PRESETS = [
   {
@@ -117,22 +120,40 @@ const generationModel = computed({
   },
 })
 
-/** 读取已保存模型配置填入表单，密钥仅保留存在标志且清空明文输入；失败提示并解除 loading。 */
+function hydrateFromConfig(config: LLMConfig): void {
+  form.enabled = config.enabled
+  urlPrefix.value = ''
+  form.baseUrl = config.base_url ?? ''
+  form.model = config.model ?? 'gpt-4o'
+  form.generationModel = config.generation_model ?? ''
+  form.customGenerationModel = !!config.generation_model
+  hasSavedGenerationModel.value = !!config.generation_model
+  form.timeoutSeconds = config.timeout_seconds ?? 60
+  hasSavedKey.value = config.has_api_key
+  form.apiKey = '' // 绝不在前端回显真实密钥明文
+  const savedBase = (config.base_url ?? '').trim().replace(/\/+$/, '')
+  if (
+    appResources?.llmModelsLoaded &&
+    appResources.llmModels.length > 0 &&
+    appResources.llmModelsBaseUrl === (savedBase || null)
+  ) {
+    availableModels.value = [...appResources.llmModels]
+  }
+}
+
+/** 读取已保存模型配置填入表单，密钥仅保留存在标志且清空明文输入；优先命中全局缓存以消除切页重复请求。 */
 async function loadSettings() {
+  if (appResources?.llmConfigLoaded && appResources.llmConfig) {
+    hydrateFromConfig(appResources.llmConfig)
+    return
+  }
   loading.value = true
   try {
-    const config: LLMConfig = await getLLMConfig()
+    const config: LLMConfig = appResources
+      ? await appResources.loadLLMConfig()
+      : await getLLMConfig()
     if (unmounted) return
-    form.enabled = config.enabled
-    urlPrefix.value = ''
-    form.baseUrl = config.base_url ?? ''
-    form.model = config.model ?? 'gpt-4o'
-    form.generationModel = config.generation_model ?? ''
-    form.customGenerationModel = !!config.generation_model
-    hasSavedGenerationModel.value = !!config.generation_model
-    form.timeoutSeconds = config.timeout_seconds ?? 60
-    hasSavedKey.value = config.has_api_key
-    form.apiKey = '' // 绝不在前端回显真实密钥明文
+    hydrateFromConfig(config)
   } catch (error) {
     if (!unmounted) {
       useToastStore().push('danger', '获取模型配置失败', describeError(error))
@@ -241,9 +262,15 @@ async function fetchModels() {
     if (unmounted || modelsAbort !== controller) return
     if (res.ok && res.models.length > 0) {
       availableModels.value = res.models
+      if (!form.apiKey.trim()) {
+        appResources?.setLLMModels(res.models, effectiveBaseUrl.value)
+      }
       useToastStore().push('success', '获取模型列表成功', `从服务成功获取到 ${res.count} 个可用模型`)
     } else if (res.ok) {
       availableModels.value = []
+      if (!form.apiKey.trim()) {
+        appResources?.setLLMModels([], effectiveBaseUrl.value)
+      }
       useToastStore().push('warning', '服务未返回任何模型', res.message ?? '')
     } else {
       useToastStore().push('danger', '获取模型列表失败', res.message ?? '')
@@ -287,6 +314,7 @@ async function clearApiKey() {
       timeout_seconds: timeout,
     })
     if (unmounted) return
+    appResources?.setLLMConfig(updated)
     hasSavedKey.value = updated.has_api_key
     form.apiKey = ''
     useToastStore().push('info', '已清空 API Key', '已从本地数据库中清除保存的密钥')
@@ -325,6 +353,7 @@ async function saveSettings() {
       timeout_seconds: timeout,
     })
     if (unmounted) return
+    appResources?.setLLMConfig(updated)
     hasSavedKey.value = updated.has_api_key
     hasSavedGenerationModel.value = !!updated.generation_model
     form.apiKey = '' // 提交后清空输入框，显示已保存状态
@@ -839,26 +868,29 @@ onBeforeUnmount(() => {
   display: inline-block;
   width: 36px;
   height: 20px;
-  background: var(--border-default);
+  background: var(--bg-subtle);
+  border: 1.2px solid var(--ink-stroke);
   border-radius: 99px;
-  transition: background var(--motion-normal);
+  transition: background var(--motion-normal), border-color var(--motion-normal);
 }
 
 .switch-slider::after {
   content: '';
   position: absolute;
-  top: 2px;
-  left: 2px;
+  top: 1px;
+  left: 1px;
   width: 16px;
   height: 16px;
   background: var(--switch-thumb);
+  border: 1.2px solid var(--ink-stroke);
   border-radius: 50%;
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
   transition: transform 0.2s;
 }
 
 .switch-input:checked + .switch-slider {
   background: var(--accent-gradient);
+  border-color: var(--ink-stroke);
 }
 
 /* 保留原生复选框键盘交互，焦点投射到可见开关轨道。 */

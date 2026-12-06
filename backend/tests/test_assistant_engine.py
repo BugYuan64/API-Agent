@@ -110,22 +110,45 @@ async def test_strict_page_scope_tool_isolation_and_cross_scope_refusal(app, mon
             "read_current_test_result",
             "run_console_ai_suite",
             "read_console_sub_case",
+            "fill_http_request_form",
+            "save_user_memory",
+            "delete_user_memory",
         },
         "websocket": {
             "read_current_test_result",
             "run_websocket_ai_suite",
             "read_websocket_sub_case",
+            "fill_websocket_form",
+            "save_user_memory",
+            "delete_user_memory",
         },
         "tasks": {
             "read_current_test_result",
             "run_tasks_ai_suite",
             "read_task_sub_case",
+            "save_user_memory",
+            "delete_user_memory",
         },
         "model_testing": {
             "read_current_test_result",
             "discover_model_testing_models",
             "run_model_testing_ai_suite",
             "read_model_testing_sub_case",
+            "fill_model_testing_form",
+            "save_user_memory",
+            "delete_user_memory",
+        },
+        "workbench": {
+            "read_current_test_result",
+            "inspect_workbench_test_plan",
+            "update_workbench_selection",
+            "set_project_allow_writes",
+            "save_project_test_account",
+            "acquire_project_auth_token",
+            "run_workbench_collaborative_test",
+            "retry_failed_workbench_endpoints",
+            "save_user_memory",
+            "delete_user_memory",
         },
     }
 
@@ -139,11 +162,15 @@ async def test_strict_page_scope_tool_isolation_and_cross_scope_refusal(app, mon
         "run_websocket_ai_suite",
         "run_tasks_ai_suite",
         "run_model_testing_ai_suite",
+        "run_workbench_collaborative_test",
+        "retry_failed_workbench_endpoints",
     }
     for tool_name in SUITE_STARTING_TOOLS:
         assert registry.starts_new_run(tool_name) is True
     assert registry.starts_new_run("read_current_test_result") is False
     assert registry.starts_new_run("discover_model_testing_models") is False
+    assert registry.starts_new_run("inspect_workbench_test_plan") is False
+    assert registry.starts_new_run("save_user_memory") is False
 
     # 如果任何域运行器被跨页调用，立刻断言失败。
     invoked: list[str] = []
@@ -156,6 +183,7 @@ async def test_strict_page_scope_tool_isolation_and_cross_scope_refusal(app, mon
     monkeypatch.setattr(app.state.stream_suites, "start_ai_suite", _forbidden)
     monkeypatch.setattr(app.state.tasks, "start", _forbidden)
     monkeypatch.setattr(app.state.model_tests, "start_ai_multi_round_run", _forbidden)
+    monkeypatch.setattr(app.state.acceptance_runs, "start", _forbidden)
 
     all_tools = set().union(*expected_by_scope.values()) | {"nonexistent_dangerous_tool"}
     agent = AgentService(app.state.settings, None)
@@ -198,13 +226,16 @@ async def test_multi_hop_console_suite_streams_case_links_and_persists_blocks_js
         body = await request.json()
         seen_llm_requests.append(body)
 
-        # Hop 1: 确认只暴露了 console 域工具，并调用 run_console_ai_suite。
+        # Hop 1: 确认只暴露了 console 域工具（含全局记忆工具），并调用 run_console_ai_suite。
         if len(seen_llm_requests) == 1:
             tool_names = {item["function"]["name"] for item in body.get("tools") or []}
             assert tool_names == {
                 "read_current_test_result",
                 "run_console_ai_suite",
                 "read_console_sub_case",
+                "fill_http_request_form",
+                "save_user_memory",
+                "delete_user_memory",
             }
             chunks = _sse_tool_call_chunks(
                 "call_console_1",
@@ -1066,3 +1097,399 @@ async def test_lifespan_registers_all_stage2_managers_and_unwinds_in_safe_order(
         "console_runs",
         "database",
     }
+
+
+async def test_form_fill_tool_emits_form_patch_frame_without_starting_suite(app, client):
+    """Agent 调用 fill_http_request_form 填表时应流式推送 form_patch 帧，且不触发测试运行。"""
+    step = 0
+    mock_llm = FastAPI()
+
+    @mock_llm.post("/v1/chat/completions")
+    async def completions(request: Request):
+        nonlocal step
+        step += 1
+        await request.json()
+        if step == 1:
+            chunks = _sse_tool_call_chunks(
+                "call_fill_1",
+                "fill_http_request_form",
+                {
+                    "method": "POST",
+                    "url": "http://127.0.0.1:8002/ask",
+                    "headers": {"Content-Type": "application/json"},
+                    "body": {"question": "CRM 支持哪些模块？", "top_k": 3},
+                },
+            )
+        else:
+            chunks = _sse_text_chunks(
+                "已帮你填好 CRM Python RAG 问答接口参数，直接点击发送即可测试。"
+            )
+
+        async def gen():
+            for chunk in chunks:
+                yield chunk
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    llm_server = await LocalServer(mock_llm).start()
+    try:
+        await client.put(
+            "/api/settings/llm",
+            json={"enabled": True, "base_url": f"{llm_server.base_url}/v1", "model": "mock-fill"},
+        )
+        start_resp = await client.post(
+            "/api/assistant/runs",
+            json={
+                "scope": "console",
+                "messages": [{"role": "user", "content": "帮我填一下 CRM RAG 问答接口参数"}],
+            },
+        )
+        assert start_resp.status_code == 202
+        run_id = start_resp.json()["run_id"]
+        frames = await _collect_ndjson(client, f"/api/assistant/runs/{run_id}/live")
+
+        patch_frames = [f for f in frames if f["type"] == "form_patch"]
+        assert len(patch_frames) == 1
+        assert patch_frames[0]["scope"] == "console"
+        assert patch_frames[0]["patch"]["method"] == "POST"
+        assert patch_frames[0]["patch"]["url"] == "http://127.0.0.1:8002/ask"
+        assert not any(f["type"] == "run_bound" for f in frames)
+        assert frames[-1]["type"] == "done"
+    finally:
+        await llm_server.stop()
+
+
+async def test_global_memory_pending_message_and_1round_compression(app, client):
+    """验证全局唯一记忆跨页生效、进行中刷新不丢用户消息、以及超长对话 1 轮压缩与事件通知。"""
+    # 1. 全局唯一记忆 REST CRUD
+    create_res = await client.post(
+        "/api/memories",
+        json={
+            "category": "report",
+            "title": "报告先列失败项",
+            "content": "我喜欢测试报告把失败的接口和断言原因放在最前面",
+        },
+    )
+    assert create_res.status_code == 201, create_res.text
+    mem_id = create_res.json()["id"]
+
+    list_res = await client.get("/api/memories")
+    assert list_res.status_code == 200
+    assert any(item["id"] == mem_id for item in list_res.json()["items"])
+
+    # 2. 对话中通过 save_user_memory 写入全局记忆，并在另一页面作用域自动注入系统提示词
+    seen_system_prompts: list[str] = []
+    step = 0
+    release_slow = asyncio.Event()
+    slow_started = asyncio.Event()
+    mock_llm = FastAPI()
+
+    @mock_llm.post("/v1/chat/completions")
+    async def completions(request: Request):
+        nonlocal step
+        step += 1
+        body = await request.json()
+        sys_msg = next((m["content"] for m in body["messages"] if m["role"] == "system"), "")
+        seen_system_prompts.append(sys_msg)
+
+        if step == 1:
+            # 模拟慢响应，验证刷新页面时 GET /threads 返回 pending_user_message
+            slow_started.set()
+            await asyncio.wait_for(release_slow.wait(), timeout=5)
+            chunks = _sse_tool_call_chunks(
+                "call_mem_1",
+                "save_user_memory",
+                {
+                    "category": "style",
+                    "title": "极简中文要点",
+                    "content": "我想要你以后每次回复都使用极简中文要点列表",
+                },
+            )
+        elif step == 2:
+            chunks = _sse_text_chunks("好的，已记住你的偏好：后续都会用极简中文要点回复。")
+        else:
+            chunks = _sse_text_chunks("已按你的偏好精简回复并完成压缩测试。")
+
+        async def gen():
+            for chunk in chunks:
+                yield chunk
+
+        return StreamingResponse(gen(), media_type="text/event-stream")
+
+    llm_server = await LocalServer(mock_llm).start()
+    try:
+        await client.put(
+            "/api/settings/llm",
+            json={"enabled": True, "base_url": f"{llm_server.base_url}/v1", "model": "mock-mem"},
+        )
+        # 在 console 作用域触发 save_user_memory，并检查刷新期间 pending_user_message
+        start_resp = await client.post(
+            "/api/assistant/runs",
+            json={
+                "scope": "console",
+                "history_id": "hist-mem-1",
+                "messages": [{"role": "user", "content": "我想要你以后都用极简中文要点回复"}],
+            },
+        )
+        assert start_resp.status_code == 202
+        run_id = start_resp.json()["run_id"]
+        await asyncio.wait_for(slow_started.wait(), timeout=5)
+
+        mid_thread = (await client.get("/api/assistant/threads/console/hist-mem-1")).json()
+        assert mid_thread["active_run_id"] == run_id
+        assert mid_thread["pending_user_message"] == "我想要你以后都用极简中文要点回复"
+
+        release_slow.set()
+        frames = await _collect_ndjson(client, f"/api/assistant/runs/{run_id}/live")
+        assert any(f["type"] == "user_message" and "极简中文要点" in f["text"] for f in frames)
+        assert frames[-1]["type"] == "done"
+
+        # 确认新记忆已落库，并在 websocket 页面自动注入到 system prompt
+        all_mems = (await client.get("/api/memories")).json()["items"]
+        assert any("极简中文要点" in m["content"] for m in all_mems)
+
+        # 3. 预填充 3 轮超长旧消息（>18k 字符但仅 3 轮，发送第 4 轮绝不提前按字符截断）
+        long_reply = "测试分析详情：" + ("长报告内容。" * 850)  # ~5100 chars/round, >15k total
+        for idx in range(3):
+            await app.state.assistant_threads.append_message(
+                "websocket", "ws-compress-1", "user", f"旧问题 {idx}"
+            )
+            await app.state.assistant_threads.append_message(
+                "websocket", "ws-compress-1", "assistant", f"旧回答 {idx} {long_reply}"
+            )
+
+        fourth_resp = await client.post(
+            "/api/assistant/runs",
+            json={
+                "scope": "websocket",
+                "history_id": "ws-compress-1",
+                "messages": [{"role": "user", "content": "第 4 轮提问（不应触发清理）"}],
+            },
+        )
+        assert fourth_resp.status_code == 202
+        fourth_frames = await _collect_ndjson(
+            client, f"/api/assistant/runs/{fourth_resp.json()['run_id']}/live"
+        )
+        assert not any(f["type"] == "context_compressed" for f in fourth_frames)
+        assert fourth_frames[-1]["type"] == "done"
+        assert fourth_frames[-1].get("compressed") is False
+        after_4 = (await client.get("/api/assistant/threads/websocket/ws-compress-1")).json()
+        assert len(after_4["messages"]) == 8  # 4 轮完整保留，不被字符数提前截断
+
+        # 4. 已有 4 轮，发第 5 轮 -> >= 5 轮，立即清空旧缓存，仅保留前一轮（第 4 轮）
+        comp_resp = await client.post(
+            "/api/assistant/runs",
+            json={
+                "scope": "websocket",
+                "history_id": "ws-compress-1",
+                "messages": [{"role": "user", "content": "请检查长连接心跳"}],
+            },
+        )
+        assert comp_resp.status_code == 202
+        comp_frames = await _collect_ndjson(
+            client, f"/api/assistant/runs/{comp_resp.json()['run_id']}/live"
+        )
+        comp_ev = next((f for f in comp_frames if f["type"] == "context_compressed"), None)
+        assert comp_ev is not None
+        assert comp_ev["kept_rounds"] == 1
+        assert comp_ev["archived_rounds"] == 3
+        assert comp_frames[-1]["type"] == "done"
+        assert comp_frames[-1].get("compressed") is True
+
+        # websocket 的 system prompt 必须包含跨页全局记忆
+        assert any("极简中文要点" in prompt for prompt in seen_system_prompts[2:])
+        assert any("失败的接口和断言原因" in prompt for prompt in seen_system_prompts[2:])
+
+        # 数据库线程仅保留「前一轮（第 4 轮）+ 当前第 5 轮」共 4 条消息，且旧摘要已清空
+        comp_thread = (await client.get("/api/assistant/threads/websocket/ws-compress-1")).json()
+        assert len(comp_thread["messages"]) == 4
+        assert comp_thread["messages"][0]["content"] == "第 4 轮提问（不应触发清理）"
+        assert comp_thread["messages"][2]["content"] == "请检查长连接心跳"
+        assert comp_thread["compressed_rounds"] == 3
+        assert comp_thread["summary_text"] == ""
+    finally:
+        release_slow.set()
+        await llm_server.stop()
+
+
+async def test_workbench_set_allow_writes_consent_guard(app, client):
+    """未获得用户同意时禁止通过工具开启 allow_writes；获得同意后持久化并广播 form_patch。"""
+    proj_res = await client.post(
+        "/api/projects",
+        json={"name": "写权限协商项目", "description": "验证工具权限守卫"},
+    )
+    assert proj_res.status_code == 201
+    project_id = proj_res.json()["id"]
+
+    # 1. 无用户同意 -> 必须被拦截，数据库保持 False
+    registry = app.state.assistant_runs.registry
+    agent = AgentService(app.state.settings, None)
+    ctx_no_consent = ToolExecutionContext(
+        scope="workbench",
+        run_id="wb-guard-1",
+        agent=agent,
+        current_test={"page": "workbench", "project_id": project_id},
+        latest_user_message="请帮我测一下全部接口",
+    )
+    denied = await registry.dispatch(
+        "workbench",
+        "set_project_allow_writes",
+        {"project_id": project_id, "allow_writes": True, "reason": "尝试自动开启"},
+        ctx_no_consent,
+    )
+    assert denied.get("error") == "user_confirmation_required"
+    cfg_after_deny = (await client.get(f"/api/projects/{project_id}/config")).json()
+    assert cfg_after_deny["allow_writes"] is False
+
+    # 2. 用户明确同意 -> 工具更新数据库并返回 project_config_updated form_patch
+    ctx_consented = ToolExecutionContext(
+        scope="workbench",
+        run_id="wb-guard-2",
+        agent=agent,
+        current_test={"page": "workbench", "project_id": project_id},
+        latest_user_message="我同意开启允许写入权限，可以执行写接口测试",
+    )
+    allowed = await registry.dispatch(
+        "workbench",
+        "set_project_allow_writes",
+        {
+            "project_id": project_id,
+            "allow_writes": True,
+            "user_confirmed": True,
+            "reason": "用户已同意开启写入",
+        },
+        ctx_consented,
+    )
+    assert allowed.get("ok") is True
+    assert allowed["allow_writes"] is True
+    assert allowed["form_patch"]["action"] == "project_config_updated"
+    assert allowed["form_patch"]["allow_writes"] is True
+
+    cfg_after_allow = (await client.get(f"/api/projects/{project_id}/config")).json()
+    assert cfg_after_allow["allow_writes"] is True
+
+
+async def test_audit_security_and_diagnostic_regressions(client, app):
+    """覆盖审核修复的 5 项安全与诊断边界：门禁、401误判与签名、头校验、脱敏与 ApiError。"""
+    import pytest
+    from pydantic import ValidationError
+
+    from api_agent.acceptance.workbench_collab import (
+        diagnose_execution_failures,
+        has_explicit_user_consent,
+    )
+    from api_agent.assistant.registry import ToolExecutionContext
+    from api_agent.projects.schemas import ProjectTestAccountInput
+
+    # 1. 写权限同意门禁不被常见词误触发
+    assert has_explicit_user_consent("帮我执行测试") is False
+    assert has_explicit_user_consent("测试 token 接口") is False
+    assert has_explicit_user_consent("查看好评列表") is False
+    assert has_explicit_user_consent("不要开启，保持只读") is False
+    assert has_explicit_user_consent("同意开启写入") is True
+    assert has_explicit_user_consent("好的，允许写入") is True
+    assert has_explicit_user_consent("yes, please enable") is True
+
+    # 2. 失败诊断：通过的 401 负向鉴权用例不得掩盖真实泄露缺陷，且全量与失败子集签名一致
+    failed_ep = {
+        "endpoint_key": "GET /api/customer/{id}",
+        "passed": 1,
+        "failed": 1,
+        "skipped": 0,
+        "cases": [
+            {
+                "category": "auth",
+                "status": "passed",
+                "http_status": 401,
+                "rounds": [{"status": "passed", "http_status": 401, "assertions": []}],
+            },
+            {
+                "category": "validation",
+                "status": "failed",
+                "http_status": 200,
+                "rounds": [
+                    {
+                        "status": "failed",
+                        "http_status": 200,
+                        "assertions": [
+                            {
+                                "kind": "no_stacktrace_leak",
+                                "passed": False,
+                                "message": "响应体泄露 java_internal_type_leak",
+                            }
+                        ],
+                    }
+                ],
+            },
+        ],
+    }
+    passing_ep = {
+        "endpoint_key": "GET /health",
+        "passed": 1,
+        "failed": 0,
+        "skipped": 0,
+        "cases": [{"category": "functional", "status": "passed", "http_status": 200, "rounds": []}],
+    }
+    diag_full = diagnose_execution_failures(
+        [
+            {
+                "base_url": "http://127.0.0.1:8081",
+                "label": "CRM",
+                "endpoints": [passing_ep, failed_ep],
+            }
+        ]
+    )
+    diag_subset = diagnose_execution_failures(
+        [{"base_url": "http://127.0.0.1:8081", "label": "CRM", "endpoints": [failed_ep]}]
+    )
+    assert diag_full["needs_auth_endpoints"] == []
+    assert diag_full["real_defect_endpoints"] == ["GET /api/customer/{id}"]
+    assert diag_full["failure_signature"] == diag_subset["failure_signature"]
+
+    # 3. 测试账号鉴权头/前缀防注入校验
+    with pytest.raises(ValidationError):
+        ProjectTestAccountInput(identifier="qa@example.com", token_header_name="Host")
+    with pytest.raises(ValidationError):
+        ProjectTestAccountInput(identifier="qa@example.com", token_prefix="Bearer\r\nEvil: 1")
+
+    # 4. start_run 首帧与 pending_user_message 即时脱敏中文标注密码
+    raw_secret = "MyAuditSecret9988!"
+    start_res = await client.post(
+        "/api/assistant/runs",
+        json={
+            "scope": "workbench",
+            "history_id": "wb-redact-audit",
+            "messages": [
+                {
+                    "role": "user",
+                    "content": f"账号 admin@example.com，密码：{raw_secret}，先别测",
+                }
+            ],
+            "current_test": {"page": "workbench", "project_id": "non-existent"},
+        },
+    )
+    assert start_res.status_code == 202
+    run_id = start_res.json()["run_id"]
+    frames = await _collect_ndjson(client, f"/api/assistant/runs/{run_id}/live")
+    assert raw_secret not in json.dumps(frames, ensure_ascii=False)
+
+    # 5. registry.dispatch 捕获 ApiError 返回结构化失败对象而非崩溃
+    registry = app.state.assistant_runs.registry
+    err_res = await registry.dispatch(
+        "workbench",
+        "set_project_allow_writes",
+        {
+            "project_id": "missing-project-id",
+            "allow_writes": False,
+            "user_confirmed": True,
+        },
+        ToolExecutionContext(
+            scope="workbench",
+            run_id="wb-api-err",
+            agent=None,
+            current_test={"page": "workbench", "project_id": "missing-project-id"},
+            latest_user_message="关闭写权限",
+        ),
+    )
+    assert err_res.get("ok") is False
+    assert err_res.get("error") == "not_found"

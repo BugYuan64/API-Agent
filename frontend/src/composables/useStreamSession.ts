@@ -28,9 +28,12 @@ import type {
   UseStreamHistoryReplayReturn,
 } from '@/composables/useStreamHistoryReplay'
 import { describeStopReason } from '@/lib/format'
+import type { WebSocketSoloPrefill } from '@/lib/soloTestHandoff'
 import {
   ACTIVE_STREAM_STATUSES,
   formatTimelineExport,
+  isEventExpandable,
+  shouldAutoCollapseEvent,
   streamStatusLabel,
   streamStatusTone,
   type StreamFilter,
@@ -84,6 +87,7 @@ export interface UseStreamSessionReturn extends StreamSessionBridge {
   handleRunCompleted: (payload: { scope: string; historyId: string | null }) => Promise<void>
   retest: () => void
   newTest: () => void
+  applySoloPrefill: (prefill: WebSocketSoloPrefill) => void
   reconnectActiveStreams: () => Promise<void>
   markUnmounted: () => void
   bumpWorkspaceGeneration: () => number
@@ -179,11 +183,18 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
     } else {
       collapsedSequences.value = [...collapsedSequences.value, sequence]
     }
+    syncToStore()
   }
 
-  /** 当前筛选结果是否全部处于折叠态，用于切换“全部折叠/全部展开”按钮。 */
+  /** 当前筛选结果中可展开的条目是否全部处于折叠态，用于切换“全部折叠/全部展开”按钮。 */
+  const expandableFilteredEvents = computed(() =>
+    filteredEvents.value.filter((item) => isEventExpandable(item)),
+  )
+
   const allFilteredCollapsed = computed(
-    () => filteredEvents.value.length > 0 && filteredEvents.value.every((item) => isEventCollapsed(item.sequence)),
+    () =>
+      expandableFilteredEvents.value.length > 0 &&
+      expandableFilteredEvents.value.every((item) => isEventCollapsed(item.sequence)),
   )
 
   /** 仅在点击「导出时间线」时按需拼接导出文本，避免高频事件帧期间重复 O(N) 字符串拼接。 */
@@ -191,15 +202,24 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
     return formatTimelineExport(events.value)
   }
 
-  /** 批量折叠或展开当前筛选结果中的所有收发条目。 */
+  /** 批量折叠或展开当前筛选结果中的所有可展开收发条目。 */
   function toggleAllEvents(): void {
-    const visible = filteredEvents.value.map((item) => item.sequence)
+    const visible = expandableFilteredEvents.value.map((item) => item.sequence)
     if (!visible.length) return
     if (allFilteredCollapsed.value) {
       const visibleSet = new Set(visible)
       collapsedSequences.value = collapsedSequences.value.filter((seq) => !visibleSet.has(seq))
     } else {
       collapsedSequences.value = Array.from(new Set([...collapsedSequences.value, ...visible]))
+    }
+    syncToStore()
+  }
+
+  /** 对新到达的长报文自动归入初始折叠集合，保持时间线紧凑清晰。 */
+  function autoCollapseVerboseEvents(incoming: readonly StreamEvent[]): void {
+    const toCollapse = incoming.filter(shouldAutoCollapseEvent).map((item) => item.sequence)
+    if (toCollapse.length > 0) {
+      collapsedSequences.value = Array.from(new Set([...collapsedSequences.value, ...toCollapse]))
     }
   }
 
@@ -243,6 +263,7 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
       session.value = page.session
       if (page.events.length) {
         events.value.push(...page.events)
+        autoCollapseVerboseEvents(page.events)
         cursor.value = page.next_cursor
       }
       if (page.finished) {
@@ -487,6 +508,14 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
         send_interval_ms: webSocketSettings.sendIntervalMs,
         project_id: null,
       })
+      if (unmounted) {
+        // 切页卸载期间连接请求刚好返回：保存后台会话句柄，保障切回或查看历史时可见且可续接。
+        if (!created.finished) {
+          workbenchRuns?.setActiveRun('websocket', created.id)
+          workbenchRuns?.setActiveHistory('websocket', created.id)
+        }
+        return
+      }
       if (generation === workspaceGeneration) {
         session.value = created
         historyReplay.activeHistoryId.value = created.id
@@ -628,6 +657,7 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
 
   /** 再次测试：解除只读回放锁、清空历史绑定与会话展示、开启全新空白 AI 对话，保留已解锁的表单参数供继续编辑连接。 */
   function retest(): void {
+    const hadActive = Boolean(activeSessionId.value || activeSuiteId.value || (session.value && !session.value.finished))
     workspaceGeneration += 1
     historyReplay.bumpReplayGeneration()
     stopPolling()
@@ -652,10 +682,13 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
     draftVersion.value += 1
     workbenchRuns?.setActiveHistory('websocket', null)
     syncToStore()
+    if (hadActive) void historyReplay.loadHistory()
+    else historyReplay.scheduleDetachedPollIfNeeded()
   }
 
-  /** 新建测试：清空编辑器与当前展示并解除旧时间线关联（历史记录保持保留）。 */
+  /** 新建测试：清空编辑器与当前展示并解除旧时间线关联（历史记录及后台活跃会话保持继续运行）。 */
   function newTest(): void {
+    const hadActive = Boolean(activeSessionId.value || activeSuiteId.value || (session.value && !session.value.finished))
     workspaceGeneration += 1
     stopPolling()
     stopSuiteObserver()
@@ -682,6 +715,52 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
     headerRows.value = [{ name: '', value: '' }]
     workbenchRuns?.setActiveHistory('websocket', null)
     syncToStore()
+    if (hadActive) void historyReplay.loadHistory()
+    else historyReplay.scheduleDetachedPollIfNeeded()
+  }
+
+  /** 应用从项目工作台「单独测试」带入的长连接参数，准备就绪后可直接点击开始连接。 */
+  function applySoloPrefill(prefill: WebSocketSoloPrefill): void {
+    const hadActive = Boolean(activeSessionId.value || activeSuiteId.value || (session.value && !session.value.finished))
+    workspaceGeneration += 1
+    historyReplay.bumpReplayGeneration()
+    stopPolling()
+    stopSuiteObserver()
+    historyReplay.exitReadonlyReplay()
+    historyReplay.activeHistoryId.value = null
+    activeSessionId.value = null
+    activeSuiteId.value = null
+    suiteStatus.value = null
+    historyReplay.subCases.value = []
+    historyReplay.subCasesHistoryId.value = null
+    session.value = null
+    events.value = []
+    collapsedSequences.value = []
+    cursor.value = 0
+    connecting.value = false
+    historyReplay.restoringHistory.value = false
+    stopping.value = false
+    cancellingSuite.value = false
+    sendingMessage.value = false
+    outgoing.value = ''
+    draftVersion.value += 1
+    workbenchRuns?.setActiveHistory('websocket', null)
+    urlPrefix.value = ''
+    form.url = prefill.url
+    form.subprotocols = prefill.subprotocols
+    form.scheduled = prefill.scheduled
+    const rows = Object.entries(prefill.headers ?? {})
+      .filter(([name]) => name.trim().length > 0)
+      .map(([name, value]) => ({ name, value: String(value ?? '') }))
+    headerRows.value = rows.length > 0 ? [...rows, { name: '', value: '' }] : [{ name: '', value: '' }]
+    syncToStore()
+    if (hadActive) void historyReplay.loadHistory()
+    else historyReplay.scheduleDetachedPollIfNeeded()
+    useToastStore().push(
+      'success',
+      '已自动填入单独测试数据',
+      `用例「${prefill.caseName}」，直接点击「开始连接」即可开始测试`,
+    )
   }
 
   /** 重新挂载到正在后台运行的手动 WebSocket 会话，恢复参数、补齐事件并续接长轮询。 */
@@ -723,6 +802,7 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
         session.value = page.session
         if (page.events.length) {
           events.value.push(...page.events)
+          autoCollapseVerboseEvents(page.events)
           cursor.value = page.next_cursor
         }
         hasMore = page.has_more
@@ -854,6 +934,7 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
           session.value = page.session
           if (page.events.length) {
             events.value.push(...page.events)
+            autoCollapseVerboseEvents(page.events)
             cursor.value = page.next_cursor
           }
         }
@@ -934,6 +1015,7 @@ export function useStreamSession(options: UseStreamSessionOptions): UseStreamSes
     handleRunCompleted,
     retest,
     newTest,
+    applySoloPrefill,
     reconnectActiveStreams,
     isUnmounted,
     markUnmounted,

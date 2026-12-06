@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /** 接口测试 AI 多轮套件概览面板：展示套件标题、摘要与可点击进入只读回放的子用例芯片列表。 */
 
-import { Sparkles } from 'lucide-vue-next'
+import { MessageSquareText, Sparkles } from 'lucide-vue-next'
 import type { ConsoleSubCase } from '@/api/types'
 import { subCaseBadgeMeta } from '@/lib/consoleHelpers'
 
@@ -16,6 +16,7 @@ defineProps<{
 
 const emit = defineEmits<{
   'select-case': [subCase: ConsoleSubCase]
+  'explain-case': [subCase: ConsoleSubCase]
 }>()
 </script>
 
@@ -31,22 +32,36 @@ const emit = defineEmits<{
     </div>
     <p v-if="suiteSummary" class="suite-summary">{{ suiteSummary }}</p>
     <div v-if="suiteCases.length" class="suite-case-list">
-      <button
+      <div
         v-for="subCase in suiteCases"
         :key="subCase.id"
-        type="button"
-        class="suite-case-chip"
-        :class="{ 'suite-case-chip-active': activeSubCaseId === subCase.id }"
-        :aria-current="activeSubCaseId === subCase.id ? 'true' : undefined"
-        @click="emit('select-case', subCase)"
+        class="suite-case-item"
       >
-        <span class="suite-case-round">R{{ subCase.round_index }}</span>
-        <span class="suite-case-method mono">{{ subCase.method }}</span>
-        <span class="suite-case-label truncate">{{ subCase.label }}</span>
-        <span class="tag" :class="`tag-${subCaseBadgeMeta(subCase).tone}`">
-          {{ subCaseBadgeMeta(subCase).label }}
-        </span>
-      </button>
+        <button
+          type="button"
+          class="suite-case-chip"
+          :class="{ 'suite-case-chip-active': activeSubCaseId === subCase.id }"
+          :aria-current="activeSubCaseId === subCase.id ? 'true' : undefined"
+          @click="emit('select-case', subCase)"
+        >
+          <span class="suite-case-round">R{{ subCase.round_index }}</span>
+          <span class="suite-case-method mono">{{ subCase.method }}</span>
+          <span class="suite-case-label truncate">{{ subCase.label }}</span>
+          <span class="tag" :class="`tag-${subCaseBadgeMeta(subCase).tone}`">
+            {{ subCaseBadgeMeta(subCase).label }}
+          </span>
+        </button>
+        <button
+          type="button"
+          class="suite-explain-btn"
+          data-testid="btn-console-subcase-explain"
+          title="让 Agent 解释此子用例测试结果"
+          @click="emit('explain-case', subCase)"
+        >
+          <MessageSquareText :size="11" aria-hidden="true" />
+          <span>解释</span>
+        </button>
+      </div>
     </div>
   </section>
 </template>
@@ -94,6 +109,32 @@ const emit = defineEmits<{
   gap: 6px;
   max-height: 104px;
   overflow-y: auto;
+}
+
+.suite-case-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  max-width: 100%;
+}
+
+.suite-explain-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  cursor: pointer;
+}
+
+.suite-explain-btn:hover {
+  border-color: var(--accent-border);
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .suite-case-chip {

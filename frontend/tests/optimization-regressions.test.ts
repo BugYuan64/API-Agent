@@ -157,7 +157,7 @@ describe('optimization regressions', () => {
     wrapper.unmount()
   })
 
-  it('HistoryView preserves quotes in response headers and multiplies multi-round task totals', async () => {
+  it('HistoryView preserves quotes in response headers and lists workbench saved projects under 项目列表', async () => {
     const pinia = createPinia()
     setActivePinia(pinia)
 
@@ -198,53 +198,66 @@ describe('optimization regressions', () => {
             headers: { 'Content-Type': 'application/json' },
           })
         }
-        if (url === '/api/tasks') {
+        if (url.startsWith('/api/projects/overview')) {
           return new Response(
             JSON.stringify({
               items: [
                 {
-                  id: 't-multi',
-                  title: '多轮群测',
-                  origin: 'http://127.0.0.1:8080',
-                  source: 'ai',
-                  badge: 'AI 测试',
-                  total_rounds: 3,
-                  status: 'completed',
-                  stage: 'finished',
-                  created_at: '2026-12-01T10:00:00Z',
-                  error_kind: null,
+                  id: 'proj-saved-1',
+                  name: '电商联调项目',
+                  description: '来自工作台的保存项目',
+                  created_at: '2026-12-04T10:00:00Z',
+                  endpoint_count: 4,
+                  pending_endpoints_count: 0,
+                  latest_catalog_version: 2,
+                  latest_catalog_title: '电商 API',
+                  latest_source_type: 'openapi',
+                  latest_imported_at: '2026-12-04T10:00:00Z',
+                  environments_count: 1,
+                  target_urls_count: 3,
+                  unbound_targets_count: 0,
+                  cases_count: 4,
+                  approved_cases_count: 4,
+                  needs_review_cases_count: 0,
+                  scenarios_count: 0,
+                  acceptance_runs_count: 1,
+                  last_acceptance_run_id: 'run-p1',
+                  last_acceptance_verdict: 'passed',
+                  last_acceptance_status: 'completed',
+                  last_acceptance_at: '2026-12-04T10:05:00Z',
                 },
               ],
+              page: { limit: 100, offset: 0, total: 1 },
             }),
             { headers: { 'Content-Type': 'application/json' } },
           )
         }
-        if (url === '/api/tasks/t-multi') {
+        if (url === '/api/projects/proj-saved-1/targets') {
           return new Response(
-            JSON.stringify({
-              id: 't-multi',
-              title: '多轮群测',
-              origin: 'http://127.0.0.1:8080',
-              source: 'ai',
-              badge: 'AI 测试',
-              total_rounds: 3,
-              status: 'completed',
-              stage: 'finished',
-              created_at: '2026-12-01T10:00:00Z',
-              error_kind: null,
-              snapshot: {
-                cases: [
-                  { name: 'c1', protocol: 'http', method: 'GET', path: '/a', source: 'document', assertions: [] },
-                  { name: 'c2', protocol: 'http', method: 'GET', path: '/b', source: 'document', assertions: [] },
-                ],
-                warnings: [],
-                engine: 'native',
+            JSON.stringify([
+              {
+                id: 't1',
+                project_id: 'proj-saved-1',
+                service_key: 'order-service',
+                service_name: '订单服务',
+                label: '订单节点 A',
+                base_url: 'http://127.0.0.1:9101',
+                bound: true,
+                selected: true,
+                auth_ref: null,
+                sort_order: 0,
+                endpoint_count: 2,
+                created_at: '2026-12-04T10:00:00Z',
+                updated_at: '2026-12-04T10:00:00Z',
               },
-              results: [{ index: 0, name: 'c1', protocol: 'http', source: 'document', status: 'passed', assertions: [] }],
-              summary: 'done',
-            }),
+            ]),
             { headers: { 'Content-Type': 'application/json' } },
           )
+        }
+        if (url === '/api/projects/proj-saved-1/acceptance-runs') {
+          return new Response(JSON.stringify([]), {
+            headers: { 'Content-Type': 'application/json' },
+          })
         }
         if (url.startsWith('/api/model-testing/runs')) {
           return new Response(JSON.stringify({ items: [] }), {
@@ -264,14 +277,17 @@ describe('optimization regressions', () => {
     expect(wrapper.text()).toContain('"v1-abc"')
     expect(wrapper.text()).toContain('a, b')
 
-    // Switch to 智能群测 tab, select task row, and verify 2 cases * 3 rounds = 6 total
-    const taskTab = wrapper.findAll('.tab').find(btn => btn.text().includes('智能群测'))
-    expect(taskTab).toBeTruthy()
-    await taskTab!.trigger('click')
+    // 智能群测 tab is removed; switch to 项目列表 tab and inspect workbench saved project
+    expect(wrapper.findAll('.tab').some(btn => btn.text().includes('智能群测'))).toBe(false)
+    const projTab = wrapper.findAll('.tab').find(btn => btn.text().includes('项目列表'))
+    expect(projTab).toBeTruthy()
+    await projTab!.trigger('click')
     await flushPromises()
     await wrapper.find('.row').trigger('click')
     await flushPromises()
-    expect(wrapper.text()).toContain('1 / 6 条已记录')
+    expect(wrapper.text()).toContain('电商联调项目')
+    expect(wrapper.text()).toContain('http://127.0.0.1:9101')
+    expect(wrapper.text()).toContain('在工作台打开')
 
     wrapper.unmount()
   })

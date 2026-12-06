@@ -1,4 +1,4 @@
-"""AI 助手小Y 对话编排：支持当前测试结果读取工具、向量知识库检索与阶段状态流。"""
+"""智能助手 Agent 对话编排：支持当前测试结果读取工具、向量知识库检索与阶段状态流。"""
 
 import asyncio
 import json
@@ -25,9 +25,10 @@ READ_CURRENT_TEST_TOOL = ToolDefinition(
     function=FunctionDefinition(
         name="read_current_test_result",
         description=(
-            "读取当前测试页面（接口测试 HTTP/SSE、长连接 WebSocket 或智能群测）的实时请求参数、"
-            "响应状态码、响应头、响应正文、错误信息、SSE/WebSocket 事件流及断言结果。"
-            "当用户询问当前测试结果、接口为什么报错、状态码或响应含义、超时原因或如何解决时必须调用此工具。"
+            "读取当前测试页面（接口测试 HTTP/SSE、长连接 WebSocket、大模型测试或项目测试工作台）"
+            "的实时请求参数、响应状态码、响应头、正文、错误信息、事件流及断言结果。"
+            "当用户询问当前测试结果、接口为什么报错、状态码或响应含义、超时原因或如何解决时"
+            "必须调用此工具。"
         ),
         parameters={
             "type": "object",
@@ -266,7 +267,7 @@ async def review_frames(
                 )
             return
 
-        # 新版 AI 助手小Y（/api/tasks/chat）：支持知识库检索、当前测试结果读取工具与状态帧。
+        # 新版智能助手 Agent（/api/tasks/chat）：支持知识库检索、当前测试结果读取工具与状态帧。
         current_test = getattr(payload, "current_test", None)
         has_test_context = current_test is not None or record is not None
         latest_question = turns[-1]["content"] if turns else ""
@@ -288,7 +289,7 @@ async def review_frames(
                         kb_block = ""
 
                 system_parts = [
-                    "你是 API-Agent 的内置智能助手「小Y」，擅长解答本项目所有功能与使用方法，"
+                    "你是 API-Agent 的内置智能助手「Agent」，擅长解答本项目所有功能与使用方法，"
                     "并协助排查 API、SSE、WebSocket 与批量测试问题。",
                     "回答项目功能与操作步骤时，请优先依据下方知识库参考资料给出准确、"
                     "可执行的中文步骤。",

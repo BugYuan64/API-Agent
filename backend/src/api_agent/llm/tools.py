@@ -1,7 +1,7 @@
 """模型测试页面专属 AI 工具定义与纯异步处理器（作用域 ``model_testing``）。
 
 职责边界：
-- 仅暴露模型测试域的 3 个受控工具（模型列表拉取、AI 多轮能力探测套件、子用例只读回放）；
+- 仅暴露模型测试域的 4 个受控工具（模型列表拉取、表单填充、AI 多轮能力探测套件、子用例只读回放）；
 - 所有输入参数经显式范围夹紧（如 ``cooldown_ms`` 默认 500ms、范围 ``0..60000``）；
 - 绝不在工具返回体或回放链接中暴露任何明文 API Key。
 """
@@ -38,6 +38,7 @@ __all__ = [
     "MODEL_TESTING_TOOL_DEFINITIONS",
     "ModelTestAiSuiteSpec",
     "discover_model_testing_models",
+    "fill_model_testing_form",
     "read_model_testing_sub_case",
     "run_model_testing_ai_suite",
 ]
@@ -207,6 +208,69 @@ MODEL_TESTING_TOOL_DEFINITIONS: list[ToolDefinition] = [
                     },
                 },
                 "required": ["run_id", "case_id"],
+            },
+        ),
+    ),
+    ToolDefinition(
+        type="function",
+        function=FunctionDefinition(
+            name="fill_model_testing_form",
+            description=(
+                "将大模型测试所需的 Base URL、接口协议、是否同源复用系统密钥、探测项与超时配置"
+                "直接填入当前页面表单（不自动发探测请求，也绝不接受或写入明文 API Key），"
+                "方便用户确认后点击「拉取模型列表」或「开始探测」。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "base_url": {
+                        "type": "string",
+                        "description": (
+                            "目标大模型服务 Base URL；若要填入系统设置中的地址可留空并设 "
+                            "use_system_base_url=true。"
+                        ),
+                    },
+                    "use_system_base_url": {
+                        "type": "boolean",
+                        "description": (
+                            "为 true 时直接填入系统设置已配置的 Base URL 并开启同源密钥复用。"
+                        ),
+                    },
+                    "protocol": {
+                        "type": "string",
+                        "enum": ["auto", "openai", "anthropic", "gemini"],
+                        "description": "目标协议，默认 auto。",
+                    },
+                    "use_saved_key": {
+                        "type": "boolean",
+                        "description": "是否同源复用系统设置密钥。",
+                    },
+                    "checks": {
+                        "type": "array",
+                        "items": {
+                            "type": "string",
+                            "enum": [
+                                "availability",
+                                "tool_calling",
+                                "input_modalities",
+                                "output_modalities",
+                                "streaming",
+                                "structured_output",
+                            ],
+                        },
+                        "description": "要勾选的探测能力维度列表。",
+                    },
+                    "timeout_seconds": {
+                        "type": "number",
+                        "minimum": 3,
+                        "maximum": 120,
+                        "description": "可选单次探测超时秒数（3~120）。",
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "给用户看的简短说明。",
+                    },
+                },
             },
         ),
     ),
@@ -553,4 +617,55 @@ async def read_model_testing_sub_case(
         "source": run.get("source"),
         "badge": run.get("badge"),
         "sub_case": sub_case,
+    }
+
+
+async def fill_model_testing_form(args: dict[str, Any]) -> dict[str, Any]:
+    """AI 工具处理器：生成大模型测试页的非秘密表单回填补丁（绝不包含明文密钥）。"""
+    if not isinstance(args, dict):
+        raise ValueError("Tool arguments must be a JSON object")
+    base_url = str(args.get("base_url") or "").strip()
+    use_system_base_url = bool(args.get("use_system_base_url", not base_url))
+    protocol = _normalize_protocol(args.get("protocol"))
+    checks = _normalize_checks(args.get("checks")) if "checks" in args else None
+    use_saved_key = (
+        bool(args["use_saved_key"])
+        if isinstance(args.get("use_saved_key"), bool)
+        else (True if use_system_base_url else None)
+    )
+    timeout_seconds = (
+        _clamp_float(args.get("timeout_seconds"), default=25.0, low=3.0, high=120.0)
+        if args.get("timeout_seconds") is not None
+        else None
+    )
+    summary = str(
+        args.get("summary")
+        or (
+            "已填入系统设置大模型服务与探测项，点击「拉取模型列表」即可开始测试。"
+            if use_system_base_url and not base_url
+            else f"已填入大模型服务 {base_url} 参数，点击「拉取模型列表」即可开始测试。"
+        )
+    ).strip()
+
+    form_patch: dict[str, Any] = {
+        "scope": "model_testing",
+        "use_system_base_url": use_system_base_url,
+        "protocol": protocol,
+        "summary": summary[:240],
+    }
+    if base_url:
+        form_patch["base_url"] = base_url
+    if use_saved_key is not None:
+        form_patch["use_saved_key"] = use_saved_key
+    if checks is not None:
+        form_patch["checks"] = checks
+    if timeout_seconds is not None:
+        form_patch["timeout_seconds"] = timeout_seconds
+
+    return {
+        "ok": True,
+        "applied_to_form": True,
+        "scope": "model_testing",
+        "form_patch": form_patch,
+        "message": form_patch["summary"],
     }

@@ -69,7 +69,7 @@ describe('shared AI testing infrastructure', () => {
         running: true,
         badge: 'AI 测试',
         badges: [
-          { label: 'AI 测试', tone: 'info', title: '由小Y自动编排' },
+          { label: 'AI 测试', tone: 'info', title: '由 Agent 自动编排' },
           { label: '3 轮', tone: 'warning', title: '共 3 轮循环测试' },
         ],
       },
@@ -130,7 +130,7 @@ describe('shared AI testing infrastructure', () => {
     expect(badgesPos).toBeGreaterThan(labelPos)
     expect(deletePos).toBeGreaterThan(badgesPos)
     expect(firstHtml.match(/AI 测试/g) ?? []).toHaveLength(1)
-    expect(firstItem.find('.history-badge-info').attributes('title')).toBe('由小Y自动编排')
+    expect(firstItem.find('.history-badge-info').attributes('title')).toBe('由 Agent 自动编排')
     const warningBadge = firstItem.find('.history-badge-warning')
     expect(warningBadge.attributes('title')).toBe('共 3 轮循环测试')
     expect(warningBadge.text()).toBe('3 轮')
@@ -215,10 +215,11 @@ describe('shared AI testing infrastructure', () => {
     const editorSplit = splits[2]
     const outerEl = outerSplit.element as HTMLElement
 
-    const historyWidth = outerSplit.props('size')
+    const mainWidth = outerSplit.props('size')
     const editorWidth = editorSplit.props('size')
     const totalMaxWidth = Number.parseFloat(outerEl.style.maxWidth)
-    const resultsWidth = totalMaxWidth - historyWidth - editorWidth
+    const historyWidth = totalMaxWidth - mainWidth
+    const resultsWidth = mainWidth - editorWidth
 
     expect(historyWidth).toBe(200)
     expect(editorWidth).toBe(600)
@@ -436,7 +437,7 @@ describe('shared AI testing infrastructure', () => {
   })
 
   test('workbenchRuns Pinia store isolates per-scope runtime handles and readonly replay across route switches', () => {
-    expect(PAGE_SCOPES).toEqual(['console', 'websocket', 'tasks', 'model_testing'])
+    expect(PAGE_SCOPES).toEqual(['console', 'websocket', 'tasks', 'model_testing', 'workbench'])
     const appPinia = createPinia()
     setActivePinia(appPinia)
     const store = useWorkbenchRunsStore()
@@ -502,8 +503,10 @@ describe('shared AI testing infrastructure', () => {
     expect(byPath.get('/model-testing')?.meta.scope).toBe('model_testing')
     expect(byPath.get('/model-testing')?.meta.title).toBe('大模型测试')
 
-    // Redirects remain intact
-    expect(byPath.get('/')?.redirect).toBe('/request')
+    // Homepage routes to project center; project workbench & legacy redirects remain intact
+    expect(byPath.get('/')?.redirect).toBe('/projects')
+    expect(byPath.get('/projects')?.name).toBe('projects')
+    expect(byPath.get('/projects/:projectId')?.name).toBe('project-workbench')
     expect(byPath.get('/plan')?.redirect).toBe('/testcases')
     expect(byPath.get('/agent')?.redirect).toBe('/testcases')
   })

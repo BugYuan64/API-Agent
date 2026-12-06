@@ -1,11 +1,16 @@
-"""REST and reconnectable NDJSON live endpoints for the page-scoped AI assistant."""
+"""页面级智能助手 HTTP 与可断线重连 NDJSON 实时流路由层。
+
+职责：提供助手后台任务启动、实时事件流订阅、活跃任务查询、任务取消及会话线程读取/迁移/清理接口。
+主要依赖：AssistantRunManager、AssistantThreadRepository、infrastructure.live.ndjson_response。
+边界：仅负责入参边界校验与服务委托，禁止在路由层直接操作数据库或泄露临时 API Key。
+"""
 
 from __future__ import annotations
 
 from fastapi import APIRouter, Query, Request, Response
 from fastapi.responses import StreamingResponse
 
-from api_agent.assistant.models import VALID_PAGE_SCOPES, PageScope
+from api_agent.assistant.models import PageScope
 from api_agent.assistant.runner import AssistantRunManager
 from api_agent.assistant.schemas import (
     AssistantActiveRunItem,
@@ -16,16 +21,18 @@ from api_agent.assistant.schemas import (
     AssistantThreadMigrateRequest,
     AssistantThreadResponse,
 )
-from api_agent.assistant.thread_store import AssistantThreadRepository
+from api_agent.assistant.thread_store import (
+    AssistantThreadRepository,
+)
+from api_agent.assistant.thread_store import (
+    validate_scope as _validate_scope_str,
+)
 from api_agent.infrastructure.api import ApiError, not_found
-from api_agent.infrastructure.live import ClosingStreamingResponse
+from api_agent.infrastructure.live import ndjson_response
 
 router = APIRouter(prefix="/api/assistant", tags=["assistant"])
 
-MAX_ASSISTANT_TOTAL_CHARS = 64_000
-
-
-AssistantStreamingResponse = ClosingStreamingResponse
+MAX_ASSISTANT_TOTAL_CHARS = 200_000
 
 
 def _get_assistant_runs(request: Request) -> AssistantRunManager:
@@ -44,14 +51,11 @@ def _get_assistant_threads(request: Request) -> AssistantThreadRepository:
 
 
 def _validate_scope(scope: str) -> PageScope:
-    if scope not in VALID_PAGE_SCOPES:
-        allowed = ", ".join(sorted(VALID_PAGE_SCOPES))
-        raise ApiError(
-            400,
-            "invalid_scope",
-            f"Unsupported assistant scope {scope!r}; expected one of: {allowed}",
-        )
-    return scope  # type: ignore[return-value]
+    """校验页面作用域并将非法参数映射为 HTTP 400 ApiError。"""
+    try:
+        return _validate_scope_str(scope)
+    except ValueError as exc:
+        raise ApiError(400, "invalid_scope", str(exc)) from None
 
 
 @router.post("/runs", status_code=202, response_model=AssistantRunStartResponse)
@@ -105,11 +109,7 @@ async def live_assistant_run(run_id: str, request: Request) -> StreamingResponse
     runs = _get_assistant_runs(request)
     if run_id not in runs.live:
         raise not_found("Assistant run")
-    return AssistantStreamingResponse(
-        runs.observe(run_id),
-        media_type="application/x-ndjson",
-        headers={"Cache-Control": "no-cache, no-transform", "X-Accel-Buffering": "no"},
-    )
+    return ndjson_response(runs.observe(run_id))
 
 
 @router.post("/runs/{run_id}/cancel", response_model=AssistantRunCancelResponse)
@@ -138,6 +138,9 @@ async def get_assistant_thread(
         raise ApiError(400, "invalid_history_id", str(error)) from None
 
     active_run_id = runs.active_run_for_history(valid_scope, history_id) if runs else None
+    pending_user_message = (
+        runs.pending_user_message_for_run(active_run_id) if (runs and active_run_id) else None
+    )
     if thread is None:
         return AssistantThreadResponse(
             id=None,
@@ -147,9 +150,27 @@ async def get_assistant_thread(
             created_at=None,
             updated_at=None,
             active_run_id=active_run_id,
+            pending_user_message=pending_user_message,
+            summary_text="",
+            compressed_rounds=0,
             messages=[],
         )
-    return AssistantThreadResponse.model_validate({**thread, "active_run_id": active_run_id})
+    # 若该待回消息已落库为线程尾部 user 消息则不重复返回 pending_user_message
+    msgs = thread.get("messages") or []
+    if (
+        pending_user_message
+        and msgs
+        and msgs[-1].get("role") == "user"
+        and msgs[-1].get("content") == pending_user_message
+    ):
+        pending_user_message = None
+    return AssistantThreadResponse.model_validate(
+        {
+            **thread,
+            "active_run_id": active_run_id,
+            "pending_user_message": pending_user_message,
+        }
+    )
 
 
 @router.put("/threads/{scope}/{history_id}/migrate", response_model=AssistantThreadResponse)

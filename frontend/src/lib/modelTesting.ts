@@ -355,11 +355,57 @@ export function capabilityLabel(
   return '未测'
 }
 
+/** 将子用例或能力状态枚举映射为面向用户的中文标签，避免页面裸露英文枚举值。 */
+export function subCaseStatusLabel(status: string | null | undefined): string {
+  switch (status) {
+    case 'available':
+      return '可用'
+    case 'supported':
+      return '支持'
+    case 'completed':
+      return '已完成'
+    case 'passed':
+      return '通过'
+    case 'partial':
+      return '部分支持'
+    case 'inferred':
+      return '推断'
+    case 'unsupported':
+      return '不支持'
+    case 'unavailable':
+      return '不可用'
+    case 'failed':
+      return '失败'
+    case 'error':
+      return '异常'
+    case 'queued':
+      return '排队中'
+    case 'running':
+      return '探测中'
+    case 'cancelled':
+      return '已停止'
+    case 'interrupted':
+      return '已中断'
+    case 'untested':
+      return '未测'
+    default:
+      return status || '未知'
+  }
+}
+
 export function capabilityTone(status: CapabilityResult['status'] | string | undefined): string {
-  if (status === 'available' || status === 'supported') return 'success'
-  if (status === 'partial' || status === 'inferred') return 'info'
-  if (status === 'unsupported') return 'warning'
-  if (status === 'unavailable' || status === 'error') return 'danger'
+  if (status === 'available' || status === 'supported' || status === 'completed' || status === 'passed') {
+    return 'success'
+  }
+  if (status === 'partial' || status === 'inferred' || status === 'queued' || status === 'running') {
+    return 'info'
+  }
+  if (status === 'unsupported' || status === 'cancelled' || status === 'interrupted') {
+    return 'warning'
+  }
+  if (status === 'unavailable' || status === 'error' || status === 'failed') {
+    return 'danger'
+  }
   return 'neutral'
 }
 

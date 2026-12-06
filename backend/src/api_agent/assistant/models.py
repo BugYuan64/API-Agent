@@ -3,13 +3,15 @@
 from datetime import datetime
 from typing import Literal
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Text, UniqueConstraint, func
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from api_agent.infrastructure.orm import Base, CreatedAtMixin, IdMixin, utc_now
 
-PageScope = Literal["console", "websocket", "tasks", "model_testing"]
-VALID_PAGE_SCOPES: frozenset[str] = frozenset({"console", "websocket", "tasks", "model_testing"})
+PageScope = Literal["console", "websocket", "tasks", "model_testing", "workbench"]
+VALID_PAGE_SCOPES: frozenset[str] = frozenset(
+    {"console", "websocket", "tasks", "model_testing", "workbench"}
+)
 
 
 class AssistantThreadRecord(IdMixin, CreatedAtMixin, Base):
@@ -24,6 +26,10 @@ class AssistantThreadRecord(IdMixin, CreatedAtMixin, Base):
     scope: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
     history_id: Mapped[str] = mapped_column(String(64), nullable=False, index=True)
     title: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    summary_text: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    compressed_rounds: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=utc_now,

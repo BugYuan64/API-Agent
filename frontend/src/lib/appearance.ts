@@ -6,7 +6,7 @@ export type AppearanceTheme = 'light' | 'dark'
 
 export const THEME_STORAGE_KEY = 'api-agent.theme'
 export const SIDEBAR_STORAGE_KEY = 'api-agent.sidebar-collapsed'
-export const DEFAULT_THEME: AppearanceTheme = 'dark'
+export const DEFAULT_THEME: AppearanceTheme = 'light'
 let themeTransitionRevision = 0
 
 /** 读取单项偏好，浏览器禁用存储或读操作失败时回退为空。 */
@@ -29,7 +29,7 @@ function writePreference(key: string, value: string): void {
   }
 }
 
-/** 读取安全的主题值，未知值视为默认暗色。 */
+/** 读取安全的主题值，未知值回退到 DEFAULT_THEME（默认亮色）。 */
 export function readTheme(): AppearanceTheme {
   const value = readPreference(THEME_STORAGE_KEY)
   return value === 'light' || value === 'dark' ? value : DEFAULT_THEME

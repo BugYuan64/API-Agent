@@ -20,6 +20,7 @@ from api_agent.console.tools import (
     CONSOLE_TOOL_DEFINITIONS,
     ConsoleAiCaseSpec,
     ConsoleAiSuiteSpec,
+    fill_console_request_form,
     read_console_sub_case,
     run_console_ai_suite,
 )
@@ -531,7 +532,11 @@ async def test_shutdown_and_assistant_thread_cleanup_on_delete_and_clear(app, cl
 
 async def test_console_tools_run_ai_suite_clamping_hooks_and_read_sub_case(app, target):
     tool_names = [tool.function.name for tool in CONSOLE_TOOL_DEFINITIONS]
-    assert tool_names == ["run_console_ai_suite", "read_console_sub_case"]
+    assert tool_names == [
+        "run_console_ai_suite",
+        "read_console_sub_case",
+        "fill_http_request_form",
+    ]
 
     runs = ConsoleRunManager(app.state.database, app.state.settings)
     bound_events: list[dict] = []
@@ -613,3 +618,26 @@ async def test_console_tools_run_ai_suite_clamping_hooks_and_read_sub_case(app, 
         assert clamped_high["cooldown_ms"] == 60_000
     finally:
         await runs.shutdown()
+
+
+async def test_fill_console_request_form_validation_and_patch():
+    ok = await fill_console_request_form(
+        {
+            "method": "post",
+            "url": "http://127.0.0.1:8002/ask",
+            "headers": {"Content-Type": "application/json", "X-Trace": "crm-1"},
+            "body": {"question": "CRM 系统支持哪些功能？", "top_k": 3},
+        }
+    )
+    assert ok["ok"] is True
+    assert ok["applied_to_form"] is True
+    assert ok["scope"] == "console"
+    patch = ok["form_patch"]
+    assert patch["method"] == "POST"
+    assert patch["url"] == "http://127.0.0.1:8002/ask"
+    assert patch["headers"]["X-Trace"] == "crm-1"
+    assert patch["body_mode"] == "json"
+    assert '"question": "CRM 系统支持哪些功能？"' in patch["body"]
+
+    with pytest.raises(ValueError, match="url is required"):
+        await fill_console_request_form({"method": "GET", "url": ""})

@@ -5,11 +5,14 @@ from logging.config import fileConfig
 from alembic import context
 from sqlalchemy import engine_from_config, pool
 
+from api_agent.acceptance import models as _acceptance_models  # noqa: F401
 from api_agent.assistant import models as _assistant_models  # noqa: F401
 from api_agent.console import models as _console_models  # noqa: F401
 from api_agent.execution import models as _execution_models  # noqa: F401
 from api_agent.infrastructure.orm import Base
 from api_agent.llm import models as _llm_models  # noqa: F401
+from api_agent.memory import models as _memory_models  # noqa: F401
+from api_agent.projects import catalog_models as _catalog_models  # noqa: F401
 from api_agent.projects import models as _project_models  # noqa: F401
 from api_agent.streams import models as _stream_models  # noqa: F401
 

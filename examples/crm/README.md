@@ -21,7 +21,7 @@ uv run --project backend --locked api-agent --allow-origin http://127.0.0.1:8080
 uv run --project backend --locked api-agent --allow-origin http://127.0.0.1:8080 run examples/crm/smoke.json
 ```
 
-`--allow-origin` 是本机操作者给予本次进程的授权；MCP payload 内的 origin 不能替代此授权。也可用根目录 `.env` 的 `TARGET_ALLOWED_ORIGINS` 配置。仅支持数字回环地址，`localhost` 不会自动解析放行。
+`--allow-origin` 是本机操作者给予本次进程的授权；MCP payload 内的 origin 不能替代此授权。也可用根目录 `.env` 的 `TARGET_ALLOWED_ORIGINS` 配置（留空 `[]` 表示允许任意合法目标地址，配置显式白名单时仅放行所列 origin，建议使用 `127.0.0.1` 等明确地址）。
 
 Docker 实测入口：`uv run --project backend --locked --offline api-agent --allow-origin http://127.0.0.1:8088 --engine native run examples/crm/docker-smoke.json`。将 `--engine` 改为 `postman` 可用同一计划复核；两种引擎于 2026-11-03 经正式 CLI→MCP 路径分别通过上述 9 请求 / 32 断言。鉴权计划需安全设置环境 token，结果只汇总判定，未输出客户明细。
 
@@ -34,6 +34,7 @@ CLI 退出码：0=通过/校验有效，1=断言失败，2=执行、配置、连
 无需修改原 CRM。`辅助脚本/prepare-crm.ps1` 从原 POM 生成临时构建描述，源码和资源仍从原目录读取，依赖和产物放 API-Agent 的 `.cache/`。构建包含目标原有配置，仅用于本机私有测试，不可上传。
 
 ```powershell
+$env:CRM_SOURCE_ROOT = '<CRM_PROJECT_DIRECTORY>'
 & './辅助脚本/prepare-crm.ps1'
 & '<MAVEN_HOME>/bin/mvn.cmd' -s .cache/crm-smoke/settings.xml -gs .cache/crm-smoke/settings.xml '-Dmaven.repo.local=.cache/maven' -f .cache/crm-smoke/pom.xml -DskipTests package -q
 java -jar .cache/crm-smoke/target/crm-backend-1.0.0.jar --server.address=127.0.0.1 --server.port=8080 --logging.level.root=ERROR

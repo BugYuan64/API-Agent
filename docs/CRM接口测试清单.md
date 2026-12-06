@@ -525,7 +525,7 @@ Spring WebSocket 原生文本长连接（`WebSocketConfig` + `ChatHandshakeInter
 直接查库（端口 3307）：
 
 ```bash
-docker exec crm-mysql mysql -uroot -p123456 -e "USE elcrms; SELECT id,name,status FROM customers LIMIT 5;"
+docker exec crm-mysql mysql -uroot -p<MYSQL_ROOT_PASSWORD> -e "USE elcrms; SELECT id,name,status FROM customers LIMIT 5;"
 ```
 
 > `init.sql` 仅在数据卷首次初始化时执行（`docker-entrypoint-initdb.d`）。

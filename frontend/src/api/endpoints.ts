@@ -328,12 +328,12 @@ export const getLLMModels = (
   signal?: AbortSignal,
 ) => request<LLMModelListResult>('/api/settings/llm/models', { method: 'POST', body, timeoutMs: 20_000, signal })
 
-/* ---------- AI 助手小Y 向量知识库 ---------- */
-/** 查询小Y 向量知识库语料准备状态、Embedding 配置与当前检索模式。 */
+/* ---------- 智能助手 Agent 向量知识库 ---------- */
+/** 查询 Agent 向量知识库语料准备状态、Embedding 配置与当前检索模式。 */
 export const getKnowledgeStatus = (signal?: AbortSignal) =>
   request<KnowledgeStatus>('/api/knowledge/status', { signal })
 
-/** 保存小Y 向量模型（Embedding）配置，返回脱敏后的最新状态。 */
+/** 保存 Agent 向量模型（Embedding）配置，返回脱敏后的最新状态。 */
 export const updateKnowledgeConfig = (body: EmbeddingConfigUpdate) =>
   request<KnowledgeStatus>('/api/knowledge/config', { method: 'PUT', body })
 
@@ -341,7 +341,7 @@ export const updateKnowledgeConfig = (body: EmbeddingConfigUpdate) =>
 export const buildKnowledgeIndex = (signal?: AbortSignal) =>
   request<KnowledgeBuildResult>('/api/knowledge/build', { method: 'POST', timeoutMs: 120_000, signal })
 
-/** 调试检索小Y 项目知识库，返回命中片段与当前检索模式。 */
+/** 调试检索 Agent 项目知识库，返回命中片段与当前检索模式。 */
 export const searchKnowledge = (query: string, top_k?: number) =>
   request<KnowledgeSearchResult>('/api/knowledge/search', { method: 'POST', body: { query, top_k } })
 
@@ -482,7 +482,7 @@ export const deleteModelTestRun = (runId: string) =>
 export const clearModelTestRuns = () =>
   request<null>('/api/model-testing/runs', { method: 'DELETE' })
 
-/* ---------- AI 助手小Y 后台运行与持久化对话线程 ---------- */
+/* ---------- 智能助手 Agent 后台运行与持久化对话线程 ---------- */
 
 /** 启动后台 AI 助手运行（202），支持普通问答及多轮 AI 自动化测试编排。 */
 export const startAssistantRun = (body: AssistantRunStartRequest) =>

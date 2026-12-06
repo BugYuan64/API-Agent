@@ -14,8 +14,12 @@ import {
   Wand2,
 } from 'lucide-vue-next'
 import AssistantAvatar from './AssistantAvatar.vue'
-import { transitionTheme, writeTheme } from '@/lib/appearance'
-import { useMotionSettings } from '@/lib/motionSettings'
+import { DEFAULT_THEME, transitionTheme, writeTheme } from '@/lib/appearance'
+import {
+  MAX_GREEN_TEXT_RADIUS,
+  MIN_GREEN_TEXT_RADIUS,
+  useMotionSettings,
+} from '@/lib/motionSettings'
 import {
   DEFAULT_PALETTES,
   getPalette,
@@ -32,9 +36,18 @@ import {
 } from '@/lib/palettePresets'
 import { vMagnetic, vSpotlight } from '@/directives/pointerEffects'
 
-const theme = ref<PaletteTheme>('dark')
-const activeDocumentTheme = ref<PaletteTheme>('dark')
-const palette = ref<Record<string, string>>(getPalette('dark'))
+/** 读取根节点当前已应用主题；未显式设置时回退到项目默认主题（DEFAULT_THEME）。 */
+function readDocumentTheme(): PaletteTheme {
+  if (typeof document === 'undefined') return DEFAULT_THEME
+  const raw = document.documentElement.dataset.theme
+  if (raw === 'dark' || raw === 'light') return raw
+  return DEFAULT_THEME
+}
+
+const initialTheme = readDocumentTheme()
+const theme = ref<PaletteTheme>(initialTheme)
+const activeDocumentTheme = ref<PaletteTheme>(initialTheme)
+const palette = ref<Record<string, string>>(getPalette(initialTheme))
 const saved = ref(false)
 const showCustomTokens = ref(true)
 const playgroundInput = ref('GET https://api.example.com/v1/health')
@@ -90,7 +103,7 @@ let themeObserver: MutationObserver | null = null
 
 /** 同步根节点激活主题并加载该主题的当前配色。 */
 function syncTheme(): void {
-  const active: PaletteTheme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'
+  const active = readDocumentTheme()
   activeDocumentTheme.value = active
   theme.value = active
   palette.value = getPalette(active)
@@ -151,18 +164,32 @@ function resetCurrentTheme(): void {
   saved.value = false
 }
 
-function toggleMotion(key: 'customCursor' | 'pointerEffects' | 'clickRipple', event: Event): void {
+function toggleMotion(
+  key: 'customCursor' | 'pointerEffects' | 'clickRipple' | 'greenTextLens',
+  event: Event,
+): void {
   updateMotion({ [key]: (event.target as HTMLInputElement).checked })
+}
+
+function updateGreenTextRadius(event: Event): void {
+  const next = Number((event.target as HTMLInputElement).value)
+  if (Number.isFinite(next)) {
+    updateMotion({ greenTextRadius: next })
+  }
 }
 
 onMounted(() => {
   syncTheme()
   if (typeof MutationObserver !== 'undefined') {
     themeObserver = new MutationObserver(() => {
-      const active: PaletteTheme = document.documentElement.dataset.theme === 'light' ? 'light' : 'dark'
+      const prevActive = activeDocumentTheme.value
+      const active = readDocumentTheme()
       activeDocumentTheme.value = active
-      theme.value = active
-      palette.value = getPalette(active)
+      // 仅当用户此前正在编辑激活主题（而非单独编辑另一套主题）时跟随切换标签页。
+      if (theme.value === prevActive) {
+        theme.value = active
+        palette.value = getPalette(active)
+      }
     })
     themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] })
   }
@@ -294,7 +321,7 @@ onBeforeUnmount(() => {
         <div class="pv-body">
           <div class="pv-copy">
             <div class="pv-title">接口工作台实时预览</div>
-            <div class="pv-sub">对比度、层级阴影与语义状态同步展示</div>
+            <div class="pv-sub">对比度、墨线边框与语义状态同步展示</div>
             <div class="pv-chips">
               <span class="pv-chip pv-chip-ok">200 OK</span>
               <span class="pv-chip pv-chip-warn">WARN</span>
@@ -304,7 +331,7 @@ onBeforeUnmount(() => {
           </div>
           <div class="pv-avatar">
             <AssistantAvatar :size="30" />
-            <span>点击切换小Y表情</span>
+            <span>点击切换 Agent 表情</span>
           </div>
         </div>
       </div>
@@ -384,6 +411,41 @@ onBeforeUnmount(() => {
             <span class="mini-switch-track" />
           </span>
         </label>
+
+        <div class="motion-option motion-option-stack">
+          <label class="motion-option-head">
+            <div class="motion-option-text">
+              <span class="motion-option-name">指针范围文字变绿</span>
+              <span class="motion-option-desc">以鼠标为中心，半径内文字逐字变绿（仅文字变色，无绿色光圈）</span>
+            </div>
+            <span class="mini-switch">
+              <input
+                type="checkbox"
+                role="switch"
+                class="mini-switch-input"
+                aria-label="启用指针范围文字变绿"
+                :checked="motion.greenTextLens"
+                @change="toggleMotion('greenTextLens', $event)"
+              />
+              <span class="mini-switch-track" />
+            </span>
+          </label>
+          <div class="lens-radius-row" :class="{ 'is-disabled': !motion.greenTextLens }">
+            <span class="lens-radius-label">生效半径</span>
+            <input
+              type="range"
+              class="lens-radius-slider"
+              aria-label="指针文字变绿半径"
+              :min="MIN_GREEN_TEXT_RADIUS"
+              :max="MAX_GREEN_TEXT_RADIUS"
+              step="2"
+              :disabled="!motion.greenTextLens"
+              :value="motion.greenTextRadius"
+              @input="updateGreenTextRadius"
+            />
+            <span class="lens-radius-value mono">{{ motion.greenTextRadius }}px</span>
+          </div>
+        </div>
       </div>
 
       <!-- 动效现场体验区 -->
@@ -520,7 +582,7 @@ onBeforeUnmount(() => {
   height: 28px;
   padding: 0 12px;
   border: 1px solid transparent;
-  border-radius: calc(var(--radius-md) - 2px);
+  border-radius: var(--radius-sm);
   background: transparent;
   color: var(--text-secondary);
   font-size: 12px;
@@ -537,10 +599,10 @@ onBeforeUnmount(() => {
 
 .segment-btn.is-active {
   background: var(--bg-surface);
-  border-color: var(--border-default);
+  border-color: var(--ink-stroke);
   color: var(--text-primary);
   font-weight: 600;
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 .active-theme-pill {
@@ -598,27 +660,29 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 9px;
   padding: 10px 11px;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  border-style: solid;
+  border-width: var(--ink-border-thin);
+  border-color: var(--ink-stroke);
+  border-radius: var(--radius-ink-md);
   background: var(--bg-surface);
   text-align: left;
   overflow: hidden;
   transition: border-color var(--motion-fast) var(--ease-out),
     transform var(--motion-fast) var(--ease-out),
-    box-shadow var(--motion-normal) var(--ease-out),
     background var(--motion-fast) var(--ease-out);
 }
 
 .preset-card:hover {
-  border-color: var(--accent-border);
+  border-color: var(--ink-blue);
   transform: translateY(-2px);
-  box-shadow: var(--shadow-md);
+  box-shadow: none;
 }
 
 .preset-card.is-selected {
-  border-color: var(--accent);
+  border-color: var(--ink-blue);
+  border-width: var(--ink-border-width);
   background: color-mix(in srgb, var(--accent-soft) 55%, var(--bg-surface));
-  box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 55%, transparent), var(--shadow-sm);
+  box-shadow: none;
 }
 
 .preset-swatches {
@@ -674,11 +738,13 @@ onBeforeUnmount(() => {
 .preview-shell {
   display: grid;
   grid-template-columns: 38px minmax(0, 1fr);
-  border: 1px solid var(--pv-border);
-  border-radius: var(--radius-lg);
+  border-style: solid;
+  border-width: var(--ink-border-thin);
+  border-color: var(--pv-border);
+  border-radius: var(--radius-ink-lg);
   background: var(--pv-app);
   overflow: hidden;
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
 }
 
 .pv-sidebar {
@@ -694,8 +760,9 @@ onBeforeUnmount(() => {
 .pv-logo {
   width: 18px;
   height: 18px;
-  border-radius: 6px;
-  background: linear-gradient(135deg, var(--pv-accent), var(--pv-action));
+  border-radius: 5px;
+  border: 1.4px solid var(--pv-text);
+  background: var(--pv-action);
   margin-bottom: 4px;
 }
 
@@ -885,7 +952,7 @@ onBeforeUnmount(() => {
 
 .motion-toggles {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
 }
 
@@ -900,6 +967,58 @@ onBeforeUnmount(() => {
   background: var(--bg-surface);
   cursor: pointer;
   transition: border-color var(--motion-fast) var(--ease-out), background var(--motion-fast) var(--ease-out);
+}
+
+.motion-option-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+  cursor: default;
+}
+
+.motion-option-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.lens-radius-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px dashed var(--border-subtle);
+}
+
+.lens-radius-row.is-disabled {
+  opacity: 0.48;
+}
+
+.lens-radius-label {
+  font-size: 11px;
+  color: var(--text-tertiary);
+  white-space: nowrap;
+}
+
+.lens-radius-slider {
+  flex: 1;
+  min-width: 0;
+  height: 4px;
+  accent-color: var(--success);
+  cursor: pointer;
+}
+
+.lens-radius-slider:disabled {
+  cursor: not-allowed;
+}
+
+.lens-radius-value {
+  min-width: 40px;
+  text-align: right;
+  font-size: 11px;
+  color: var(--text-secondary);
 }
 
 .motion-option:hover {
@@ -945,26 +1064,29 @@ onBeforeUnmount(() => {
   display: inline-block;
   width: 32px;
   height: 18px;
+  border: 1.2px solid var(--ink-stroke);
   border-radius: 99px;
-  background: var(--border-default);
-  transition: background var(--motion-fast) var(--ease-out);
+  background: var(--bg-subtle);
+  transition: background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out);
 }
 
 .mini-switch-track::after {
   content: '';
   position: absolute;
-  top: 2px;
-  left: 2px;
+  top: 1px;
+  left: 1px;
   width: 14px;
   height: 14px;
   border-radius: 50%;
+  border: 1px solid var(--ink-stroke);
   background: var(--switch-thumb);
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--palette-shadow-color) 28%, transparent);
+  box-shadow: none;
   transition: transform var(--motion-fast) var(--ease-out);
 }
 
 .mini-switch-input:checked + .mini-switch-track {
   background: var(--action-fill);
+  border-color: var(--ink-stroke);
 }
 
 .mini-switch-input:checked + .mini-switch-track::after {

@@ -692,7 +692,7 @@ export interface LLMModelListResult {
   message: string | null
 }
 
-/* ---------- AI 助手小Y 向量知识库 ---------- */
+/* ---------- 智能助手 Agent 向量知识库 ---------- */
 
 export type KnowledgeIndexStatus = 'unconfigured' | 'unbuilt' | 'stale' | 'ready'
 export type KnowledgeRetrievalMode = 'vector' | 'lexical_fallback'
@@ -1076,7 +1076,7 @@ export type ModelTestLiveFrame =
   | { type: 'heartbeat' }
   | { type: 'error'; code?: string; message?: string }
 
-/* ---------- AI 助手小Y 后台运行与持久化对话线程 ---------- */
+/* ---------- 智能助手 Agent 后台运行与持久化对话线程 ---------- */
 
 export type CaseLinkTone = 'success' | 'danger' | 'warning' | 'info' | 'neutral'
 
@@ -1091,6 +1091,35 @@ export interface CaseLinkBlock {
   status: string
   tone: CaseLinkTone
 }
+
+/** AI 回复中引用项目历史验收发现时附带的可点击原运行证据溯源块。 */
+export interface MemoryRefBlock {
+  type: 'memory_ref'
+  memory_id: string
+  prompt_tag?: string
+  kind?: 'finding' | 'preference'
+  label: string
+  project_id?: string
+  run_id: string
+  run_name?: string
+  evidence_id?: string | null
+  target_url_id?: string | null
+  target_label?: string
+  target_url?: string
+  endpoint_key?: string
+  case_id?: string | null
+  case_name?: string
+  round_index?: number | null
+  environment_name?: string
+  catalog_version?: number | null
+  observed_at?: string | null
+  scope_match?: string
+  scope_note?: string
+  is_historical_observation?: boolean
+  cited?: boolean
+}
+
+export type AssistantMessageBlock = CaseLinkBlock | MemoryRefBlock
 
 /** 启动后台 AI 助手运行的请求契约。 */
 export interface AssistantRunStartRequest {
@@ -1121,6 +1150,7 @@ export interface AssistantActiveRun {
   status: string
   phase?: string | null
   started_at?: string | null
+  pending_user_message?: string | null
 }
 
 /** 当前活跃 AI 助手运行列表响应。 */
@@ -1128,12 +1158,12 @@ export interface AssistantActiveRunsResponse {
   items: AssistantActiveRun[]
 }
 
-/** 服务端持久化的单条 AI 助手消息（可携带结构化子用例链接块）。 */
+/** 服务端持久化的单条 AI 助手消息（可携带结构化子用例链接块与历史发现溯源块）。 */
 export interface AssistantThreadMessage {
   id: string
   role: 'user' | 'assistant'
   content: string
-  blocks?: CaseLinkBlock[]
+  blocks?: AssistantMessageBlock[]
   run_id?: string | null
   created_at?: string | null
 }
@@ -1145,6 +1175,9 @@ export interface AssistantThread {
   history_id: string
   title: string | null
   active_run_id: string | null
+  pending_user_message?: string | null
+  summary_text?: string
+  compressed_rounds?: number
   messages: AssistantThreadMessage[]
 }
 
@@ -1160,17 +1193,51 @@ export interface AssistantRunBoundPayload {
 }
 
 /** 后台 AI 助手可重连 NDJSON 实时帧。 */
+export interface WorkbenchEndpointProgressPayload {
+  phase: 'generating' | 'testing'
+  endpoint_key: string
+  target_url_id?: string
+  status: 'queued' | 'generating' | 'ready' | 'testing' | 'done'
+  generated_count?: number
+  target_count?: number
+  done_cases?: number
+  total_cases?: number
+  passed_cases?: number
+  cases?: Array<{
+    case_id: string
+    case_name: string
+    category: string
+  }>
+}
+
 export type AssistantLiveFrame =
+  | { type: 'user_message'; text: string }
   | {
       type: 'status'
       phase: 'thinking' | 'reading_data' | 'testing' | 'cooling_down'
       message?: string
       tool?: string
     }
+  | ({ type: 'endpoint_progress' } & WorkbenchEndpointProgressPayload)
+  | ({ type: 'workbench_case_result' } & Record<string, unknown>)
   | ({ type: 'run_bound' } & AssistantRunBoundPayload)
   | { type: 'case_link'; block: CaseLinkBlock }
+  | { type: 'memory_ref'; block: MemoryRefBlock }
+  | { type: 'form_patch'; scope: PageScope; patch: Record<string, unknown> }
+  | {
+      type: 'context_compressed'
+      archived_rounds: number
+      kept_rounds: number
+      total_compressed_rounds: number
+    }
   | { type: 'text'; text: string }
-  | { type: 'done'; text: string; history_id: string | null; blocks?: CaseLinkBlock[] }
+  | {
+      type: 'done'
+      text: string
+      history_id: string | null
+      blocks?: AssistantMessageBlock[]
+      compressed?: boolean
+    }
   | { type: 'error'; code: string; message?: string }
   | { type: 'heartbeat' }
 

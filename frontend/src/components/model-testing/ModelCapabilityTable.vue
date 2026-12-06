@@ -1,8 +1,10 @@
 <script setup lang="ts">
 /** 大模型能力矩阵表格面板：承载类型页签、搜索、多维筛选、实时探测进度条与吸顶操作列模型表。 */
 
-import { Cpu, Filter, RotateCcw, Search, Square, Wrench } from 'lucide-vue-next'
+import { computed, ref } from 'vue'
+import { Cpu, Filter, MessageSquareText, RotateCcw, Search, Square, Wrench } from 'lucide-vue-next'
 import EmptyState from '@/components/EmptyState.vue'
+import LazyStatusSvg from '@/components/LazyStatusSvg.vue'
 import type { ModelCategory, ModelProfile, ProbeCheckName } from '@/api/types'
 import {
   AVAILABILITY_OPTIONS,
@@ -28,7 +30,7 @@ import type {
   ToolFilter,
 } from '@/stores/modelTestingWorkbench'
 
-defineProps<{
+const props = defineProps<{
   modelsCount: number
   filteredModels: ModelProfile[]
   categoryTabs: ModelCategoryTab[]
@@ -76,8 +78,16 @@ const emit = defineEmits<{
   'toggle-selection': [id: string]
   'toggle-select-all': []
   'probe-model': [id: string]
+  'explain-model': [model: ModelProfile]
   'stop-probing': []
 }>()
+
+const filtersCollapsedByUser = ref(false)
+const showFilterRow = computed(
+  () =>
+    props.hasActiveFilters ||
+    (props.modelsCount > 0 && !filtersCollapsedByUser.value),
+)
 </script>
 
 <template>
@@ -108,19 +118,31 @@ const emit = defineEmits<{
           />
         </div>
         <button
+          v-if="modelsCount > 0"
+          type="button"
+          class="btn btn-ghost btn-sm filter-toggle-btn"
+          :class="{ 'is-active': showFilterRow }"
+          :aria-expanded="showFilterRow"
+          data-testid="btn-toggle-model-filters"
+          @click="filtersCollapsedByUser = !filtersCollapsedByUser"
+        >
+          <Filter :size="12" aria-hidden="true" />
+          <span>筛选</span>
+        </button>
+        <button
           v-if="filteredModels.length"
           type="button"
           class="btn btn-sm"
           :disabled="isReadOnlyReplay"
           @click="emit('toggle-select-all')"
         >
-          {{ allFilteredSelected ? '取消全选' : `全选当前（${filteredModels.length}）` }}
+          {{ allFilteredSelected ? '取消全选' : `全选（${filteredModels.length}）` }}
         </button>
       </div>
     </div>
 
-    <!-- 多维筛选条 -->
-    <div class="filter-row" role="group" aria-label="模型多维筛选条件">
+    <!-- 轻量化多维筛选条（空状态自动隐藏，有模型时清爽单行呈现且可一键折叠） -->
+    <div v-show="showFilterRow" class="filter-row" role="group" aria-label="模型多维筛选条件">
       <span class="filter-label">
         <Filter :size="12" aria-hidden="true" />
         筛选
@@ -182,10 +204,7 @@ const emit = defineEmits<{
     <!-- 实时探测进度条（含多轮轮次与冷却状态） -->
     <div v-if="probing" class="probe-queue-bar" role="status" aria-live="polite">
       <div class="probe-queue-main">
-        <svg class="probe-spinner" viewBox="0 0 20 20" fill="none" aria-hidden="true">
-          <circle class="probe-spinner-track" cx="10" cy="10" r="7.2" />
-          <circle class="probe-spinner-arc" cx="10" cy="10" r="7.2" />
-        </svg>
+        <LazyStatusSvg variant="testing" :size="16" />
         <span v-if="liveStage === 'cooling_down'" class="probe-queue-text">
           轮间冷却中（第 <strong class="mono">{{ currentRound }} / {{ totalRounds }}</strong> 轮，剩余
           <strong class="mono">{{ cooldownRemainingMs ?? cooldownMs }}ms</strong>）
@@ -426,26 +445,38 @@ const emit = defineEmits<{
               </div>
             </td>
             <td class="col-actions" @click.stop>
-              <button
-                type="button"
-                class="btn btn-sm row-probe-btn"
-                :class="{ 'btn-loading': isModelWaiting(item.id) }"
-                :disabled="isReadOnlyReplay || isModelWaiting(item.id) || !enabledChecksCount || (hasPersistentRunApi && liveRunning)"
-                @click="emit('probe-model', item.id)"
-              >
-                <svg
-                  v-if="isModelWaiting(item.id)"
-                  class="probe-spinner probe-spinner-sm"
-                  :class="{ 'probe-spinner-queued': probingStateOf(item.id) === 'queued' }"
-                  viewBox="0 0 20 20"
-                  fill="none"
-                  aria-hidden="true"
+              <div class="row-actions-group">
+                <button
+                  type="button"
+                  class="btn btn-sm row-probe-btn"
+                  :class="{ 'btn-loading': isModelWaiting(item.id) }"
+                  :disabled="isReadOnlyReplay || isModelWaiting(item.id) || !enabledChecksCount || (hasPersistentRunApi && liveRunning)"
+                  @click="emit('probe-model', item.id)"
                 >
-                  <circle class="probe-spinner-track" cx="10" cy="10" r="7.2" />
-                  <circle class="probe-spinner-arc" cx="10" cy="10" r="7.2" />
-                </svg>
-                <span>{{ isModelWaiting(item.id) ? waitLabelFor(item.id) : '探测' }}</span>
-              </button>
+                  <svg
+                    v-if="isModelWaiting(item.id)"
+                    class="probe-spinner probe-spinner-sm"
+                    :class="{ 'probe-spinner-queued': probingStateOf(item.id) === 'queued' }"
+                    viewBox="0 0 20 20"
+                    fill="none"
+                    aria-hidden="true"
+                  >
+                    <circle class="probe-spinner-track" cx="10" cy="10" r="7.2" />
+                    <circle class="probe-spinner-arc" cx="10" cy="10" r="7.2" />
+                  </svg>
+                  <span>{{ isModelWaiting(item.id) ? waitLabelFor(item.id) : '探测' }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-ghost btn-sm row-explain-btn"
+                  data-testid="btn-model-row-explain"
+                  title="让 Agent 解释该模型的探测结果与适用场景"
+                  @click="emit('explain-model', item)"
+                >
+                  <MessageSquareText :size="12" aria-hidden="true" />
+                  <span>Agent</span>
+                </button>
+              </div>
             </td>
           </tr>
         </tbody>
@@ -467,12 +498,24 @@ const emit = defineEmits<{
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 10px 14px;
+  gap: 8px;
+  padding: 8px 12px;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--panel-header-gradient);
+  background: var(--bg-surface);
   flex-wrap: wrap;
   flex: none;
+}
+
+.filter-toggle-btn {
+  height: 26px;
+  padding: 0 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.filter-toggle-btn.is-active {
+  color: var(--accent);
+  background: var(--accent-soft);
 }
 
 .category-tabs {
@@ -539,10 +582,10 @@ const emit = defineEmits<{
   display: flex;
   flex-direction: row;
   align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
+  gap: 6px;
+  padding: 7px 12px;
   border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
+  background: var(--bg-canvas);
   flex-wrap: wrap;
   flex: none;
 }
@@ -663,10 +706,28 @@ const emit = defineEmits<{
   position: sticky;
   right: 0;
   z-index: 1;
-  width: 72px;
+  width: 118px;
   text-align: right;
   background: var(--bg-surface);
   border-left: 1px solid var(--border-subtle);
+}
+
+.row-actions-group {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.row-explain-btn {
+  padding: 0 6px;
+  height: 26px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.row-explain-btn:hover {
+  color: var(--accent);
 }
 
 .model-table th.col-actions {
@@ -693,10 +754,12 @@ const emit = defineEmits<{
 }
 
 .model-id {
-  max-width: 190px;
+  min-width: 148px;
+  max-width: 240px;
   font-weight: 600;
   color: var(--text-primary);
-  word-break: break-all;
+  word-break: break-word;
+  overflow-wrap: anywhere;
 }
 
 .model-owner {

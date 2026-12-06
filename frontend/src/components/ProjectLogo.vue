@@ -40,23 +40,19 @@ withDefaults(
 
 <style scoped>
 .signal-logo {
-  --signal-accent: var(--logo-color, var(--brand-highlight, #7c6cf6));
+  --signal-accent: var(--logo-color, var(--ink-blue, #1e90ff));
   position: relative;
   display: inline-grid;
   flex: none;
   place-items: center;
-  border-radius: 10px;
+  border-style: solid;
+  border-width: var(--ink-border-thin, 1.5px);
+  border-color: var(--ink-stroke, var(--text-primary));
+  border-radius: var(--radius-ink-md, 10px 8px 11px 9px / 9px 11px 8px 10px);
   color: var(--signal-accent);
-  background:
-    radial-gradient(
-      circle at 50% 45%,
-      color-mix(in srgb, var(--signal-accent) 26%, transparent),
-      color-mix(in srgb, var(--signal-accent) 10%, var(--bg-surface)) 72%
-    );
-  box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--signal-accent) 42%, transparent),
-    0 2px 10px color-mix(in srgb, var(--signal-accent) 22%, transparent);
-  transition: transform 240ms cubic-bezier(0.22, 0.75, 0.2, 1), box-shadow 240ms ease;
+  background: var(--bg-surface);
+  box-shadow: none;
+  transition: transform 240ms cubic-bezier(0.22, 0.75, 0.2, 1), border-color 180ms ease;
 }
 
 .signal-svg {

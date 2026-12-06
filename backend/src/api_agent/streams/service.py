@@ -88,9 +88,10 @@ class StreamManager:
         schemes = frozenset({"http", "https", "ws", "wss"})
         parsed, origin = validate_target(payload.url, origins, schemes)
         url = _canonical_stream_url(parsed)
+        safe_url = Context().text(url)
         effective_source = "ai" if parent_session_id and source == "manual" else source
         stream = ActiveStream(
-            id=new_id(), kind=payload.kind, url=url, max_events=payload.max_events
+            id=new_id(), kind=payload.kind, url=safe_url, max_events=payload.max_events
         )
         self.active[stream.id] = stream
         self._session_meta[stream.id] = {
@@ -125,6 +126,7 @@ class StreamManager:
                         stream,
                         payload,
                         origin,
+                        raw_url=url,
                         source=effective_source,
                         title=title,
                         badge=badge,
@@ -135,6 +137,8 @@ class StreamManager:
                         cooldown_ms=cooldown_ms,
                         total_rounds=total_rounds,
                     )
+                elif url != safe_url:
+                    await self._persist_new(stream, payload, origin, raw_url=url)
                 else:
                     await self._persist_new(stream, payload, origin)
             stream.task = asyncio.create_task(
@@ -516,6 +520,7 @@ class StreamManager:
             stream.finish("closed", "limits_exceeded")
             await connection.close()
             return
+        await self._flush(stream)
         if payload.send:
             stream.send_task = asyncio.create_task(
                 self._send_scheduled(stream, payload),
@@ -695,6 +700,7 @@ class StreamManager:
         payload: StreamStart,
         origin: str,
         *,
+        raw_url: str | None = None,
         source: str = "manual",
         title: str | None = None,
         badge: str | None = None,
@@ -710,6 +716,7 @@ class StreamManager:
             stream,
             payload,
             origin,
+            raw_url=raw_url,
             source=source,
             title=title,
             badge=badge,

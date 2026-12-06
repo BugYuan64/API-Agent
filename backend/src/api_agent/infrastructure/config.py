@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     llm_timeout_seconds: float = Field(default=60.0, ge=0.05, le=600.0)
     target_allowed_origins: list[str] = Field(default_factory=list)
     target_auth_env_vars: list[str] = Field(default_factory=list)
+    acceptance_allowed_sqlite_dirs: list[Path] = Field(default_factory=list)
     trust_system_proxy: bool = False
     postman_cli_path: Path | None = None
     omit_response_payload: bool = False
@@ -186,6 +187,10 @@ class Settings(BaseSettings):
             self.postman_cli_path = self.resolve_path(self.postman_cli_path)
         if self.frontend_dist:
             self.frontend_dist = self.resolve_path(self.frontend_dist)
+        if self.acceptance_allowed_sqlite_dirs:
+            self.acceptance_allowed_sqlite_dirs = [
+                self.resolve_path(item) for item in self.acceptance_allowed_sqlite_dirs
+            ]
         return self
 
     @property

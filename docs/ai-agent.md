@@ -1,40 +1,41 @@
 # AI 编排与智能测试使用说明
 
-2026-11-27：全站四个测试工作台（`/request` 接口测试、`/long-connection` 长连接测试、`/testcases` 智能群测、`/model-testing` 大模型测试）均已接入页面级隔离的 **小Y 工具调用 AI 助手**（`/api/assistant/*`）与后台持久化多轮测试运行器，支持冷却间隔（`cooldown_ms`，默认 `500 ms`）、单条带 `AI 测试` 标注的历史聚合、可点击 `CaseLinkBlock` 子用例只读回放、切页后台保活与自动重连、原子对话分叉以及向量知识库检索（`/api/knowledge/*`）。既有 `/api/agent/runs` 多轮补测闭环与 `/testcases` 文档任务继续独立可用。大模型服务默认开启（`LLM_MODE=openai`、`enabled=true`），支持按用途分别配置「小Y 对话模型」与可选「接口文档与 test 生成模型」。
+2026-12-06：全站测试工作台已演进为「**项目中心首页（`/` → `/projects`）+ 多 URL 项目工作台（`/workbench`、`/projects/:projectId`）+ 单点接口测试（`/request`）+ 实时测试（`/long-connection`）+ 大模型测试（`/model-testing`）+ 执行结果汇总（`/history`）**」。所有测试页均接入页面级隔离的 **Agent 智能助手**（`/api/assistant/*`，支持 `console` / `websocket` / `tasks` / `model_testing` / `workbench` 5 个规范作用域，输入框默认固定在底部）、**全局唯一用户偏好记忆**（`/api/memories*`，全测试页共享，用户在对话中表达「我想要你…」「我喜欢…」时由 Agent 自动调用 `save_user_memory` 记录并可在「系统设置 → 模型与知识」查看修改）与后台持久化运行器；全站 5 页统一支持刷新页面不丢待回用户消息、**5 轮对话自动截断**（发送新消息后达到 5 轮即清空旧缓存并仅保留前一轮对话，右下角提示「已压缩当前对话记录」）、发送消息与刷新页面自动滚到底部、每条 AI 回复底部迷你复制按钮、三点上下跳动加载动效、跨页统一的精炼不重复总结与实时快照同步、冷却间隔（`cooldown_ms`，默认 `500 ms`）、单条带 `AI 测试` 标注的历史聚合、可点击 `CaseLinkBlock` 子用例只读回放、切页后台保活与自动重连、原子对话分叉以及向量知识库检索（`/api/knowledge/*`）。项目工作台采用 **主 Agent + 子 Agent 协同测试闭环**：由单个可编辑快捷按钮「测试选中接口」填入输入框，支持主 Agent 通过 `update_workbench_selection` 同步更新前端勾选 UI、两标签页「测试账号 + 基础环境」配置与本机同源「单独测试」自动鉴权（`POST /api/projects/{id}/solo-test-auth`）、逐接口实时流式用例生成与执行推送（`endpoint_progress` / `workbench_case_result`），以及点击「清空」或重新开始测试时同步清空对应接口用例与底部统计图表。既有 `/api/agent/runs` 多轮补测闭环继续兼容保留。大模型服务默认开启（`LLM_MODE=openai`、`enabled=true`），支持按用途分别配置「Agent 对话模型」与可选「接口文档与 test 生成模型」。
 
-## 五条路径怎么选
+## 五条常用路径怎么选
 
 | 场景 | 用哪个页面 / 接口 | 说明 |
 | --- | --- | --- |
-| 测单条 HTTP / SSE 接口或让小Y 发起多轮单接口测试 | `/request` 接口测试 | 支持实时 NDJSON SSE 观察、后台运行不断连、小Y 工具调用（`console` 作用域）与多轮子用例只读回放 |
-| 调试 WebSocket 双向消息或让小Y 运行多轮 WS 套件 | `/long-connection` 长连接测试 | 仅 WebSocket：双向收发、关闭码、事件回放、小Y 工具调用（`websocket` 作用域）与持久化断言判定 |
-| 从 API 文档生成并执行批量测试任务 | `/testcases` 智能群测 | 支持本机目录生成 OpenAPI 文档、上传识别、有状态变量提取与依赖链（`extract`/`depends_on`/`always_run`）、执行 HTTP/SSE/WebSocket、AI 总结、小Y 工具调用（`tasks` 作用域）与 Markdown 导出 |
-| 探测外部大模型供应商接口能力与模态 | `/model-testing` 大模型测试 | 支持多协议探测（流式 TTFT、工具调用、结构化输出、输入/输出模态）、持久化历史（绝不落库明文 `api_key`）、小Y 工具调用（`model_testing` 作用域） |
+| 多服务 / 多 URL 项目级接口导入、用例与主/子 Agent 协同验收 | `/projects` → `/projects/:projectId`（`/workbench`） | 支持 OpenAPI / 本机源码扫描导入、项目级持久化的目标 URL/接口勾选与「允许写入」、单生效系统/项目 Skill、主/子 Agent 协同规划/鉴权协商/生成/执行/失败诊断重试闭环，以及接口行内单槽位慵懒 SVG 实时进度与「通过 X/Y」结果展示 |
+| 测单条 HTTP / SSE 接口或让 Agent 发起多轮单接口测试 | `/request` 接口测试 | 支持实时 NDJSON SSE 观察、后台运行不断连、Agent 工具调用（`console` 作用域）与多轮子用例只读回放 |
+| 调试 WebSocket 双向消息或让 Agent 运行多轮 WS 套件 | `/long-connection` 实时测试 | 仅 WebSocket：双向收发、关闭码、事件回放、Agent 工具调用（`websocket` 作用域）与持久化断言判定 |
+| 探测外部大模型供应商接口能力与模态 | `/model-testing` 大模型测试 | 支持多协议探测（流式 TTFT、工具调用、结构化输出、输入/输出模态）、持久化历史（绝不落库明文 `api_key`）、Agent 工具调用（`model_testing` 作用域） |
 | 使用原多轮 AI 补测闭环 | `/api/agent/runs` | 仍独立可用，适用于基于契约的生成 → 执行 → 诊断 → 单因素补测闭环 |
 
-## 页面级小Y 工具测试架构（`/api/assistant/*`）
+## 页面级 Agent 工具测试架构（`/api/assistant/*`）
 
-四个测试工作台底部的 `小Y` 助手统一接入 `AssistantRunManager` 与 `AssistantToolRegistry`，具备以下安全与交互约束：
+工作台与各测试页的 `Agent` 助手统一接入 `AssistantRunManager` 与 `AssistantToolRegistry`，具备以下安全与交互约束：
 
-1. **严格页面作用域隔离**：四个页面分别绑定 `scope = "console" | "websocket" | "tasks" | "model_testing"`，每个作用域只能调用自身对应的测试工具与只读知识库查询，禁止跨页调用其他工作台工具。
-2. **后台多跳运行与无损重连**：`POST /api/assistant/runs` 返回 `202` 与 `Location`，前端通过 `GET /api/assistant/runs/{run_id}/live` 订阅 NDJSON 帧；切换页面或刷新时客户端断流**绝不取消**后台测试，返回页面后通过 `GET /api/assistant/runs/active` 与各工作台 `/active` 接口自动重连，仅显式点击停止才调用 `POST /api/assistant/runs/{run_id}/cancel`。
-3. **冷却间隔与单条标注历史**：多轮 AI 测试统一遵守工作台设置的 `cooldown_ms`（默认 `500 ms`，范围 `0–60000 ms`），整场多轮测试仅生成**单条**带有 `AI 测试` 徽标与轮次标记的历史记录，并在内部持久化有序子用例。
-4. **可点击 `CaseLinkBlock` 只读回放与原子分叉**：小Y 回复中内嵌可点击的用例卡片（`CaseLinkBlock`），点击即载入该子用例的完整脱敏快照并锁定工作台表单为只读；点击「再次测试」解锁表单并递增草稿版本开启新会话；当用户在已有历史线程里发起新测试并触发 `run_bound` 时，服务端原子分叉出独立的新线程绑定到新历史 ID，旧历史对话不受污染。
-5. **零明文密钥与向量知识库**：大模型测试仅在请求内存中使用临时凭据（`ephemeral_api_key`），数据库与助手消息均自动脱敏、不落库明文 `api_key`；小Y 可通过 `/api/knowledge/*` 检索项目功能与使用指南知识库（已构建向量索引时走向量检索，未构建时自动词法回退）。
+1. **严格页面作用域隔离 + 全局记忆统一接入**：分别绑定 `scope = "console" | "websocket" | "tasks" | "model_testing" | "workbench"`，每个作用域仅能调用自身白名单内的测试工具、只读知识库查询及全站统一的 `save_user_memory` / `delete_user_memory` 全局记忆工具，禁止跨页调用其他工作台工具。
+2. **后台多跳运行、刷新不丢消息与无损重连**：`POST /api/assistant/runs` 返回 `202` 与 `Location`，并记录 `pending_user_message` 及首帧 `user_message`；前端通过 `GET /api/assistant/runs/{run_id}/live` 订阅 NDJSON 帧（含 `endpoint_progress`、`form_patch`、`context_compressed`）。切换页面或刷新时客户端断流**绝不取消**后台测试，返回后立即恢复正在处理的提问并自动续播，仅显式点击停止才调用 `POST /api/assistant/runs/{run_id}/cancel`。
+3. **5 轮对话自动截断（全站统一）**：按「用户发出 + AI 回复 = 1 轮」计数，发送新消息后上下文达到 **5 轮**（`COMPRESS_TRIGGER_ROUNDS = 5`）即立即清空旧对话缓存，仅保留发送前 **1 轮（2 条消息）**（`COMPRESS_KEEP_PRIOR_ROUNDS = 1`），并推送 `context_compressed` 帧在页面右下角弹出提示。
+4. **主/子 Agent 协同测试闭环（`workbench` 作用域）**：工作台提供 `inspect_workbench_test_plan`、`update_workbench_selection`（同步前端目标 URL / 接口勾选 UI）、`set_project_allow_writes`、`save_project_test_account`、`acquire_project_auth_token`、`run_workbench_collaborative_test` 与 `retry_failed_workbench_endpoints`。主 Agent 先全局分析鉴权与写接口依赖：需要 JWT 时通过前置鉴权子 Agent 登录或注册取 Token，运行期 JWT 仅存内存并通过受控 `AuthReference` 注入执行引擎（不落明文到数据库与日志）；更改项目级「允许写入」必须获得用户明确同意（防常见词误触发）；子 Agent 逐接口实时推送 `endpoint_progress` 与 `workbench_case_result` 帧；单轮失败后主 Agent 先分析根因（区分真实后端安全/异常泄露缺陷 vs 鉴权/断言问题）并指导子 Agent 避重重生成重试，失败子集签名未变时停止循环并输出精炼不重复总结（可附 1 个合法 Mermaid 图表）。
+5. **冷却间隔、单条标注历史、只读回放与原子分叉**：单接口/长连接多轮 AI 测试遵守设置页 `cooldown_ms`（默认 `500 ms`），整场测试聚合为单条带 `AI 测试` 徽标的历史；回复中内嵌可点击的 `CaseLinkBlock` 实现子用例只读回放，从已有历史发起新测试时服务端原子分叉出新线程不污染旧记录。
+6. **零明文密钥与向量知识库**：大模型测试仅在请求内存中使用临时凭据（`ephemeral_api_key`），数据库与助手消息均自动脱敏、不落库明文 `api_key`；Agent 可通过 `/api/knowledge/*` 检索项目功能与使用指南知识库（已构建向量索引时走向量检索，未构建时自动词法回退）。
 
 ## 开始使用
 
 1. 按根 README 启动后端（端口 `8010`）。大模型服务默认开启；在「系统设置」页填写 OpenAI 兼容服务的 `Base URL`、模型名及所需密钥后保存即可生效。数据库配置优先于环境配置；只有未创建数据库配置记录时才回落到环境配置，已保存但显式停用的配置不会被环境变量覆盖。
-   - **双模型分工**：「小Y 对话模型」（`model`）用于 AI 对话、工具调度与 AI 总结，并可在小Y 输入框右侧经 `PATCH /api/settings/llm/model` 快捷切换；「接口文档与 test 生成模型」（`generation_model`）默认跟随小Y，开启「自定义模型」后可独立指定。
+   - **双模型分工**：「Agent 对话模型」（`model`）用于 AI 对话、工具调度与 AI 总结，并可在 Agent 输入框右侧经 `PATCH /api/settings/llm/model` 快捷切换；「接口文档与 test 生成模型」（`generation_model`）默认跟随 Agent，开启「自定义模型」后可独立指定。
 2. 如需限制可测目标范围，可将目标 origin 加入 `TARGET_ALLOWED_ORIGINS`（留空 `[]` 表示允许任意合法目标地址，可按需配置显式白名单）；模型服务的远端 Base URL 与被测 origin 是两个不同概念。
-3. 打开 `/testcases`，可上传 `.json`、`.yaml`、`.yml` 或 UTF-8 文本（上限 512 KiB），也可点击「生成接口文档」（`POST /api/tasks/generate-document`，仅限本机浏览器）通过本机目录选择器临时扫描源码并输出 `API/openapi<时间>.json`。标准 OpenAPI/Swagger 文档在本地识别，非标准文本由模型结构化识别。填写并确认目标 origin；文档服务器 URL 可预填但仍须人工确认后开始执行。写请求与 WebSocket 主动发送在后端 `StartTask` 中默认关闭、需显式传 `allow_writes=true`（前端工作台首次默认勾选开启，可在设置中关闭）。静态 Token 任务历史支持通过内存临时凭据缓存直接重测，也可在 `/api/tasks/{id}/rerun` 中传入 `runtime_headers` 覆盖请求头（落库快照始终保持 `[REDACTED]`）。任务历史、文档附件与逐用例证据持久化，可编辑重测、取消并下载 Markdown 总结。
-4. 四个测试工作台底部均提供小Y 助手（持久化线程 `/api/assistant/threads/{scope}/{history_id}`，兼容保留 `POST /api/tasks/chat`），支持 `Enter` 直接发送、`Shift + Enter` 换行（输入法组合态不误触）；发送前若输出区停留在最后一行（或尚无输出），后续流式输出自动跟进到底部，若用户主动向上翻看则停止拉回。
+3. 推荐直接在项目工作台（`/workbench` / `/projects/:projectId`）导入 OpenAPI / Swagger 文档（`.json` / `.yaml` / `.yml` / 文本，上限 512 KiB）或使用「生成接口文档」通过本机目录选择器临时扫描源码。目标 URL 与勾选范围、项目级「允许写入」权限及测试账号均按项目持久化（写请求默认关闭，需手动勾选或在对话中明确同意由 Agent 调用 `set_project_allow_writes` 开启）。
+4. 三个单点/长连接/大模型测试页底部及项目工作台右侧均提供 **Agent** 助手（输入框默认固定在底部，持久化线程 `/api/assistant/threads/{scope}/{history_id}`，兼容保留 `POST /api/tasks/chat`），支持 `Enter` 直接发送、`Shift + Enter` 换行（输入法组合态不误触）；发送前若输出区停留在最后一行（或尚无输出），后续流式输出自动跟进到底部，若用户主动向上翻看则停止拉回。
 
 有效模型配置可通过 `/api/llm/status` 核验，数据库配置优先于环境配置。文档识别的输出预算为 16,000 token，其他结构化调用从 6,000 token 开始。模型以 `length` 结束时，下次修复调用将输出预算翻倍，最高 32,000 token，仍计入原有调用次数和时间限制。推理模型的思考 token 也可能占用该预算。
 
 SSE 用例支持 GET，以及携带 JSON 请求体的 POST 等 HTTP 请求方式。POST SSE 仍受任务的写请求许可开关控制。GET、HEAD、OPTIONS 用例不能携带请求体。多目标文档需要按 origin 分别创建任务，目标鉴权凭据由本地执行者补充。
 
-仅允许数字回环 IP 和配置白名单。路径必须是文档中的相对路径；拒绝绝对 URL 和网络路径引用。标准文档生成器基于操作定义、参数样例与成功状态基线生成一条用例/操作，并保留 `x-test-cases` 与扩展测试用例；没有样例语义时不伪造业务预期。复杂数据生成、状态相关流程和外部 `$ref` 解析未实现，报告中明确提示限制。
+目标地址受 `TARGET_ALLOWED_ORIGINS` 控制（留空 `[]` 表示允许任意合法 HTTP/HTTPS/WS 目标；配置非空列表时仅放行白名单 origin，且屏蔽云元数据网段）。路径必须是文档中的相对路径；拒绝绝对 URL 和网络路径引用。标准文档生成器基于操作定义、参数样例与成功状态基线生成用例，并保留 `x-test-cases` 与扩展测试用例；没有样例语义时不伪造业务预期。外部 `$ref` 解析未实现，内部循环 `$ref` 会安全截断并在报告中提示限制。
 
 示例见 `examples/agent/register-run.json`。示例假设自己在 9100 端口提供了 `/register`，不会启动或更改实际业务系统。
 
@@ -96,8 +97,8 @@ Set-Location backend
 
 辅助脚本创建自有无状态注册校验接口，刻意让 12 位手机号返回 500；不会创建用户、接触 CRM 或修改目标授权配置。2026-11-02 实测 `deepseek-v4.1-flash`：生成/诊断/补测/诊断/报告五次调用均接受，两轮共 7 个请求，初轮状态 `[200,500,400,400,400]`，补测 `[400,400]`；按两轮上限停止。token 用量与实际模型名称保存在本地证据，未配置可靠价格，费用未知。供应商嵌套 token details 已兼容，归一化保留整数计数。
 
-侧边栏将入口分为「单点测试」（接口测试、长连接测试）、「智能群测」（`/testcases`）、「大模型测试」（`/model-testing`）、「记录」（执行结果，含四类页签）和「设置」（系统设置）；原项目快照页已迁出并重定向至 `/testcases`。长连接测试仅负责 WebSocket 调试；SSE 由接口测试或智能群测任务执行。
+紧凑侧边栏（`58px`，图标气泡仅在鼠标悬浮时显示）提供顶部 Logo（首页 `/projects`）、「工作台」（`/workbench` / `/projects/:projectId`）、「接口测试」（`/request`）、「实时测试」（`/long-connection`）、「大模型测试」（`/model-testing`）、「执行结果」（`/history`，汇总 HTTP 请求、长连接会话、项目列表与大模型测试四类页签）和「系统设置」（`/settings`，分「模型与知识」「测试与引擎」「外观与交互」「系统与会话」四标签页）；实时测试仅负责 WebSocket 调试，SSE 由接口测试或项目工作台执行。
 
-`/testcases` 文档任务与 `/api/agent/runs` 多轮 AI 闭环相互独立：上传 API 文档后，标准 OpenAPI/Swagger JSON/YAML 由本地识别，非标准 UTF-8 文本交由已配置模型结构化识别；识别结果保留原有用例，由内置生成器补充操作基线及部分参数边界用例，并支持受控多步骤变量提取与依赖链（`variables` / `extract` / `depends_on` / `always_run`），再按序复用 HTTP/SSE 与 WebSocket 执行类，最后由 LLM 汇总证据。任务结果持久化并可导出 Markdown。当前不集成 Schemathesis/RESTler；完整确定性 OpenAPI IR 与自动数据库断言仍未实现。图标资源使用本地打包的 Iconify 图标数据，不依赖运行时远端服务。
+`/testcases` 文档任务、项目验收工作台（`/api/projects/*` + `/api/acceptance-runs/*`）与 `/api/agent/runs` 多轮 AI 闭环各自保持清晰边界：上传 API 文档后，标准 OpenAPI/Swagger JSON/YAML 由本地识别，非标准 UTF-8 文本交由已配置模型结构化识别；内置生成器支持路径/查询/请求体参数边界与受控多步骤变量依赖链（`variables` / `extract` / `depends_on` / `always_run`），按序复用 HTTP/SSE 与 WebSocket 执行能力，并支持只读 SQLite 校验（需显式配置 `ACCEPTANCE_ALLOWED_SQLITE_DIRS` 白名单目录）。当前不集成 Schemathesis/RESTler。前端图标统一使用本地打包的 `lucide-vue-next`（已移除 `@iconify/*` 依赖），不依赖运行时远端服务。
 
 模型客户端的 HTTP 传输和响应解析分别由 `llm/client.py`、`llm/response.py` 负责。畸形结构、非法 Unicode 或工具参数中的非有限数字会转为 `LLMResponseError`，`/api/llm/chat` 返回 502；错误文本不包含供应方原始响应。填写完整 `/chat/completions` 地址也可正确查询同一服务的 `/models`。

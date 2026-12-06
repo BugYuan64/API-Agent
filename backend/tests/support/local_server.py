@@ -226,7 +226,12 @@ class LocalServer:
         超时后抛出明确错误，避免测试挂死。
         """
         config = uvicorn.Config(
-            self.app, host="127.0.0.1", port=0, log_level="error", lifespan="off"
+            self.app,
+            host="127.0.0.1",
+            port=0,
+            log_level="error",
+            lifespan="off",
+            timeout_graceful_shutdown=1,
         )
         self.server = uvicorn.Server(config)
         self.task = asyncio.create_task(self.server.serve(), name="fixture-server")

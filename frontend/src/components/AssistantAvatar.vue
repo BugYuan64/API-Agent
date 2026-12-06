@@ -1,6 +1,6 @@
 <script setup lang="ts">
 /**
- * AI 助手小Y 动态多表情头像：
+ * 智能助手 Agent 动态多表情头像：
  * 复刻圆角蓝方块本体与纯白胶囊双眼的极简造型（无嘴部元素），
  * 内置 11 种纯眼部动态表情，按定时器自动随机切换，支持点击即时切换，
  * 脸部底色默认 `#3c82f6`（受 `--assistant-color` 控制），表情眼色默认 `#ffffff`（受 `--assistant-eye-color` 控制）。
@@ -112,7 +112,7 @@ defineExpose({ expression, nextRandomExpression, EXPRESSIONS })
     :class="[`expr-${expression}`, `state-${props.state}`]"
     :style="{ width: `${props.size}px`, height: `${props.size}px` }"
     :data-expression="expression"
-    title="点击切换小Y表情"
+    title="点击切换 Agent 表情"
     aria-hidden="true"
     @click="cycleNow"
   >
@@ -643,7 +643,7 @@ defineExpose({ expression, nextRandomExpression, EXPRESSIONS })
   }
 }
 
-/* 在系统减少动效偏好下依然保留小Y头像表情微动效。 */
+/* 在系统减少动效偏好下依然保留 Agent 头像表情微动效。 */
 @media (prefers-reduced-motion: reduce) {
   .face-svg {
     animation-duration: 3s !important;

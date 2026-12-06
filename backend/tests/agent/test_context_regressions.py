@@ -199,3 +199,38 @@ def test_evidence_ids_are_never_mistaken_for_credentials():
     assert context.text("token: abcdef") == "token: [REDACTED]"
     assert context.text('"password": "hunter2"') == '"password": [REDACTED]'
     assert context.text("token=xyz&next=1") == "token=[REDACTED]&next=1"
+
+
+def test_sensitive_json_exists_assertion_preserves_null_expected_for_diagnose():
+    """敏感 pointer 上的 json_exists 断言脱敏后应保留 expected=None，避免冻结计划反序列化报 409。"""
+    from api_agent.execution.schemas import ExecutionPlan
+
+    context = Context()
+    plan = ExecutionPlan.model_validate(
+        {
+            "schema_version": "1",
+            "origin": "http://127.0.0.1:8081",
+            "allowed_methods": ["POST"],
+            "path_templates": ["/api/user/login"],
+            "requests": [
+                {
+                    "id": "login-admin",
+                    "method": "POST",
+                    "path": "/api/user/login",
+                    "body": {"email": "admin@example.com", "password": "secret-password"},
+                    "assertions": [
+                        {"kind": "status", "expected": 200},
+                        {"kind": "json_exists", "pointer": "/data/token"},
+                    ],
+                }
+            ],
+        }
+    )
+    cleaned = context.clean(plan.model_dump(mode="json"))
+    assert cleaned["requests"][0]["body"]["password"] == REDACTED
+    assert cleaned["requests"][0]["assertions"][1]["expected"] is None
+    assert context.assertion_value("/data/token", None) is None
+    # 冻结后的脱敏计划必须能通过 ExecutionPlan 校验（供 /api/agent/executions/{id}/diagnose 使用）
+    revalidated = ExecutionPlan.model_validate(cleaned)
+    assert revalidated.requests[0].assertions[1].pointer == "/data/token"
+    assert revalidated.requests[0].assertions[1].expected is None

@@ -35,6 +35,7 @@ from api_agent.streams.models import StreamEventRecord, StreamSessionRecord
 
 if TYPE_CHECKING:
     from api_agent.assistant.models import AssistantMessageRecord
+    from api_agent.memory.models import GlobalMemory, ProjectMemory
 
 PREVIEW_LIMIT = 8 * 1024
 _MIGRATION_BATCH_SIZE = 200
@@ -711,6 +712,64 @@ def sanitize_assistant_message(record: "AssistantMessageRecord") -> bool:
     return changed
 
 
+def sanitize_project_memory(record: "ProjectMemory") -> bool:
+    """就地清洗一条项目长期记忆记录中的潜在敏感凭据，返回是否发生改写。"""
+    from api_agent.memory.service import scrub_memory_payload
+
+    clean_title, clean_content, clean_tags, clean_scope, clean_source, clean_url = (
+        scrub_memory_payload(
+            title=record.title or "",
+            content=record.content or "",
+            tags=record.tags if isinstance(record.tags, list) else [],
+            scope_json=record.scope_json if isinstance(record.scope_json, dict) else {},
+            source_json=record.source_json if isinstance(record.source_json, dict) else {},
+            target_url=record.target_url or "",
+        )
+    )
+    changed = False
+    if record.title != clean_title:
+        record.title = clean_title
+        changed = True
+    if record.content != clean_content:
+        record.content = clean_content
+        changed = True
+    if record.tags != clean_tags:
+        record.tags = clean_tags
+        changed = True
+    if record.scope_json != clean_scope:
+        record.scope_json = clean_scope
+        changed = True
+    if record.source_json != clean_source:
+        record.source_json = clean_source
+        changed = True
+    if record.target_url != clean_url:
+        record.target_url = clean_url
+        changed = True
+    return changed
+
+
+def sanitize_global_memory(record: "GlobalMemory") -> bool:
+    """就地清洗一条全局唯一记忆记录中的潜在敏感凭据，返回是否发生改写。"""
+    from api_agent.memory.service import scrub_memory_payload
+
+    clean_title, clean_content, clean_tags, _, _, _ = scrub_memory_payload(
+        title=record.title or "",
+        content=record.content or "",
+        tags=record.tags if isinstance(record.tags, list) else [],
+    )
+    changed = False
+    if record.title != clean_title:
+        record.title = clean_title
+        changed = True
+    if record.content != clean_content:
+        record.content = clean_content
+        changed = True
+    if record.tags != clean_tags:
+        record.tags = clean_tags
+        changed = True
+    return changed
+
+
 async def _sanitize_table_in_batches(session, model, sanitizer) -> int:
     """按主键分页批量扫描并就地清洗单张历史表，避免启动时全表加载导致 O(DB) 峰值内存。"""
     changed = 0
@@ -742,6 +801,7 @@ async def sanitize_history(database: Database) -> int:
     幂等性由内容比较保证——已清洗的行再次执行不会产生新改动，返回 0。
     """
     from api_agent.assistant.models import AssistantMessageRecord
+    from api_agent.memory.models import GlobalMemory, ProjectMemory
 
     changed = 0
     async with database.session() as session:
@@ -753,6 +813,8 @@ async def sanitize_history(database: Database) -> int:
             (ExecutionRecord, sanitize_execution),
             (ModelTestRunRecord, sanitize_model_test_run),
             (AssistantMessageRecord, sanitize_assistant_message),
+            (ProjectMemory, sanitize_project_memory),
+            (GlobalMemory, sanitize_global_memory),
         ):
             changed += await _sanitize_table_in_batches(session, model, sanitizer)
     return changed
@@ -765,8 +827,10 @@ __all__ = [
     "sanitize_console",
     "sanitize_console_sub_case",
     "sanitize_execution",
+    "sanitize_global_memory",
     "sanitize_history",
     "sanitize_model_test_run",
+    "sanitize_project_memory",
     "sanitize_stream",
     "sanitize_stream_event",
 ]

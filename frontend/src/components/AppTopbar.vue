@@ -5,8 +5,8 @@ import { computed, onMounted, ref, watch } from 'vue'
 import { Activity, ChevronRight, RefreshCw, ServerCog, Settings as SettingsIcon } from 'lucide-vue-next'
 import { engineStatus, getHealth } from '@/api/endpoints'
 import type { EngineStatus } from '@/api/types'
-import { engineMeta } from '@/lib/engines'
-import { useEngineSelection } from '@/lib/engines'
+import { COPY } from '@/lib/copy'
+import { engineMeta, useEngineSelection } from '@/lib/engines'
 import BounceText from '@/components/BounceText.vue'
 import { vMagnetic } from '@/directives/pointerEffects'
 
@@ -103,7 +103,7 @@ onMounted(refresh)
     <div class="crumbs">
       <span class="crumb-root">
         <BounceText
-          text="API 工作台"
+          :text="COPY.app.name"
           :play-key="$route.path ?? String($route.meta.title ?? 'console')"
           :base-delay="20"
           :step-ms="28"
@@ -189,8 +189,8 @@ onMounted(refresh)
   height: var(--topbar-height);
   flex: none;
   padding: 0 18px;
-  background: var(--surface-gradient, var(--bg-surface));
-  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border-bottom: 1.5px solid var(--border-subtle);
   overflow: visible;
 }
 
@@ -236,11 +236,13 @@ onMounted(refresh)
   align-items: center;
   gap: 5px;
   height: 24px;
-  padding: 0 7px;
-  border-radius: var(--radius-sm);
+  padding: 0 8px;
+  border-radius: var(--radius-ink-pill);
   font-size: 11px;
-  font-weight: 500;
-  border: 1px solid transparent;
+  font-weight: 550;
+  border-style: solid;
+  border-width: 1.4px 1.2px 1.6px 1.3px;
+  border-color: transparent;
 }
 
 .pill-success {

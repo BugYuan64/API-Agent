@@ -1,31 +1,38 @@
 <script setup lang="ts">
 /** 长连接右侧会话与时间线舞台：展示连接状态、AI 套件面板、筛选工具栏、可折叠事件帧列表与底部统计栏。 */
 
-import { nextTick, ref, watch } from 'vue'
+import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ArrowDownToLine,
   ArrowUpFromLine,
   Cable,
+  Check,
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
   ChevronsUpDown,
   CircleStop,
+  Copy,
+  MessageSquareText,
   Radio,
   RotateCcw,
 } from 'lucide-vue-next'
 import CopyButton from '@/components/CopyButton.vue'
 import EmptyState from '@/components/EmptyState.vue'
+import LazyStatusSvg from '@/components/LazyStatusSvg.vue'
 import ResponseDetails from '@/components/ResponseDetails.vue'
 import StreamSuitePanel from '@/components/streams/StreamSuitePanel.vue'
 import type { StreamEvent, StreamSession, StreamSubCaseSummary, StreamSuiteStatus } from '@/api/types'
+import { copyTextToClipboard } from '@/lib/clipboard'
 import { describeStopReason, formatBytes, formatDuration, formatRelative } from '@/lib/format'
 import { presentResult, resultCodeLabel } from '@/lib/results'
 import {
   eventBody,
+  eventJsonTypeBadge,
   eventLabel,
   eventPreview,
   eventTone,
+  isEventExpandable,
   isEventLifecycle,
   type StreamFilter,
   type StreamStatusTone,
@@ -75,13 +82,38 @@ const emit = defineEmits<{
     caseId: string,
     meta: { round: number; label: string; status: string; tone: StreamSubCaseTone },
   ]
+  'explain-session': []
+  'explain-event': [event: StreamEvent]
+  'explain-subcase': [item: StreamSubCaseSummary]
 }>()
 
 const logRef = ref<HTMLElement | null>(null)
+const copiedSeq = ref<number | null>(null)
+let copiedTimer: number | undefined
 
 function isEventCollapsed(sequence: number): boolean {
   return props.collapsedSet.has(sequence)
 }
+
+/** 复制单条时间线事件报文至系统剪贴板并短暂展示已复制反馈。 */
+async function copyEventPayload(event: StreamEvent): Promise<void> {
+  const value = event.data ? eventBody(event) : ''
+  if (!value) return
+  await copyTextToClipboard(value)
+  copiedSeq.value = event.sequence
+  if (typeof window !== 'undefined') {
+    window.clearTimeout(copiedTimer)
+    copiedTimer = window.setTimeout(() => {
+      copiedSeq.value = null
+    }, 1500)
+  }
+}
+
+onBeforeUnmount(() => {
+  if (typeof window !== 'undefined') {
+    window.clearTimeout(copiedTimer)
+  }
+})
 
 /** 新事件到达且 autoScroll 开关开启时，等待 DOM 更新后滚动到底部；不检测用户滚动位置。 */
 watch(
@@ -99,7 +131,12 @@ watch(
   <section class="lc-stage">
     <div class="stage-head">
       <div class="stage-title">
-        <span class="stage-dot" :class="`dot-${statusTone}`" />
+        <LazyStatusSvg
+          v-if="isLive || isSuiteRunning || connecting"
+          :variant="isSuiteRunning ? 'testing' : 'running'"
+          :size="14"
+        />
+        <span v-else class="stage-dot" :class="`dot-${statusTone}`" />
         <span>{{ statusLabel }}</span>
         <span v-if="session || isSuiteRunning" class="tag">WebSocket</span>
         <span v-if="isReadOnlyReplay && readonlyReplay" class="tag tag-info">
@@ -120,6 +157,16 @@ watch(
           </span>
           <span class="stat">{{ describeStopReason(session.stop_reason) }}</span>
           <CopyButton v-if="session" :text="session.url" label="复制地址" />
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            data-testid="btn-ws-explain-session"
+            title="让 Agent 结合收发时间线解释当前 WebSocket 会话"
+            @click="emit('explain-session')"
+          >
+            <MessageSquareText :size="12" aria-hidden="true" />
+            <span>让 Agent 解释</span>
+          </button>
         </template>
         <button
           v-if="isSuiteRunning"
@@ -153,6 +200,7 @@ watch(
       :active-history-id="activeHistoryId"
       :readonly-case-id="readonlyReplay?.caseId ?? null"
       @inspect-case="(hId, cId, meta) => emit('inspect-case', hId, cId, meta)"
+      @explain-case="emit('explain-subcase', $event)"
     />
 
     <div v-if="session?.error_kind" class="stage-error">
@@ -243,34 +291,73 @@ watch(
           `event-tone-${eventTone(event)}`,
           {
             'event-lifecycle': isEventLifecycle(event),
-            'event-collapsed': isEventCollapsed(event.sequence),
+            'event-static': !isEventExpandable(event),
+            'event-collapsed': isEventExpandable(event) && isEventCollapsed(event.sequence),
           },
         ]"
       >
-        <button
-          type="button"
-          class="event-head"
-          :aria-expanded="!isEventCollapsed(event.sequence)"
-          :title="isEventCollapsed(event.sequence) ? '点击展开此条内容' : '点击折叠此条内容'"
-          @click="emit('toggle-event', event.sequence)"
-        >
-          <span class="event-chevron" aria-hidden="true">
-            <ChevronRight v-if="isEventCollapsed(event.sequence)" :size="13" />
-            <ChevronDown v-else :size="13" />
-          </span>
-          <span class="event-seq">#{{ event.sequence }}</span>
-          <span class="event-dir" :class="`dir-${event.direction}`">
-            <ArrowDownToLine v-if="event.direction === 'in'" :size="11" />
-            <ArrowUpFromLine v-else :size="11" />
-            {{ event.direction === 'in' ? '收' : '发' }}
-          </span>
-          <span class="event-kind" :class="`kind-${eventTone(event)}`">{{ eventLabel(event) }}</span>
-          <span v-if="isEventCollapsed(event.sequence) && event.data" class="event-preview">{{ eventPreview(event) }}</span>
-          <span class="event-fill" />
-          <span class="event-size">{{ formatBytes(event.data_bytes) }}</span>
-          <span class="event-time">+{{ formatDuration(event.elapsed_ms) }}</span>
-        </button>
-        <div v-if="!isEventCollapsed(event.sequence) && (event.data || event.truncated)" class="event-content">
+        <div class="event-head-wrap">
+          <button
+            v-if="isEventExpandable(event)"
+            type="button"
+            class="event-head"
+            :aria-expanded="!isEventCollapsed(event.sequence)"
+            :title="isEventCollapsed(event.sequence) ? '点击展开此条内容' : '点击折叠此条内容'"
+            @click="emit('toggle-event', event.sequence)"
+          >
+            <span class="event-chevron" aria-hidden="true">
+              <ChevronRight v-if="isEventCollapsed(event.sequence)" :size="13" />
+              <ChevronDown v-else :size="13" />
+            </span>
+            <span class="event-seq">#{{ event.sequence }}</span>
+            <span class="event-dir" :class="`dir-${event.direction}`">
+              <ArrowDownToLine v-if="event.direction === 'in'" :size="10" />
+              <ArrowUpFromLine v-else :size="10" />
+              {{ event.direction === 'in' ? '收' : '发' }}
+            </span>
+            <span class="event-kind" :class="`kind-${eventTone(event)}`">{{ eventLabel(event) }}</span>
+            <span v-if="eventJsonTypeBadge(event)" class="event-type-tag mono">{{ eventJsonTypeBadge(event) }}</span>
+            <span v-if="isEventCollapsed(event.sequence) && event.data" class="event-preview">{{ eventPreview(event) }}</span>
+            <span class="event-fill" />
+            <span class="event-size">{{ formatBytes(event.data_bytes) }}</span>
+            <span class="event-time">+{{ formatDuration(event.elapsed_ms) }}</span>
+          </button>
+          <div v-else class="event-head event-head-static">
+            <span class="event-seq">#{{ event.sequence }}</span>
+            <span class="event-dir" :class="`dir-${event.direction}`">
+              <ArrowDownToLine v-if="event.direction === 'in'" :size="10" />
+              <ArrowUpFromLine v-else :size="10" />
+              {{ event.direction === 'in' ? '收' : '发' }}
+            </span>
+            <span class="event-kind" :class="`kind-${eventTone(event)}`">{{ eventLabel(event) }}</span>
+            <span class="event-fill" />
+            <span v-if="event.data_bytes > 0" class="event-size">{{ formatBytes(event.data_bytes) }}</span>
+            <span class="event-time">+{{ formatDuration(event.elapsed_ms) }}</span>
+          </div>
+          <button
+            v-if="event.data"
+            type="button"
+            class="event-copy-btn"
+            :class="{ 'is-copied': copiedSeq === event.sequence }"
+            data-testid="btn-ws-copy-event"
+            :title="copiedSeq === event.sequence ? '已复制' : '复制此条消息内容'"
+            @click.stop="copyEventPayload(event)"
+          >
+            <Check v-if="copiedSeq === event.sequence" :size="11" aria-hidden="true" />
+            <Copy v-else :size="11" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            class="event-explain-btn"
+            data-testid="btn-ws-explain-event"
+            title="让 Agent 解释此条 WebSocket 事件"
+            @click.stop="emit('explain-event', event)"
+          >
+            <MessageSquareText :size="11" aria-hidden="true" />
+            <span>Agent</span>
+          </button>
+        </div>
+        <div v-if="isEventExpandable(event) && !isEventCollapsed(event.sequence)" class="event-content">
           <pre v-if="event.data" class="event-body">{{ eventBody(event) }}</pre>
           <div v-if="event.truncated" class="event-truncated">该条事件已截断（保留前 64KiB）</div>
         </div>
@@ -329,13 +416,11 @@ watch(
 
 .dot-success {
   background: var(--success);
-  box-shadow: 0 0 0 3px var(--success-soft);
   animation: pulse 1.8s ease-in-out infinite;
 }
 
 .dot-info {
   background: var(--info);
-  box-shadow: 0 0 0 3px var(--info-soft);
   animation: pulse 1.8s ease-in-out infinite;
 }
 
@@ -430,10 +515,11 @@ watch(
 }
 
 .filter-chip-active {
-  background: var(--control-gradient);
+  background: var(--bg-surface);
+  border: 1.3px solid var(--ink-stroke);
   color: var(--text-primary);
-  font-weight: 600;
-  box-shadow: var(--shadow-sm);
+  font-weight: 650;
+  box-shadow: none;
 }
 
 .filter-chip-in.filter-chip-active {
@@ -467,10 +553,11 @@ watch(
 .timeline {
   flex: 1;
   min-height: 0;
-  padding: 0 16px 16px;
+  padding: 4px 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 5px;
+  overflow-y: auto;
 }
 
 .timeline-empty {
@@ -480,13 +567,18 @@ watch(
 }
 
 .event {
-  border: 1px solid var(--border-default);
-  border-left: 4px solid var(--border-strong);
-  border-radius: var(--radius-md);
+  flex: none;
+  border: 1px solid var(--border-subtle);
+  border-left-width: 3px;
+  border-radius: 7px;
   background: var(--bg-surface);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
   overflow: hidden;
-  transition: border-color var(--motion-fast), box-shadow var(--motion-fast), background var(--motion-fast);
+  transition: border-color var(--motion-fast), background var(--motion-fast);
+}
+
+.event-static {
+  border-radius: 6px;
 }
 
 .event-tone-in {
@@ -525,13 +617,64 @@ watch(
   background: var(--bg-subtle);
 }
 
+.event-head-wrap {
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.event-head-wrap .event-head {
+  flex: 1;
+  min-width: 0;
+}
+
+.event-copy-btn,
+.event-explain-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 6px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-tertiary);
+  font-size: 10.5px;
+  cursor: pointer;
+  opacity: 0.6;
+  flex: none;
+}
+
+.event-explain-btn {
+  margin-right: 5px;
+}
+
+.event-copy-btn.is-copied {
+  opacity: 1;
+  color: var(--success);
+  border-color: var(--success-border);
+  background: var(--success-soft);
+}
+
+.event:hover .event-copy-btn,
+.event-copy-btn:focus-visible,
+.event:hover .event-explain-btn,
+.event-explain-btn:focus-visible {
+  opacity: 1;
+  border-color: var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--accent);
+}
+
 .event-head {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   width: 100%;
+  min-height: 28px;
   border: 0;
-  padding: 7px 10px;
+  padding: 4px 8px;
   background: transparent;
   font-size: 11.5px;
   color: var(--text-tertiary);
@@ -540,7 +683,24 @@ watch(
   transition: background var(--motion-fast);
 }
 
-.event-tone-in .event-head {
+.event-head-static {
+  min-height: 24px;
+  padding: 3px 8px;
+  cursor: default;
+}
+
+.event-type-tag {
+  flex: none;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 10px;
+  line-height: 1.5;
+}
+
+.event-tone-in .event-head-wrap {
   background: color-mix(in srgb, var(--success-soft) 88%, var(--bg-surface));
 }
 
@@ -548,7 +708,7 @@ watch(
   background: color-mix(in srgb, var(--success-soft) 100%, var(--bg-hover));
 }
 
-.event-tone-out .event-head {
+.event-tone-out .event-head-wrap {
   background: color-mix(in srgb, var(--accent-soft) 90%, var(--bg-surface));
 }
 
@@ -556,7 +716,7 @@ watch(
   background: color-mix(in srgb, var(--accent-soft) 100%, var(--bg-hover));
 }
 
-.event-tone-open .event-head {
+.event-tone-open .event-head-wrap {
   background: color-mix(in srgb, var(--info-soft) 90%, var(--bg-surface));
 }
 
@@ -564,7 +724,7 @@ watch(
   background: color-mix(in srgb, var(--info-soft) 100%, var(--bg-hover));
 }
 
-.event-tone-close .event-head {
+.event-tone-close .event-head-wrap {
   background: color-mix(in srgb, var(--warning-soft) 90%, var(--bg-surface));
 }
 
@@ -572,7 +732,7 @@ watch(
   background: color-mix(in srgb, var(--warning-soft) 100%, var(--bg-hover));
 }
 
-.event-tone-error .event-head {
+.event-tone-error .event-head-wrap {
   background: color-mix(in srgb, var(--danger-soft) 92%, var(--bg-surface));
 }
 
@@ -687,9 +847,11 @@ watch(
 
 .event-body {
   margin: 0;
-  padding: 8px 11px;
+  padding: 6px 10px;
+  max-height: 220px;
+  overflow: auto;
   font-size: 11.5px;
-  line-height: 1.6;
+  line-height: 1.48;
   white-space: pre-wrap;
   word-break: break-word;
   color: var(--text-primary);

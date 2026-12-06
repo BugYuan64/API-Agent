@@ -5,13 +5,13 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>API-Agent 控制台</title>
     <script>
-      // 样式加载前恢复主题，避免首次绘制采用错误的亮暗配色。
+      // 样式加载前恢复主题，默认进入米白手绘墨线亮色纸本，避免首次绘制闪烁。
       (() => {
         try {
           const theme = localStorage.getItem('api-agent.theme')
-          document.documentElement.dataset.theme = theme === 'light' ? 'light' : 'dark'
+          document.documentElement.dataset.theme = theme === 'dark' ? 'dark' : 'light'
         } catch {
-          document.documentElement.dataset.theme = 'dark'
+          document.documentElement.dataset.theme = 'light'
         }
       })()
     </script>

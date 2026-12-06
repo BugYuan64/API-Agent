@@ -1,6 +1,6 @@
 /** Typed document-task API; transport failures use the shared management client. */
 import { ApiError, readNdjsonStream, request } from './client'
-import type { CaseLinkBlock, ConsoleSseEvent, PageScope } from './types'
+import type { CaseLinkBlock, ConsoleSseEvent, MemoryRefBlock, PageScope } from './types'
 
 export interface TaskDocument {
   filename: string
@@ -141,6 +141,7 @@ export interface TaskChatMessage {
   role: 'user' | 'assistant'
   content: string
   blocks?: CaseLinkBlock[]
+  memoryRefs?: MemoryRefBlock[]
   run_id?: string | null
 }
 

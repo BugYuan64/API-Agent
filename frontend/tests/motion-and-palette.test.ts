@@ -1,11 +1,20 @@
 /** 主题预设对比度、ThemePaletteSettings 交互、自定义阻尼光标与磁力/柔光指令回归测试。 */
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { defineComponent, h, nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
 import BounceText from '@/components/BounceText.vue'
 import ThemePaletteSettings from '@/components/ThemePaletteSettings.vue'
 import { useCursor } from '@/composables/useCursor'
 import { vMagnetic, vSpotlight } from '@/directives/pointerEffects'
+import {
+  GREEN_TEXT_HIGHLIGHT_NAME,
+  computeGreenTextRanges,
+} from '@/lib/greenTextHighlight'
 import {
   DEFAULT_MOTION_SETTINGS,
   MOTION_STORAGE_KEY,
@@ -138,15 +147,27 @@ describe('curated theme presets, motion settings, cursor physics, and pointer di
     expect(initializeMotionSettings()).toEqual(DEFAULT_MOTION_SETTINGS)
     expect(document.documentElement.dataset.customCursor).toBe('on')
     expect(document.documentElement.dataset.pointerEffects).toBe('on')
+    expect(document.documentElement.dataset.greenTextLens).toBe('on')
+    expect(document.documentElement.style.getPropertyValue('--cursor-text-lens-radius')).toBe('56px')
 
-    updateMotionSettings({ customCursor: false, clickRipple: false })
+    updateMotionSettings({ customCursor: false, clickRipple: false, greenTextLens: false, greenTextRadius: 84 })
     expect(document.documentElement.dataset.customCursor).toBe('off')
     expect(document.documentElement.dataset.clickRipple).toBe('off')
+    expect(document.documentElement.dataset.greenTextLens).toBe('off')
+    expect(document.documentElement.style.getPropertyValue('--cursor-text-lens-radius')).toBe('84px')
     expect(JSON.parse(window.localStorage.getItem(MOTION_STORAGE_KEY) ?? '{}')).toEqual({
       customCursor: false,
       pointerEffects: true,
       clickRipple: false,
+      greenTextLens: false,
+      greenTextRadius: 84,
     })
+
+    // 半径越界自动夹紧在 24..120px 范围内
+    updateMotionSettings({ greenTextRadius: 999 })
+    expect(document.documentElement.style.getPropertyValue('--cursor-text-lens-radius')).toBe('120px')
+    updateMotionSettings({ greenTextRadius: 5 })
+    expect(document.documentElement.style.getPropertyValue('--cursor-text-lens-radius')).toBe('24px')
 
     window.localStorage.setItem(MOTION_STORAGE_KEY, '{broken json')
     expect(initializeMotionSettings()).toEqual(DEFAULT_MOTION_SETTINGS)
@@ -191,10 +212,23 @@ describe('curated theme presets, motion settings, cursor physics, and pointer di
       await cursorInput.trigger('change')
       expect(getPalette('light')['cursor-ring']).toBe('#2288FF')
 
-      // Toggle custom cursor switch off
+      // Toggle custom cursor switch off and adjust green text lens switch + radius
       const cursorSwitch = wrapper.find('input[aria-label="启用阻尼追赶光标"]')
       await cursorSwitch.setValue(false)
       expect(document.documentElement.dataset.customCursor).toBe('off')
+
+      const lensSwitch = wrapper.find('input[aria-label="启用指针范围文字变绿"]')
+      expect(lensSwitch.exists()).toBe(true)
+      await lensSwitch.setValue(false)
+      expect(document.documentElement.dataset.greenTextLens).toBe('off')
+      await lensSwitch.setValue(true)
+      expect(document.documentElement.dataset.greenTextLens).toBe('on')
+
+      const radiusSlider = wrapper.find('input[aria-label="指针文字变绿半径"]')
+      expect(radiusSlider.exists()).toBe(true)
+      await radiusSlider.setValue('78')
+      await radiusSlider.trigger('input')
+      expect(document.documentElement.style.getPropertyValue('--cursor-text-lens-radius')).toBe('78px')
 
       // Reset current editing theme restores canonical light default
       const resetBtn = wrapper.findAll('button').find(btn => btn.text().includes('重置亮色主题'))
@@ -281,15 +315,205 @@ describe('curated theme presets, motion settings, cursor physics, and pointer di
       btn.dispatchEvent(createPointerEvent('pointermove', { pointerType: 'touch', clientX: 120, clientY: 80 }))
       expect(document.body.classList.contains('has-cursor')).toBe(false)
 
-      // Turning off customCursor setting hides immediately
+      // Hovering or clicking a native scrollbar yields to the OS cursor (avoiding Chromium scrollbar-drag freeze)
+      const scroller = document.createElement('div')
+      Object.defineProperties(scroller, {
+        offsetWidth: { value: 1000, configurable: true },
+        clientWidth: { value: 991, configurable: true },
+        clientLeft: { value: 0, configurable: true },
+        offsetHeight: { value: 600, configurable: true },
+        clientHeight: { value: 600, configurable: true },
+        clientTop: { value: 0, configurable: true },
+        scrollHeight: { value: 1800, configurable: true },
+        scrollWidth: { value: 991, configurable: true },
+      })
+      vi.spyOn(scroller, 'getBoundingClientRect').mockReturnValue({
+        left: 200,
+        right: 1200,
+        top: 0,
+        bottom: 600,
+        width: 1000,
+        height: 600,
+        x: 200,
+        y: 0,
+        toJSON: () => ({}),
+      })
+      document.body.appendChild(scroller)
+      try {
+        // Inside scrollable content (x=1180 < 200+991=1191): custom cursor stays active
+        scroller.dispatchEvent(createPointerEvent('pointermove', { clientX: 1180, clientY: 200 }))
+        expect(dot.classList.contains('is-visible')).toBe(true)
+        expect(document.body.classList.contains('has-cursor')).toBe(true)
+
+        // Entering the 9px vertical scrollbar strip (x=1195 >= 1191): yields cleanly to OS cursor
+        scroller.dispatchEvent(createPointerEvent('pointermove', { clientX: 1195, clientY: 200 }))
+        expect(dot.classList.contains('is-visible')).toBe(false)
+        expect(document.body.classList.contains('has-cursor')).toBe(false)
+
+        // Direct mousedown on scrollbar also hides immediately
+        scroller.dispatchEvent(createPointerEvent('pointermove', { clientX: 900, clientY: 200 }))
+        expect(document.body.classList.contains('has-cursor')).toBe(true)
+        const md = new MouseEvent('mousedown', { bubbles: true, clientX: 1196, clientY: 220, button: 0 })
+        scroller.dispatchEvent(md)
+        expect(dot.classList.contains('is-visible')).toBe(false)
+        expect(document.body.classList.contains('has-cursor')).toBe(false)
+
+        // Moving pointer back to content restores custom cursor cleanly at the new coordinates
+        scroller.dispatchEvent(createPointerEvent('pointermove', { clientX: 860, clientY: 340 }))
+        expect(dot.classList.contains('is-visible')).toBe(true)
+        expect(document.body.classList.contains('has-cursor')).toBe(true)
+
+        // pointercancel (e.g. browser native widget taking capture) hides custom cursor cleanly
+        window.dispatchEvent(createPointerEvent('pointercancel'))
+        expect(dot.classList.contains('is-visible')).toBe(false)
+        expect(document.body.classList.contains('has-cursor')).toBe(false)
+      } finally {
+        scroller.remove()
+      }
+
+      // Turning off customCursor hides dot/ring immediately
       btn.dispatchEvent(createPointerEvent('pointermove', { clientX: 120, clientY: 80 }))
       expect(document.body.classList.contains('has-cursor')).toBe(true)
       updateMotionSettings({ customCursor: false })
       await nextTick()
       expect(document.body.classList.contains('has-cursor')).toBe(false)
+      expect(dot.classList.contains('is-visible')).toBe(false)
     } finally {
       wrapper.unmount()
       expect(document.body.classList.contains('has-cursor')).toBe(false)
+    }
+  })
+
+  it('greenTextHighlight selects only characters within mouse radius via CSS.highlights without splitting DOM text nodes', async () => {
+    vi.useFakeTimers()
+    const highlights = new Map<string, unknown>()
+    class FakeHighlight extends Set<unknown> {
+      constructor(...items: unknown[]) {
+        super(items)
+      }
+    }
+    class FakeStaticRange {
+      startContainer: Node
+      startOffset: number
+      endContainer: Node
+      endOffset: number
+      constructor(init: StaticRangeInit) {
+        this.startContainer = init.startContainer
+        this.startOffset = init.startOffset
+        this.endContainer = init.endContainer
+        this.endOffset = init.endOffset
+      }
+    }
+
+    const originalCSS = (globalThis as Record<string, unknown>).CSS
+    const originalHighlight = (globalThis as Record<string, unknown>).Highlight
+    const originalStaticRange = (globalThis as Record<string, unknown>).StaticRange
+    const originalElementsFromPoint = document.elementsFromPoint
+    const originalCreateRange = document.createRange
+
+    const para = document.createElement('p')
+    para.textContent = 'ABCDEF'
+    document.body.appendChild(para)
+    const textNode = para.firstChild as Text
+
+    try {
+      Object.defineProperty(globalThis, 'CSS', {
+        configurable: true,
+        value: { highlights },
+      })
+      Object.defineProperty(globalThis, 'Highlight', {
+        configurable: true,
+        value: FakeHighlight,
+      })
+      Object.defineProperty(globalThis, 'StaticRange', {
+        configurable: true,
+        value: FakeStaticRange,
+      })
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        value: vi.fn(() => [para]),
+      })
+      Object.defineProperty(document, 'createRange', {
+        configurable: true,
+        value: () => {
+          let start = 0
+          let end = 0
+          return {
+            setStart(_node: Node, offset: number) {
+              start = offset
+            },
+            setEnd(_node: Node, offset: number) {
+              end = offset
+            },
+            getBoundingClientRect(): DOMRect {
+              // Each character is 20px wide starting at x=100 (A=100..120, B=120..140, C=140..160, D=160..180, E=180..200, F=200..220)
+              const left = 100 + start * 20
+              const right = 100 + end * 20
+              return {
+                left,
+                right,
+                top: 90,
+                bottom: 110,
+                width: right - left,
+                height: 20,
+                x: left,
+                y: 90,
+                toJSON: () => ({}),
+              }
+            },
+            detach() {},
+          }
+        },
+      })
+
+      // Mouse centered at x=150, y=100 with radius=35 -> hits B(center 130, d=20), C(150, d=0), D(170, d=20) => merged [1, 4)
+      const ranges = computeGreenTextRanges(150, 100, 35)
+      expect(ranges).toHaveLength(1)
+      expect(ranges[0].startContainer).toBe(textNode)
+      expect(ranges[0].startOffset).toBe(1)
+      expect(ranges[0].endOffset).toBe(4)
+      // DOM text node untouched (never split)
+      expect(para.childNodes).toHaveLength(1)
+
+      // Drive via useCursor with customCursor=false -> highlight still registers & clears on toggle off
+      updateMotionSettings({ customCursor: false, greenTextLens: true, greenTextRadius: 35 })
+      const Harness = defineComponent({
+        setup() {
+          const { dot, ring, ripple } = useCursor()
+          return () =>
+            h('div', [
+              h('div', { ref: dot, class: 'cursor-dot' }),
+              h('div', { ref: ring, class: 'cursor-ring' }),
+              h('div', { ref: ripple, class: 'cursor-ripple' }),
+            ])
+        },
+      })
+      const wrapper = mount(Harness, { attachTo: document.body })
+      try {
+        para.dispatchEvent(createPointerEvent('pointermove', { clientX: 150, clientY: 100 }))
+        vi.advanceTimersByTime(20)
+        expect(highlights.has(GREEN_TEXT_HIGHLIGHT_NAME)).toBe(true)
+
+        updateMotionSettings({ greenTextLens: false })
+        await nextTick()
+        expect(highlights.has(GREEN_TEXT_HIGHLIGHT_NAME)).toBe(false)
+      } finally {
+        wrapper.unmount()
+      }
+    } finally {
+      para.remove()
+      vi.useRealTimers()
+      Object.defineProperty(globalThis, 'CSS', { configurable: true, value: originalCSS })
+      Object.defineProperty(globalThis, 'Highlight', { configurable: true, value: originalHighlight })
+      Object.defineProperty(globalThis, 'StaticRange', { configurable: true, value: originalStaticRange })
+      Object.defineProperty(document, 'elementsFromPoint', {
+        configurable: true,
+        value: originalElementsFromPoint,
+      })
+      Object.defineProperty(document, 'createRange', {
+        configurable: true,
+        value: originalCreateRange,
+      })
     }
   })
 
@@ -383,5 +607,56 @@ describe('curated theme presets, motion settings, cursor physics, and pointer di
     } finally {
       wrapper.unmount()
     }
+  })
+
+  it('BounceText wrap mode groups ASCII words and scrollTrigger reveals via IntersectionObserver', async () => {
+    const callbacks: IntersectionObserverCallback[] = []
+    class FakeIO {
+      callback: IntersectionObserverCallback
+      constructor(cb: IntersectionObserverCallback) {
+        this.callback = cb
+        callbacks.push(cb)
+      }
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal('IntersectionObserver', FakeIO as unknown as typeof IntersectionObserver)
+    const wrapper = mount(BounceText, {
+      props: { text: '让每个项目的 API，一笔画清', wrap: true, scrollTrigger: true, baseDelay: 50, stepMs: 20 },
+    })
+    try {
+      expect(wrapper.text()).toBe('让每个项目的 API，一笔画清')
+      expect(wrapper.find('.bounce-text').classes()).toContain('is-wrap')
+      expect(wrapper.find('.bounce-text').classes()).toContain('is-waiting')
+      expect(wrapper.find('.bounce-word').text()).toBe('API')
+      expect(callbacks).toHaveLength(1)
+
+      callbacks[0](
+        [{ isIntersecting: true, intersectionRatio: 0.5 } as IntersectionObserverEntry],
+        {} as IntersectionObserver,
+      )
+      await nextTick()
+      expect(wrapper.find('.bounce-text').classes()).not.toContain('is-waiting')
+    } finally {
+      wrapper.unmount()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('TaskChat renders Agent identity and keeps composer docked to bottom even when empty', () => {
+    const taskChatSource = fs.readFileSync(
+      path.resolve(__dirname, '../src/components/TaskChat.vue'),
+      'utf8',
+    )
+    const copySource = fs.readFileSync(
+      path.resolve(__dirname, '../src/lib/copy.ts'),
+      'utf8',
+    )
+    expect(copySource).toContain("heading: 'Agent'")
+    expect(copySource).toContain("inputPlaceholder: '向 Agent 提问'")
+    expect(copySource).not.toContain('小Y')
+    expect(taskChatSource).toMatch(/\.task-chat\s*\{[\s\S]*?grid-template-rows:\s*auto minmax\(0,\s*1fr\) auto;/)
+    expect(taskChatSource).not.toMatch(/\.task-chat\.is-empty\s*\{[\s\S]*?grid-template-rows:\s*auto 0px auto;/)
+    expect(taskChatSource).toMatch(/\.composer-dock\s*\{[\s\S]*?align-self:\s*end;/)
   })
 })

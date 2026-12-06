@@ -27,6 +27,7 @@ const {
   selected: activeEngineId,
   activeEngine,
   refresh: refreshEnginesBase,
+  ensureLoaded: ensureEnginesLoaded,
   select: selectEngineBase,
 } = useEngineSelection()
 
@@ -86,10 +87,14 @@ function saveEngineConfig(): void {
   )
 }
 
-/** 刷新共享引擎列表，可按 showToast 展示就绪数量或错误；错误在此消费，初次静默刷新不弹出提示。 */
-async function refreshEngines(showToast = false) {
+/** 刷新共享引擎列表：初次挂载复用顶栏已探活缓存，点击刷新按钮时强制重新探活。 */
+async function refreshEngines(showToast = false, force = showToast) {
   try {
-    await refreshEnginesBase()
+    if (force) {
+      await refreshEnginesBase()
+    } else {
+      await ensureEnginesLoaded()
+    }
     if (showToast) {
       const ready = engines.value.filter((item) => item.available).length
       useToastStore().push(
@@ -262,12 +267,14 @@ onMounted(() => {
   gap: 7px;
   padding: 12px 14px;
   position: relative;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-md);
+  border-style: solid;
+  border-width: var(--ink-border-thin);
+  border-color: var(--ink-stroke);
+  border-radius: var(--radius-ink-md);
   background: var(--bg-surface);
   text-align: left;
   cursor: pointer;
-  transition: border-color 0.15s, box-shadow 0.15s, background 0.15s;
+  transition: border-color 0.15s, background 0.15s;
 }
 
 .engine-card:hover {
@@ -302,9 +309,10 @@ onMounted(() => {
 }
 
 .engine-card-active {
-  border-color: var(--accent);
+  border-color: var(--ink-blue);
+  border-width: var(--ink-border-width);
   background: var(--accent-soft);
-  box-shadow: 0 0 0 1px var(--accent) inset;
+  box-shadow: none;
 }
 
 .engine-card-active:hover {
@@ -371,12 +379,10 @@ onMounted(() => {
 
 .dot-ok {
   background: var(--success);
-  box-shadow: 0 0 0 3px var(--success-soft);
 }
 
 .dot-bad {
   background: var(--danger);
-  box-shadow: 0 0 0 3px var(--danger-soft);
 }
 
 .engine-desc {

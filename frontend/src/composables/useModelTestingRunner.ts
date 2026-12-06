@@ -659,8 +659,12 @@ export function useModelTestingRunner(options: UseModelTestingRunnerOptions) {
           discovered_profiles: discoveredProfiles.length ? discoveredProfiles : null,
         })
         if (isUnmounted()) {
+          activeRunId.value = created.id
+          activeHistoryId.value = created.id
+          currentRun.value = created
           workbenchRuns?.setActiveRun('model_testing', created.id)
           workbenchRuns?.setActiveHistory('model_testing', created.id)
+          onSyncToStore()
           return
         }
         if (startGen !== observerGeneration) {
