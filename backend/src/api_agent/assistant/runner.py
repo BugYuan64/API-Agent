@@ -1,8 +1,9 @@
-"""后台多跳智能助手执行管理器：支持原子分叉、无损重放、5 轮上下文截断与工作台主/子 Agent 协同。
+"""后台多跳智能助手执行管理器：基于 LangGraph 状态图、原子分叉、5 轮截断与工作台协同。
 
-职责：管理全站 5 个作用域（console/websocket/tasks/model_testing/workbench）的助手会话后台运行，
-负责工具循环调度、运行态 NDJSON 帧广播、断线重连无损续看、凭据前置脱敏与多轮线程持久化。
-主要依赖：AssistantToolRegistry、AssistantThreadRepository、AgentService、AcceptanceRunManager。
+职责：管理全站 4 个作用域（console/websocket/model_testing/workbench）的助手会话后台运行，
+通过 LangGraph ``StateGraph`` 调度工具循环，负责运行态 NDJSON 帧广播、断线重连无损续看、
+凭据前置脱敏与多轮线程持久化。
+主要依赖：assistant.graph、AssistantToolRegistry、AssistantThreadRepository、AgentService、AcceptanceRunManager。
 边界：临时 API Key 与用户消息中口头提供的测试账号密码仅驻留协程局部内存，
 绝不写入数据库、活跃态或 NDJSON 帧。
 """
@@ -25,8 +26,17 @@ from api_agent.acceptance.multi_agent import (
     run_workbench_collaborative_test,
 )
 from api_agent.acceptance.runner import AcceptanceRunManager
-from api_agent.acceptance.workbench_collab import extract_ephemeral_workbench_credentials
+from api_agent.acceptance.workbench_collab import (
+    extract_ephemeral_workbench_credentials,
+    resolve_effective_user_intent_message,
+)
 from api_agent.agent.service import AgentError, AgentService
+from api_agent.assistant.chat_helpers import (
+    MAX_TOOL_RESULT_CHARS,
+    _stream_completion_turn,
+    build_current_test_tool_payload,
+)
+from api_agent.assistant.graph import AssistantGraphState, run_assistant_graph
 from api_agent.assistant.models import VALID_PAGE_SCOPES, PageScope
 from api_agent.assistant.registry import AssistantToolRegistry, ToolExecutionContext
 from api_agent.assistant.schemas import AssistantRunStartRequest
@@ -52,12 +62,6 @@ from api_agent.memory.global_service import (
 )
 from api_agent.memory.service import ProjectMemoryManager, RetrievedMemoryBundle
 from api_agent.streams.runner import StreamSuiteRunner
-from api_agent.tasks.chat import (
-    MAX_TOOL_RESULT_CHARS,
-    _stream_completion_turn,
-    build_current_test_tool_payload,
-)
-from api_agent.tasks.service import TaskManager
 
 logger = logging.getLogger("api_agent")
 
@@ -85,12 +89,6 @@ _SCOPE_PROMPTS: dict[PageScope, str] = {
         "- 当调用 run_websocket_ai_suite 执行实际测试时，每条非握手拒绝用例都必须通过 send "
         '发送实际数据消息（例如 \'{"type":"ping"}\'、\'{"type":"peers"}\' 或文本消息）'
         "并检验服务端回包，绝不能只做空握手建连。"
-    ),
-    "tasks": (
-        "当前工作台：智能群测（批量接口测试，scope=tasks）。"
-        "你只能调用本页工具：read_current_test_result、run_tasks_ai_suite、"
-        "read_task_sub_case。每个 URL 的测试用例数严格遵循页面配置的 tests_per_url，"
-        "由系统自动执行上限约束，AI 不可覆盖该设置。"
     ),
     "model_testing": (
         "当前工作台：模型测试（scope=model_testing）。"
@@ -139,8 +137,12 @@ _SCOPE_PROMPTS: dict[PageScope, str] = {
         "**严禁在无有效 Token 时盲目执行受保护业务接口导致满屏 401**。\n"
         "4. **阶段 2 — 拿到凭证后指挥子 Agent 执行其余接口测试**：\n"
         "   - 前置登录成功拿到 Token（`has_token=true`）且写权限就绪后，调用 "
-        "`run_workbench_collaborative_test` 指挥子 Agent 批量生成去重测试用例并携带凭证"
-        "一次执行全部目标 URL 与接口（指定用例数时传 `cases_per_endpoint`，仅本轮生效）。\n"
+        "`run_workbench_collaborative_test` 携带凭证一次执行全部目标 URL 与接口。"
+        "默认 `regenerate=false`，只对「未生成用例」的接口首次生成用例；"
+        "「用例生成」未测和「已测试」的接口均直接复用既有去重用例。"
+        "仅当用户明确要求「重新生成接口测试用例」「生成接口测试用例」或指定本轮各接口"
+        "新用例数时才传 `regenerate=true`，先重新生成再执行。仅指定数量时传本轮的 "
+        "`cases_per_endpoint`，要求复用或仅补缺时数量只适用于未生成接口。\n"
         "5. **阶段 3 — 主 Agent LOOP 反思、精准复测与全局总结**：\n"
         "   - 拿到子 Agent 返回的 `failure_diagnostics` 后逐类思考：\n"
         "     * `auth_needed`（401/403）：凭证失效或头/前缀不匹配，"
@@ -172,7 +174,6 @@ _TOOL_STATUS_META: dict[str, tuple[str, str]] = {
     "delete_user_memory": ("reading_data", "正在清理指定记忆"),
     "read_console_sub_case": ("reading_data", "读取接口子用例详情中"),
     "read_websocket_sub_case": ("reading_data", "读取长连接子用例详情中"),
-    "read_task_sub_case": ("reading_data", "读取任务子用例详情中"),
     "read_model_testing_sub_case": ("reading_data", "读取模型探测子用例详情中"),
     "discover_model_testing_models": ("reading_data", "拉取模型清单中"),
     "fill_http_request_form": ("reading_data", "正在将接口参数填入表单"),
@@ -180,7 +181,6 @@ _TOOL_STATUS_META: dict[str, tuple[str, str]] = {
     "fill_model_testing_form": ("reading_data", "正在将模型测试配置填入表单"),
     "run_console_ai_suite": ("testing", "正在执行接口 AI 测试套件"),
     "run_websocket_ai_suite": ("testing", "正在执行长连接 AI 测试套件"),
-    "run_tasks_ai_suite": ("testing", "正在执行批量 AI 测试套件"),
     "run_model_testing_ai_suite": ("testing", "正在执行模型能力探测套件"),
     "inspect_workbench_test_plan": ("reading_data", "主 Agent 正在分析接口依赖与规划测试阶段"),
     "update_workbench_selection": ("reading_data", "正在同步更新工作台目标 URL 与接口勾选状态"),
@@ -435,7 +435,6 @@ class AssistantRunManager:
         threads: AssistantThreadRepository,
         console_runs: ConsoleRunManager,
         stream_suites: StreamSuiteRunner,
-        tasks: TaskManager,
         model_tests: ModelTestManager,
         acceptance_runs: AcceptanceRunManager | None = None,
         knowledge: KnowledgeBaseService | None = None,
@@ -447,7 +446,6 @@ class AssistantRunManager:
         self.threads = threads
         self.console_runs = console_runs
         self.stream_suites = stream_suites
-        self.tasks = tasks
         self.model_tests = model_tests
         self.acceptance_runs = acceptance_runs
         self.knowledge = knowledge
@@ -458,7 +456,6 @@ class AssistantRunManager:
             settings=settings,
             console_runs=console_runs,
             stream_suites=stream_suites,
-            tasks=tasks,
             model_tests=model_tests,
             acceptance_runs=acceptance_runs,
         )
@@ -709,8 +706,7 @@ class AssistantRunManager:
 
         # 二级回退：网关完全不支持 tools 参数，自动注入当前测试快照并退回纯文本流式回答。
         fallback_messages = list(messages)
-        task_record = self.registry._resolve_task_record(ctx)
-        if ctx.current_test is not None or task_record is not None:
+        if ctx.current_test is not None:
             live.append_frame(
                 {
                     "type": "status",
@@ -720,7 +716,7 @@ class AssistantRunManager:
                 }
             )
             snapshot = build_current_test_tool_payload(
-                ctx.current_test, task_record, agent.context, include_body=True
+                ctx.current_test, None, agent.context, include_body=True
             )
             fallback_messages = [
                 messages[0],
@@ -846,8 +842,8 @@ class AssistantRunManager:
             live.history_id = bound_history_id
             if ctx is not None:
                 ctx.history_id = bound_history_id
-                if scope == "tasks":
-                    ctx.task_id = bound_history_id
+                if scope == "workbench":
+                    ctx.primary_workbench_run_id = bound_history_id
 
             # 原子分叉语义：触发测试的用户消息立刻写入新绑定的历史线程，绝不污染原历史线程。
             if latest_user_content and bound_history_id not in persisted_user_histories:
@@ -984,6 +980,9 @@ class AssistantRunManager:
 
         try:
             async with asyncio.timeout(OVERALL_RUN_TIMEOUT_SECONDS):
+                recent_user_msgs = [
+                    str(item.get("content") or "") for item in turns if item.get("role") == "user"
+                ]
                 await _prune_context_on_new_message()
                 live.append_frame({"type": "status", "phase": "thinking", "message": "努力思考中"})
                 try:
@@ -1022,7 +1021,11 @@ class AssistantRunManager:
                             )
                         elif (
                             self.acceptance_runs is not None
-                            and _is_workbench_test_intent(latest_user_content)
+                            and _is_workbench_test_intent(
+                                resolve_effective_user_intent_message(
+                                    latest_user_content, recent_user_msgs
+                                )
+                            )
                             and payload.current_test.get("project_id")
                         ):
                             active_tool_box[0] = "run_workbench_collaborative_test"
@@ -1030,6 +1033,8 @@ class AssistantRunManager:
                                 self.acceptance_runs,
                                 self.database,
                                 {"user_instruction": latest_user_content},
+                                latest_user_message=latest_user_content,
+                                recent_user_messages=recent_user_msgs,
                                 current_test=payload.current_test,
                                 settings_context=payload.settings,
                                 generation_agent=None,
@@ -1167,13 +1172,12 @@ class AssistantRunManager:
                     generation_agent=generation_agent,
                     current_test=payload.current_test,
                     history_id=bound_history_id,
-                    task_id=payload.task_id,
                     settings_context=payload.settings,
-                    base_catalog=payload.base_catalog,
                     ephemeral_api_key=ephemeral_key,
                     ephemeral_workbench_creds=ephemeral_workbench_creds or None,
                     project_memory_hints=(global_mem_block or memory_bundle.subagent_hints())[:900],
                     latest_user_message=safe_latest_user_content,
+                    recent_user_messages=recent_user_msgs,
                     on_run_bound=_handle_run_bound,
                     on_case_done=_record_case_link,
                     on_status=_publish_status,
@@ -1186,26 +1190,29 @@ class AssistantRunManager:
 
                 scoped_tools = self.registry.tools_for_scope(scope)
                 tools_enabled = bool(scoped_tools)
-                final_text = ""
 
-                for _hop in range(MAX_TOOL_HOPS):
-                    active_tools = scoped_tools if tools_enabled else None
-                    turn_text, tool_calls, fell_back = await self._run_completion_turn(
+                async def _graph_completion_turn(
+                    turn_messages: list[ChatMessage],
+                    *,
+                    use_tools: bool,
+                ) -> tuple[str, list[ToolCall], bool]:
+                    active_tools = scoped_tools if use_tools else None
+                    return await self._run_completion_turn(
                         agent,
-                        messages,
+                        turn_messages,
                         _publish_text,
                         payload.model,
                         tools=active_tools,
                         ctx=ctx,
                         live=live,
                     )
-                    if fell_back:
-                        tools_enabled = False
 
-                    if not tool_calls:
-                        final_text = turn_text
-                        break
-
+                async def _graph_execute_tools(
+                    tool_calls: list[ToolCall],
+                    state: AssistantGraphState,
+                ) -> tuple[list[ChatMessage], str | None]:
+                    if state.get("primary_workbench_run_id") and not ctx.primary_workbench_run_id:
+                        ctx.primary_workbench_run_id = state["primary_workbench_run_id"]
                     tool_messages: list[ChatMessage] = []
                     for tc in tool_calls:
                         tool_name = tc.function.name
@@ -1252,29 +1259,22 @@ class AssistantRunManager:
                                 content=_encode_tool_result(cleaned_output),
                             )
                         )
+                    return tool_messages, ctx.primary_workbench_run_id
 
-                    messages.append(
-                        ChatMessage(
-                            role="assistant",
-                            content=turn_text or None,
-                            tool_calls=tool_calls,
-                        )
-                    )
-                    messages.extend(tool_messages)
+                def _graph_after_tools() -> None:
                     live.append_frame(
                         {"type": "status", "phase": "thinking", "message": "努力思考中"}
                     )
-                else:
-                    # 达到最大工具跳数上限后，再执行一次无工具汇总，确保输出清晰结论。
-                    final_text, _, _ = await self._run_completion_turn(
-                        agent,
-                        messages,
-                        _publish_text,
-                        payload.model,
-                        tools=None,
-                        ctx=ctx,
-                        live=live,
-                    )
+
+                graph_result = await run_assistant_graph(
+                    messages=messages,
+                    max_hops=MAX_TOOL_HOPS,
+                    tools_enabled=tools_enabled,
+                    run_completion_turn=_graph_completion_turn,
+                    execute_tool_calls=_graph_execute_tools,
+                    on_after_tools=_graph_after_tools,
+                )
+                final_text = str(graph_result.get("final_text") or "")
 
                 if not final_text:
                     raise AgentError("model_response_error")

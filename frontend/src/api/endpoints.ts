@@ -5,9 +5,6 @@
 
 import { ApiError, readConsoleFrames, readNdjsonStream, request } from './client'
 import type {
-  AgentDiagnosis,
-  AgentRun,
-  AgentRunInput,
   AssistantActiveRunsResponse,
   AssistantLiveFrame,
   AssistantRunStartRequest,
@@ -569,32 +566,3 @@ export const deleteAssistantThread = (scope: PageScope, historyId: string) =>
 
 
 /* ---------- AI 编排 ---------- */
-/** 提交契约、人工授权范围和预算，返回已受理编排任务；30 秒限制仅覆盖管理请求，后续进度由调用方轮询。 */
-export const startAgentRun = (body: AgentRunInput) =>
-  request<AgentRun>('/api/agent/runs', { method: 'POST', body, timeoutMs: 30_000 })
-
-/** 按编排运行 ID 读取完整快照；不自动轮询或过滤迟到响应，管理失败抛 ApiError。 */
-export const getAgentRun = (runId: string) =>
-  request<AgentRun>(`/api/agent/runs/${encodeURIComponent(runId)}`)
-
-/** 提交编排运行取消并返回最新状态；管理请求上限 30 秒，实际终态由后端裁定，失败抛 ApiError。 */
-export const cancelAgentRun = (runId: string) =>
-  request<AgentRun>(`/api/agent/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST', timeoutMs: 30_000 })
-
-/** 删除一次编排运行的证据文件；运行中会以 409 拒绝，须先取消，失败抛 ApiError。 */
-export const deleteAgentRun = (runId: string) =>
-  request<null>(`/api/agent/runs/${encodeURIComponent(runId)}`, { method: 'DELETE' })
-
-/** 按编排 ID 读取 Markdown 报告原文；统一经 request 走超时与 ApiError 归一化。 */
-export const getAgentReport = (runId: string) =>
-  request<string>(`/api/agent/runs/${encodeURIComponent(runId)}/report`, {
-    readResponse: response => response.text(),
-  })
-
-/** 提交已有执行 ID 与契约进行显式 AI 诊断，返回证据和假设；管理链路上限 120 秒，不修改已保存执行结果，失败抛 ApiError。 */
-export const diagnoseExecution = (
-  executionId: string,
-  body: { contract: string | Record<string, unknown> },
-) => request<AgentDiagnosis>(`/api/agent/executions/${encodeURIComponent(executionId)}/diagnose`, {
-  method: 'POST', body, timeoutMs: 120_000,
-})

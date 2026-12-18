@@ -160,7 +160,7 @@ _ALLOWED_LOCAL_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1", "testserv
 def _check_local_api_request_origin(request: Request):
     """拦截针对 `/api/*` 的跨站 CSRF 与回环 DNS Rebinding，兼容无 Origin 的 CLI/MCP 客户端。"""
     path = request.url.path
-    if not (path == "/api" or path.startswith("/api/")) or path == "/api/tasks/generate-document":
+    if not (path == "/api" or path.startswith("/api/")):
         return None
     sec_fetch_site = (request.headers.get("sec-fetch-site") or "").strip().lower()
     if sec_fetch_site == "cross-site":

@@ -1121,16 +1121,49 @@ export interface MemoryRefBlock {
 
 export type AssistantMessageBlock = CaseLinkBlock | MemoryRefBlock
 
+/** ??? AI ?????????? */
+export interface TaskChatMessage {
+  id?: string
+  role: 'user' | 'assistant'
+  content: string
+  blocks?: CaseLinkBlock[]
+  memoryRefs?: MemoryRefBlock[]
+  run_id?: string | null
+}
+
+export type AssistantStatusPhase = 'thinking' | 'reading_data' | 'testing' | 'cooling_down'
+
+export interface AssistantStatusEvent {
+  phase: AssistantStatusPhase
+  message?: string
+  tool?: string
+}
+
+export interface AssistantCurrentTestContext {
+  page: PageScope
+  has_result: boolean
+  request?: Record<string, unknown> | null
+  response?: Record<string, unknown> | null
+  error?: Record<string, unknown> | null
+  session?: Record<string, unknown> | null
+  events?: Array<Record<string, unknown>>
+  task?: Record<string, unknown> | null
+  config?: object | null
+  summary?: object | null
+  active_model?: object | null
+  models_preview?: readonly object[]
+  settings?: Record<string, unknown>
+  draft_endpoints?: Array<Record<string, unknown>>
+}
+
 /** 启动后台 AI 助手运行的请求契约。 */
 export interface AssistantRunStartRequest {
   scope: PageScope
   history_id?: string | null
-  task_id?: string | null
   messages: Array<{ role: 'user' | 'assistant'; content: string }>
   current_test?: Record<string, unknown> | null
   settings?: Record<string, unknown> | null
   model?: string | null
-  base_catalog?: unknown | null
   ephemeral_api_key?: string | null
 }
 

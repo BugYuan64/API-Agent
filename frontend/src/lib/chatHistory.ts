@@ -4,7 +4,6 @@ import type { CaseLinkBlock, CaseLinkTone, MemoryRefBlock, PageScope } from '@/a
 const VALID_SCOPES: ReadonlySet<string> = new Set<PageScope>([
   'console',
   'websocket',
-  'tasks',
   'model_testing',
   'workbench',
 ])

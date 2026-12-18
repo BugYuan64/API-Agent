@@ -1368,6 +1368,49 @@ describe('Project homepage and Hoppscotch acceptance workbench', () => {
     expect(failurePanel.text()).toContain('CRM 节点 B')
   })
 
+  it('keeps generated and tested cases while a partial run generates only missing cases', async () => {
+    routeState.path = '/projects/proj-crm-1'
+    const [generated, tested, missing] = SAMPLE_ENDPOINTS
+    const saved = [
+      { ...SAMPLE_CASES[0], id: 'case-login', endpoint_key: generated.key },
+      SAMPLE_CASES[0],
+    ]
+    wbMocks.listProjectCases.mockResolvedValue(saved)
+    const wrapper = track(
+      mount(ProjectWorkbenchView, {
+        global: { plugins: [createPinia()], stubs: { Teleport: true, TaskChat: true } },
+      }),
+    )
+    await flushPromises()
+    const chat = wrapper.findComponent(TaskChat).vm
+    const feed = wrapper.findComponent({ name: 'MultiUrlResultsFeed' })
+    const target = 'tgt-order-a'
+    chat.$emit('workbench-case-result', {
+      target_url_id: target, endpoint_key: tested.key, case_id: saved[1].id, status: 'passed',
+    })
+    await flushPromises()
+    expect(feed.props('cases')).toEqual(saved)
+    const progress = {
+      phase: 'generating' as const, endpoint_key: missing.key, status: 'generating' as const,
+      generated_count: 1, target_count: 3,
+    }
+    chat.$emit('endpoint-progress', progress)
+    await flushPromises()
+    expect(feed.props('endpointProgress')).toEqual({ [missing.key]: progress })
+    expect(feed.props('cases')).toEqual(saved)
+    expect(feed.props('urlSummaries')).toMatchObject({
+      [target]: { endpoints: [{ endpoint_key: tested.key, cases: [{ status: 'passed' }] }] },
+    })
+
+    for (const ep of [generated, tested]) {
+      chat.$emit('endpoint-progress', {
+        phase: 'testing', endpoint_key: ep.key, target_url_id: target, status: 'testing', done_cases: 0,
+      })
+    }
+    await flushPromises()
+    expect(feed.props('cases')).toEqual(saved)
+  })
+
   it('lists uploaded docs chronologically, filters checked endpoints, renders SVG charts, and fills quick prompts without auto-sending', async () => {
     const pinia = createPinia()
     setActivePinia(pinia)
@@ -1552,6 +1595,8 @@ describe('Project homepage and Hoppscotch acceptance workbench', () => {
     expect(mainPrompt?.label).toBe('测试选中接口')
     expect(mainPrompt?.primary).toBe(true)
     expect(mainPrompt?.autoSend).toBe(false)
+    expect(mainPrompt?.prompt).toContain('复用已有用例')
+    expect(mainPrompt?.prompt).toContain('未生成用例')
     expect(mainPrompt?.prompt).toContain('不重复测试用例')
     expect(wbQuickPrompts.find(p => p.id === 'step-1-generate-cases')).toBeUndefined()
     expect(wbQuickPrompts.find(p => p.id === 'step-2-execute-tests')).toBeUndefined()
@@ -3043,5 +3088,248 @@ describe('Project homepage and Hoppscotch acceptance workbench', () => {
     await flushPromises()
     expect(wbMocks.deleteProjectCasesBatch).toHaveBeenCalledWith('proj-crm-1', [epList.key])
     expect(wrapper.find('[data-testid="test-result-charts"]').exists()).toBe(false)
+  })
+
+  it('refreshes parent run in-place on run_updated form_patch without wiping untouched endpoints and syncs allowWrites on run-completed', async () => {
+    const epOk = {
+      ...SAMPLE_CATALOG_DETAIL.endpoints[0],
+      key: 'GET /api/customer/list',
+      method: 'GET' as const,
+      path: '/api/customer/list',
+      service_key: 'crm-java',
+      service_name: 'CRM Java',
+      summary: '客户列表',
+    }
+    const epFlaky = {
+      ...SAMPLE_CATALOG_DETAIL.endpoints[0],
+      key: 'POST /api/user/login',
+      method: 'POST' as const,
+      path: '/api/user/login',
+      service_key: 'crm-java',
+      service_name: 'CRM Java',
+      summary: '用户登录',
+    }
+    const javaTarget = {
+      id: 't-java',
+      project_id: 'proj-crm-1',
+      service_key: 'crm-java',
+      service_name: 'CRM Java',
+      label: 'CRM Java',
+      base_url: 'http://127.0.0.1:8081',
+      environment_id: 'env-1',
+      source: 'openapi' as const,
+      selected: true,
+      sort_order: 0,
+      bound: true,
+      endpoint_count: 2,
+      created_at: '2026-12-06T00:00:00Z',
+      updated_at: '2026-12-06T00:00:00Z',
+    }
+    const initialRun: AcceptanceRunDetail = {
+      ...SAMPLE_RUN_DETAIL,
+      id: 'run-merge-1',
+      project_id: 'proj-crm-1',
+      status: 'completed',
+      verdict: 'failed',
+      url_summaries: [
+        {
+          target_url_id: 't-java',
+          service_key: 'crm-java',
+          service_name: 'CRM Java',
+          label: 'CRM Java',
+          base_url: 'http://127.0.0.1:8081',
+          status: 'completed',
+          verdict: 'failed',
+          passed: 1,
+          failed: 1,
+          skipped: 0,
+          insufficient_evidence: 0,
+          total_cases: 2,
+          endpoint_count: 2,
+          endpoints: [
+            {
+              endpoint_key: epOk.key,
+              method: 'GET',
+              path: '/api/customer/list',
+              summary: '客户列表',
+              status: 'passed',
+              http_status: 200,
+              latency_ms: 15,
+              passed: 1,
+              failed: 0,
+              skipped: 0,
+              insufficient_evidence: 0,
+              cases: [
+                {
+                  case_id: 'c-ok',
+                  case_name: '列表正常',
+                  category: 'functional',
+                  status: 'passed',
+                  http_status: 200,
+                  latency_ms: 15,
+                  rounds: [],
+                },
+              ],
+            },
+            {
+              endpoint_key: epFlaky.key,
+              method: 'POST',
+              path: '/api/user/login',
+              summary: '用户登录',
+              status: 'failed',
+              http_status: 500,
+              latency_ms: 20,
+              passed: 0,
+              failed: 1,
+              skipped: 0,
+              insufficient_evidence: 0,
+              cases: [
+                {
+                  case_id: 'c-flaky-1',
+                  case_name: '登录失败',
+                  category: 'functional',
+                  status: 'failed',
+                  http_status: 500,
+                  latency_ms: 20,
+                  rounds: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+    const mergedRun: AcceptanceRunDetail = {
+      ...initialRun,
+      verdict: 'passed',
+      url_summaries: [
+        {
+          ...initialRun.url_summaries[0],
+          verdict: 'passed',
+          passed: 2,
+          failed: 0,
+          endpoints: [
+            initialRun.url_summaries[0].endpoints[0],
+            {
+              ...initialRun.url_summaries[0].endpoints[1],
+              status: 'passed',
+              http_status: 200,
+              passed: 1,
+              failed: 0,
+              cases: [
+                {
+                  case_id: 'c-flaky-2',
+                  case_name: '登录复测通过',
+                  category: 'functional',
+                  status: 'passed',
+                  http_status: 200,
+                  latency_ms: 12,
+                  rounds: [],
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    }
+
+    routeState.params = { projectId: 'proj-crm-1' }
+    routeState.path = '/projects/proj-crm-1'
+    routeState.query = {}
+    clientMocks.request.mockResolvedValue({ ...SAMPLE_PROJECT, id: 'proj-crm-1' })
+    endpointMocks.listEnvironments.mockResolvedValue({ items: [], page: { total: 0, limit: 50, offset: 0, has_more: false } })
+    wbMocks.listProjectOverviews.mockResolvedValue({
+      items: [{ ...SAMPLE_OVERVIEW, id: 'proj-crm-1' }],
+      page: { total: 1, limit: 100, offset: 0, has_more: false },
+    })
+    wbMocks.listProjectCatalogs.mockResolvedValue([SAMPLE_CATALOG_SUMMARY])
+    wbMocks.getProjectCatalog.mockResolvedValue({
+      ...SAMPLE_CATALOG_DETAIL,
+      endpoints: [epOk, epFlaky],
+    })
+    wbMocks.listProjectCases.mockResolvedValue([
+      { ...SAMPLE_CASES[0], id: 'c-ok', endpoint_key: epOk.key },
+      { ...SAMPLE_CASES[0], id: 'c-flaky-2', endpoint_key: epFlaky.key },
+    ])
+    wbMocks.listAcceptanceRuns.mockResolvedValue([
+      { ...SAMPLE_RUN_SUMMARY, id: initialRun.id, status: 'completed', verdict: 'failed' },
+    ])
+    wbMocks.getAcceptanceRun.mockResolvedValueOnce(initialRun).mockResolvedValue(mergedRun)
+    wbMocks.listProjectTargets.mockResolvedValue([javaTarget])
+    wbMocks.getProjectSkills.mockResolvedValue({
+      system_skills: [],
+      project_skills: [],
+      active_skills: [],
+    })
+    wbMocks.getProjectConfig
+      .mockResolvedValueOnce({
+        schema_version: '1',
+        project_id: 'proj-crm-1',
+        allow_writes: false,
+        test_account: null,
+        test_accounts: [],
+        has_runtime_token: false,
+        workbench_selection: { unchecked_endpoints_by_url: {} },
+        updated_at: null,
+      })
+      .mockResolvedValue({
+        schema_version: '1',
+        project_id: 'proj-crm-1',
+        allow_writes: true,
+        test_account: null,
+        test_accounts: [],
+        has_runtime_token: false,
+        workbench_selection: { unchecked_endpoints_by_url: {} },
+        updated_at: null,
+      })
+
+    const wrapper = track(
+      mount(ProjectWorkbenchView, {
+        global: {
+          plugins: [createPinia()],
+          stubs: {
+            Teleport: true,
+            TaskChat: {
+              name: 'TaskChat',
+              template: '<div data-testid="task-chat-stub" />',
+              emits: [
+                'busy',
+                'select-case',
+                'run-bound',
+                'run-completed',
+                'apply-form-patch',
+                'select-memory-ref',
+                'endpoint-progress',
+                'workbench-case-result',
+              ],
+            },
+          },
+        },
+      }),
+    )
+    await flushPromises()
+
+    const allowWritesInput = () =>
+      wrapper.find('[data-testid="toggle-allow-writes"] input').element as HTMLInputElement
+    expect(allowWritesInput().checked).toBe(false)
+
+    // Emit run_updated form_patch after in-place retry merge -> both endpoints remain present & updated
+    wrapper.findComponent({ name: 'TaskChat' }).vm.$emit('apply-form-patch', {
+      action: 'run_updated',
+      project_id: 'proj-crm-1',
+      run_id: initialRun.id,
+      retried_endpoint_keys: [epFlaky.key],
+    })
+    await flushPromises()
+    expect(wrapper.text()).toContain('列表正常')
+    expect(wrapper.text()).toContain('登录复测通过')
+
+    // Emit run-completed -> syncs allowWrites from persisted project config
+    wrapper.findComponent({ name: 'TaskChat' }).vm.$emit('run-completed', {
+      scope: 'workbench',
+      historyId: initialRun.id,
+    })
+    await flushPromises()
+    expect(allowWritesInput().checked).toBe(true)
   })
 })

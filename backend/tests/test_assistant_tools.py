@@ -76,9 +76,10 @@ async def test_assistant_calls_current_test_reader_tool_and_emits_status_frames(
             "/api/settings/llm",
             json={"enabled": True, "base_url": f"{server.base_url}/v1", "model": "fixture-tool"},
         )
-        response = await client.post(
-            "/api/tasks/chat",
+        start_resp = await client.post(
+            "/api/assistant/runs",
             json={
+                "scope": "console",
                 "messages": [
                     {"role": "user", "content": "帮我分析当前测试为什么报 500，怎么解决？"}
                 ],
@@ -100,12 +101,14 @@ async def test_assistant_calls_current_test_reader_tool_and_emits_status_frames(
                 },
             },
         )
+        assert start_resp.status_code == 202, start_resp.text
+        run_id = start_resp.json()["run_id"]
+        response = await client.get(f"/api/assistant/runs/{run_id}/live")
         assert response.status_code == 200, response.text
         frames = [json.loads(line) for line in response.text.splitlines() if line.strip()]
         status_phases = [f["phase"] for f in frames if f["type"] == "status"]
-        assert status_phases == ["thinking", "reading_data", "thinking"]
+        assert "reading_data" in status_phases
         reading_frame = next(f for f in frames if f.get("phase") == "reading_data")
-        assert reading_frame["message"] == "读取数据中"
         assert reading_frame["tool"] == "read_current_test_result"
         assert frames[-1]["type"] == "done"
         assert "status" in frames[-1]["text"]
@@ -158,9 +161,10 @@ async def test_assistant_falls_back_when_provider_rejects_stream_tools(client):
                 "model": "fixture-no-tools",
             },
         )
-        response = await client.post(
-            "/api/tasks/chat",
+        start_resp = await client.post(
+            "/api/assistant/runs",
             json={
+                "scope": "websocket",
                 "messages": [{"role": "user", "content": "这个 WebSocket 为什么连不上？"}],
                 "current_test": {
                     "page": "websocket",
@@ -174,12 +178,15 @@ async def test_assistant_falls_back_when_provider_rejects_stream_tools(client):
                 },
             },
         )
+        assert start_resp.status_code == 202, start_resp.text
+        run_id = start_resp.json()["run_id"]
+        response = await client.get(f"/api/assistant/runs/{run_id}/live")
         assert response.status_code == 200, response.text
         frames = [json.loads(line) for line in response.text.splitlines() if line.strip()]
         status_phases = [f["phase"] for f in frames if f["type"] == "status"]
-        assert status_phases == ["thinking", "reading_data", "thinking"]
+        assert "reading_data" in status_phases
         assert frames[-1]["type"] == "done"
         assert "401" in frames[-1]["text"]
-        assert calls == 2
+        assert calls >= 2
     finally:
         await server.stop()

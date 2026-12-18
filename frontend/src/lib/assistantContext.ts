@@ -2,8 +2,8 @@
  * 构造发送给智能助手 Agent 的当前测试页实时数据快照，
  * 在浏览器侧先行脱敏敏感请求头、URL 凭据并截断超大响应体，配合后端二次清洗确保零凭据泄漏。
  */
-import type { AssistantCurrentTestContext, TaskRecord } from '@/api/tasks'
 import type {
+  AssistantCurrentTestContext,
   ConsoleResult,
   ConsoleSseEvent,
   ModelProfile,
@@ -35,21 +35,6 @@ export interface WebSocketContextSettings {
   cooldownMs?: number
 }
 
-export interface TaskContextSettings {
-  testsPerUrl?: number
-  allowWrites?: boolean
-  observationMs?: number
-  wallTimeSeconds?: number
-  cooldownMs?: number
-}
-
-export interface TaskDraftEndpointSummary {
-  method: string
-  path: string
-  protocol: string
-  name?: string
-}
-
 export interface ConsoleTestContext extends AssistantCurrentTestContext {
   page: 'console'
   settings?: Record<string, unknown>
@@ -58,12 +43,6 @@ export interface ConsoleTestContext extends AssistantCurrentTestContext {
 export interface WebSocketTestContext extends AssistantCurrentTestContext {
   page: 'websocket'
   settings?: Record<string, unknown>
-}
-
-export interface TaskTestContext extends AssistantCurrentTestContext {
-  page: 'tasks'
-  settings?: Record<string, unknown>
-  draft_endpoints?: Array<Record<string, unknown>>
 }
 
 export interface ModelTestingContextModelPreview {
@@ -161,7 +140,6 @@ export interface WorkbenchNodeContext {
 export type AnyAssistantTestContext =
   | ConsoleTestContext
   | WebSocketTestContext
-  | TaskTestContext
   | ModelTestingContext
   | WorkbenchNodeContext
 
@@ -242,17 +220,6 @@ function serializeWebSocketSettings(settings?: WebSocketContextSettings): Record
   if (settings.connectTimeoutMs !== undefined) out.connect_timeout_ms = settings.connectTimeoutMs
   if (settings.maxDurationMs !== undefined) out.max_duration_ms = settings.maxDurationMs
   if (settings.pingIntervalMs !== undefined) out.ping_interval_ms = settings.pingIntervalMs
-  if (settings.cooldownMs !== undefined) out.cooldown_ms = settings.cooldownMs
-  return Object.keys(out).length ? out : undefined
-}
-
-function serializeTaskSettings(settings?: TaskContextSettings): Record<string, unknown> | undefined {
-  if (!settings) return undefined
-  const out: Record<string, unknown> = {}
-  if (settings.testsPerUrl !== undefined) out.tests_per_url = settings.testsPerUrl
-  if (settings.allowWrites !== undefined) out.allow_writes = settings.allowWrites
-  if (settings.observationMs !== undefined) out.observation_ms = settings.observationMs
-  if (settings.wallTimeSeconds !== undefined) out.wall_time_seconds = settings.wallTimeSeconds
   if (settings.cooldownMs !== undefined) out.cooldown_ms = settings.cooldownMs
   return Object.keys(out).length ? out : undefined
 }
@@ -441,76 +408,6 @@ export function buildWebSocketTestContext(params: {
       elapsed_ms: event.elapsed_ms,
       data: clipText(event.data, 350),
     })),
-    ...extra,
-  }
-}
-
-/** 构造智能群测页的当前运行快照。 */
-export function buildTaskTestContext(params: {
-  origin: string
-  run: TaskRecord | null
-  resultsCleared: boolean
-  draftEndpointCount: number
-  draftCaseCount: number
-  settings?: TaskContextSettings
-  draftEndpoints?: TaskDraftEndpointSummary[]
-}): TaskTestContext {
-  const settings = serializeTaskSettings(params.settings)
-  const draftEndpoints = params.draftEndpoints?.slice(0, 50).map((endpoint) => ({
-    method: endpoint.method,
-    path: endpoint.path,
-    protocol: endpoint.protocol,
-    ...(endpoint.name ? { name: endpoint.name } : {}),
-  }))
-  const extra: Pick<TaskTestContext, 'settings' | 'draft_endpoints'> = {
-    ...(settings ? { settings } : {}),
-    ...(draftEndpoints ? { draft_endpoints: draftEndpoints } : {}),
-  }
-
-  if (!params.run || params.resultsCleared) {
-    return {
-      page: 'tasks',
-      has_result: false,
-      request: {
-        origin: redactSnapshotUrl(params.origin),
-        draft_endpoints: params.draftEndpointCount,
-        draft_cases: params.draftCaseCount,
-      },
-      task: null,
-      ...extra,
-    }
-  }
-  return {
-    page: 'tasks',
-    has_result: true,
-    request: { origin: redactSnapshotUrl(params.run.snapshot.origin || params.origin) },
-    task: {
-      id: params.run.id,
-      title: params.run.title ?? null,
-      status: params.run.status,
-      stage: params.run.stage,
-      error_kind: params.run.error_kind,
-      total_cases: params.run.snapshot.cases.length,
-      recorded_cases: params.run.results.length,
-      summary: clipText(params.run.summary, 2500),
-      results: params.run.results.slice(0, 30).map((item) => {
-        const evidence = item.evidence as Record<string, unknown> | undefined
-        const evResp = evidence?.response as Record<string, unknown> | undefined
-        return {
-          index: item.index,
-          name: item.name,
-          protocol: item.protocol,
-          status: item.status,
-          reason: item.reason ?? null,
-          failed_assertions: item.assertions.filter((a) => a.passed !== true).slice(0, 6),
-          extracted: item.extracted?.slice(0, 6) ?? [],
-          http_status: evResp?.status ?? null,
-          error_kind: evidence?.error_kind ?? null,
-          response_preview:
-            typeof evResp?.body === 'string' ? clipText(evResp.body, 500) : null,
-        }
-      }),
-    },
     ...extra,
   }
 }

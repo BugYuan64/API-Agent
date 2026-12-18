@@ -25,21 +25,9 @@ const endpointMocks = vi.hoisted(() => ({
   cancelAssistantRun: vi.fn(),
 }))
 
-const taskMocks = vi.hoisted(() => ({
-  chatWithAssistant: vi.fn(),
-}))
-
 vi.mock('@/api/endpoints', () => ({
   ...endpointMocks,
 }))
-
-vi.mock('@/api/tasks', async importOriginal => {
-  const actual = await importOriginal<typeof import('@/api/tasks')>()
-  return {
-    ...actual,
-    chatWithAssistant: taskMocks.chatWithAssistant,
-  }
-})
 
 function deferred<T = unknown>() {
   let resolve!: (value: T | PromiseLike<T>) => void
@@ -122,7 +110,6 @@ beforeEach(() => {
     run_id: 'asst-1',
     status: 'cancelled',
   })
-  taskMocks.chatWithAssistant.mockResolvedValue('')
 })
 
 afterEach(() => {
@@ -691,7 +678,7 @@ describe('assistant-chat-api', () => {
     expect(endpointMocks.cancelAssistantRun).not.toHaveBeenCalled()
   })
 
-  it('TaskChat migrates legacy localStorage transcript when server thread is empty and falls back on 404/405', async () => {
+  it('TaskChat migrates legacy localStorage transcript when server thread is empty and surfaces errors cleanly', async () => {
     window.localStorage.setItem(
       'api-agent.chat.websocket.ws-old',
       JSON.stringify([
@@ -708,9 +695,7 @@ describe('assistant-chat-api', () => {
       active_run_id: null,
       messages: [],
     })
-    endpointMocks.startAssistantRun.mockRejectedValue(new ApiError(404, 'not_found', 'Not found'))
-    endpointMocks.followAssistantRun.mockRejectedValue(new Error('Should not follow after 404'))
-    taskMocks.chatWithAssistant.mockResolvedValue('兼容回退回复')
+    endpointMocks.startAssistantRun.mockRejectedValue(new ApiError(500, 'assistant_run_failed', '服务异常'))
 
     const { wrapper } = mountChat({ scope: 'websocket', executionId: 'ws-old' })
     await flushPromises()
@@ -725,14 +710,12 @@ describe('assistant-chat-api', () => {
       ],
     })
 
-    // Sending gracefully falls back to chatWithAssistant when /api/assistant/runs returns 404
+    // Sending surfaces ApiError cleanly without falling back to deleted /api/tasks/chat
     await wrapper.find('textarea').setValue('再问一句')
     await wrapper.find('form.composer').trigger('submit')
     await flushPromises()
 
-    expect(taskMocks.chatWithAssistant).toHaveBeenCalledTimes(1)
-    const turns = wrapper.findAll('article.chat-turn')
-    expect(turns.at(-1)?.find('.ai-md').text()).toBe('兼容回退回复')
+    expect(wrapper.text()).toContain('服务异常')
   })
 
   it('TaskChat auto-attaches to thread active_run_id when switching history and supports explicit cancelRun', async () => {
@@ -747,7 +730,7 @@ describe('assistant-chat-api', () => {
 
     endpointMocks.getAssistantThread.mockImplementation(async (_scope: string, historyId: string) => ({
       id: `thr-${historyId}`,
-      scope: 'tasks',
+      scope: 'workbench',
       history_id: historyId,
       title: null,
       active_run_id: historyId === 'task-running' ? 'asst-live-9' : null,

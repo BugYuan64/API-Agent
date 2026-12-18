@@ -6,7 +6,6 @@ export const COPY = {
     projects: '首页展示',
     workbench: '工作台',
     singleTests: '单点测试',
-    intelligentTests: '智能群测',
     modelTesting: '大模型测试',
     records: '记录',
     settings: '设置',
@@ -21,7 +20,6 @@ export const COPY = {
     workbench: '多 URL 项目测试与验收工作台：支持文档导入与本机项目路径扫描；顶部勾选多个服务节点 URL，中央纵向滚动查看 URL → 接口 → 实时用例进度与结果，右侧联动主/子 Agent 规划、鉴权协商与证据解读。',
     request: '发送单条 HTTP 与 SSE 流式请求，支持 URL 前缀、请求头/正文编辑、响应与事件流检查、历史回放及 Agent 辅助测试。',
     websocket: '开展 WebSocket 实时双向连接测试，支持请求头与子协议配置、预设消息发送、逐帧收发时间线、跨页保活及 Agent 多轮测试。',
-    intelligentTests: '上传接口文档或分析本机项目源码生成批量用例，支持审核编辑、依赖链执行、AI 诊断总结与 Markdown 报告导出。',
     modelTesting: '发现并并发探测多协议模型服务，验证流式首字延迟、工具调用、结构化输出与多模态能力，并生成持久化能力矩阵。',
     executionResults: '集中汇总接口请求、实时测试、工作台保存的项目列表与大模型测试记录，支持分类筛选、证据回看与快速返回工作台。',
     systemSettings: '配置大模型服务、向量知识库、测试 Skill、Agent 全局记忆、执行引擎（原生/Postman）、工作台默认参数及外观动效。',
@@ -45,7 +43,6 @@ export const COPY = {
   },
   empty: {
     consoleResponse: '发送请求后在这里查看响应正文。',
-    taskResults: '上传文档并开始测试，逐条结果和 AI 总结将在这里显示。',
   },
   errors: {
     historyLoad: '历史加载失败',

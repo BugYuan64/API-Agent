@@ -44,7 +44,6 @@ const SCOPE_LABELS: Record<string, string> = {
   console: COPY.navigation.request,
   websocket: COPY.navigation.websocket,
   model_testing: COPY.navigation.modelTesting,
-  tasks: COPY.navigation.intelligentTests,
 }
 
 const busyIds = ref<Set<string>>(new Set())

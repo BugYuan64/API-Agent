@@ -1,12 +1,11 @@
 """Regression tests for CRM full-test audit findings A.1 through A.7."""
 
-import asyncio
 import json
 import time
 from pathlib import Path
 
 import pytest
-from fastapi import FastAPI, Header, WebSocket
+from fastapi import FastAPI, WebSocket
 from fastapi.responses import JSONResponse
 from support.local_server import LocalServer
 
@@ -259,97 +258,6 @@ async def test_ws_ai_suite_persists_assertion_failure_after_cache_eviction(app):
         assert reloaded["case_links"][0]["status"] == "failed"
         assert reloaded["case_links"][0]["tone"] == "danger"
         assert reloaded["case_links"][0].get("notes")
-    finally:
-        await server.stop()
-
-
-async def test_task_static_token_direct_rerun_and_runtime_headers(client, app):
-    """A.6: Static token task reruns directly without sending [REDACTED] and keeps disk clean."""
-    target_app = FastAPI()
-    seen_tokens: list[str | None] = []
-
-    @target_app.get("/api/protected")
-    async def protected(token: str | None = Header(default=None)):
-        seen_tokens.append(token)
-        if token == "live-secret-token-xyz":
-            return JSONResponse({"ok": True})
-        if token == "rotated-secret-token-456":
-            return JSONResponse({"ok": True, "rotated": True})
-        return JSONResponse({"ok": False}, status_code=401)
-
-    server = await LocalServer(target_app).start()
-    try:
-        catalog = {
-            "title": "静态 Token 重测验证",
-            "cases": [
-                {
-                    "name": "受保护接口",
-                    "method": "GET",
-                    "path": "/api/protected",
-                    "headers": {"token": "live-secret-token-xyz"},
-                    "assertions": [{"kind": "status", "expected": 200}],
-                }
-            ],
-        }
-        start_resp = await client.post(
-            "/api/tasks",
-            json={"origin": server.base_url, "allow_writes": False, "catalog": catalog},
-        )
-        assert start_resp.status_code == 202
-        first_id = start_resp.json()["id"]
-        async with asyncio.timeout(10):
-            while True:
-                first_rec = (await client.get(f"/api/tasks/{first_id}")).json()
-                if first_rec["status"] not in {"queued", "running"}:
-                    break
-                await asyncio.sleep(0.02)
-        assert first_rec["results"][0]["status"] == "passed"
-        assert first_rec["snapshot"]["cases"][0]["headers"]["token"] == "[REDACTED]"
-        assert "live-secret-token-xyz" not in json.dumps(first_rec)
-
-        # 1) Direct rerun WITHOUT case_edits restores in-memory secret cleanly
-        rerun1 = await client.post(
-            f"/api/tasks/{first_id}/rerun",
-            json={"origin": server.base_url, "allow_writes": False},
-        )
-        assert rerun1.status_code == 202
-        rerun1_id = rerun1.json()["id"]
-        async with asyncio.timeout(10):
-            while True:
-                rec1 = (await client.get(f"/api/tasks/{rerun1_id}")).json()
-                if rec1["status"] not in {"queued", "running"}:
-                    break
-                await asyncio.sleep(0.02)
-        assert rec1["results"][0]["status"] == "passed"
-        assert rec1["snapshot"]["cases"][0]["headers"]["token"] == "[REDACTED]"
-        assert "live-secret-token-xyz" not in json.dumps(rec1)
-
-        # 2) Simulate restart (clear ephemeral cache) + rerun with runtime_headers
-        app.state.tasks._ephemeral_headers.clear()
-        rerun2 = await client.post(
-            f"/api/tasks/{first_id}/rerun",
-            json={
-                "origin": server.base_url,
-                "allow_writes": False,
-                "runtime_headers": {"token": "rotated-secret-token-456"},
-            },
-        )
-        assert rerun2.status_code == 202
-        rerun2_id = rerun2.json()["id"]
-        async with asyncio.timeout(10):
-            while True:
-                rec2 = (await client.get(f"/api/tasks/{rerun2_id}")).json()
-                if rec2["status"] not in {"queued", "running"}:
-                    break
-                await asyncio.sleep(0.02)
-        assert rec2["results"][0]["status"] == "passed"
-        assert rec2["snapshot"]["cases"][0]["headers"]["token"] == "[REDACTED]"
-        assert "rotated-secret-token-456" not in json.dumps(rec2)
-        assert seen_tokens == [
-            "live-secret-token-xyz",
-            "live-secret-token-xyz",
-            "rotated-secret-token-456",
-        ]
     finally:
         await server.stop()
 

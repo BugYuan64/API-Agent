@@ -15,6 +15,7 @@ from typing import Any
 
 import yaml
 
+from api_agent.acceptance.generators import _valid_value_for_schema
 from api_agent.infrastructure.live import reject_non_finite_json
 from api_agent.projects.catalog_schemas import (
     CatalogDiffItem,
@@ -27,8 +28,13 @@ from api_agent.projects.catalog_schemas import (
     SecurityFinding,
     normalize_target_base_url,
 )
-from api_agent.projects.source import SourceSnapshot
-from api_agent.tasks.documents import DocumentLoader, document_server, resolve, sample
+from api_agent.projects.openapi_utils import DocumentLoader, document_server, resolve, sample
+from api_agent.projects.source import (
+    AUTH_HEADERS,
+    SourceEndpoint,
+    SourceSnapshot,
+    source_service_folder,
+)
 
 HTTP_METHODS = {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
 _PATH_PARAM_RE = re.compile(r"\{([^}]+)\}")
@@ -68,23 +74,14 @@ def endpoint_key(method: str, path: str, *, service_key: str | None = None) -> s
     return base
 
 
-_GENERIC_SOURCE_DIRS = frozenset(
-    {
-        "src",
-        "app",
-        "backend",
-        "api",
-        "routes",
-        "routers",
-        "controllers",
-        "server",
-        "pkg",
-        "internal",
-        "cmd",
-        "lib",
-        "main",
-    }
+_NON_BACKEND_EXTENSIONS = frozenset(
+    ".md .txt .json .yaml .yml .toml .ini .conf .properties .xml .html .css .scss .svg "
+    ".vue .svelte .jsx .tsx".split()
 )
+_NON_BACKEND_FOLDERS = frozenset(
+    {"frontend", "crm-frontend", "web", "ui", "client", "public", "static", "docs"}
+)
+_COMMENT_PREFIXES = ("//", "*", "/*", "#", "--", "<!--", '"""', "'''")
 
 
 def _normalize_service_key(raw: str) -> str:
@@ -206,9 +203,120 @@ def discover_openapi_services(
     return [DiscoveredService(**item) for item in grouped.values()]
 
 
+def _config_mapping(text: str) -> dict[str, Any]:
+    """Ignore unparseable optional configuration without failing the route import."""
+    try:
+        data = yaml.load(text, Loader=DocumentLoader)
+    except (ValueError, TypeError, RecursionError, yaml.YAMLError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _valid_port(value: Any) -> int | None:
+    if not isinstance(value, (int, str)) or not re.fullmatch(r"[0-9]{1,5}", str(value)):
+        return None
+    port = int(value)
+    return port if 0 < port <= 65535 else None
+
+
+def _published_port(entry: Any) -> int | None:
+    """Accept only explicit TCP host-to-container mappings, never container-only ports."""
+    if isinstance(entry, dict):
+        if entry.get("protocol", "tcp") != "tcp" or not _valid_port(entry.get("target")):
+            return None
+        return _valid_port(entry.get("published"))
+    if isinstance(entry, str):
+        match = re.fullmatch(
+            r"(?:(?:[0-9.]+|\[[0-9a-fA-F:]+\]):)?([0-9]+):([0-9]+)(?:/tcp)?", entry.strip()
+        )
+        if match and _valid_port(match[2]):
+            return _valid_port(match[1])
+    return None
+
+
+def _application_ports(filename: str, text: str) -> set[int]:
+    if filename.endswith(".properties"):
+        values = re.findall(r"(?m)^\s*server\.port\s*[:=]\s*(\d+)\s*$", text)
+    else:
+        data = _config_mapping(text)
+        values = [data.get("server.port")]
+        if isinstance(data.get("server"), dict):
+            values.append(data["server"].get("port"))
+    return {port for value in values if (port := _valid_port(value))}
+
+
+def _attach_source_targets(
+    services: dict[str, dict[str, Any]], snapshot: SourceSnapshot, project_name: str
+) -> None:
+    """Match service folders before Compose names and keep Spring fallbacks service-local."""
+    aliases = {key: key for key in services}
+    if set(services) == {"default"}:
+        # Single-service catalogs retain the default key even in a named source folder.
+        aliases[_normalize_service_key(project_name)] = "default"
+        aliases[_normalize_service_key(services["default"]["service_name"])] = "default"
+        for endpoint in snapshot.endpoints:
+            folder = source_service_folder(endpoint.file)
+            if not folder:
+                parts = PurePosixPath(endpoint.file.replace("\\", "/")).parts
+                folder = parts[0] if len(parts) > 1 else ""
+            aliases[_normalize_service_key(folder)] = "default"
+
+    published: dict[str, dict[int, None]] = {key: {} for key in services}
+    fallback: dict[str, set[int]] = {key: set() for key in services}
+    for source in snapshot.files:
+        path = PurePosixPath(source.path.replace("\\", "/"))
+        filename = path.name.lower()
+        if filename in {"application.yml", "application.yaml", "application.properties"}:
+            folder = source_service_folder(source.path)
+            key = aliases.get(_normalize_service_key(folder))
+            if key:
+                fallback[key].update(_application_ports(filename, source.content))
+            continue
+        if filename not in {
+            "docker-compose.yml",
+            "docker-compose.yaml",
+            "compose.yml",
+            "compose.yaml",
+        }:
+            continue
+        compose = _config_mapping(source.content).get("services")
+        if not isinstance(compose, dict):
+            continue
+        for name, spec in compose.items():
+            if not isinstance(spec, dict) or not isinstance(spec.get("ports"), list):
+                continue
+            build = spec.get("build")
+            context = build.get("context") if isinstance(build, dict) else build
+            key = None
+            if isinstance(context, str) and context.strip():
+                folder = (path.parent / context.strip().replace("\\", "/")).name
+                key = aliases.get(_normalize_service_key(folder))
+            key = key or aliases.get(_normalize_service_key(str(name)))
+            if key:
+                for entry in spec["ports"]:
+                    if port := _published_port(entry):
+                        published[key][port] = None
+
+    for key, service in services.items():
+        origin = "compose"
+        ports = list(published[key])
+        if not ports and len(fallback[key]) == 1:
+            origin = "server.port"
+            ports = list(fallback[key])
+        service["targets"] = [
+            DiscoveredServiceTarget(
+                label=f"{service['service_name']} ({origin}:{port})",
+                base_url=f"http://127.0.0.1:{port}",
+            )
+            for port in ports
+        ]
+
+
 def discover_source_services(
     project_name: str,
     endpoints: list[CatalogEndpoint],
+    *,
+    snapshot: SourceSnapshot | None = None,
 ) -> list[DiscoveredService]:
     """从源码扫描接口列表归并逻辑服务（默认无运行基址，导入后在顶部显示「待绑定」）。"""
     grouped: dict[str, dict[str, Any]] = {}
@@ -231,6 +339,8 @@ def discover_source_services(
                 targets=[],
             )
         ]
+    if snapshot is not None:
+        _attach_source_targets(grouped, snapshot, project_name)
     return [DiscoveredService(**item) for item in grouped.values()]
 
 
@@ -649,14 +759,20 @@ def scan_source_security_findings(snapshot: SourceSnapshot) -> list[SecurityFind
     rate_limit_seen = False
 
     for source in snapshot.files:
-        lines = source.content.splitlines()
         if not param_binding_seen and _PARAM_SQL_RE.search(source.content):
             param_binding_seen = True
         if not output_encoding_seen and _OUTPUT_ENCODING_RE.search(source.content):
             output_encoding_seen = True
         if not rate_limit_seen and _RATE_LIMIT_RE.search(source.content):
             rate_limit_seen = True
-        for lineno, line in enumerate(lines, start=1):
+        path = PurePosixPath(source.path.replace("\\", "/").lower())
+        if path.suffix in _NON_BACKEND_EXTENSIONS or _NON_BACKEND_FOLDERS.intersection(
+            path.parts[:-1]
+        ):
+            continue
+        for lineno, line in enumerate(source.content.splitlines(), start=1):
+            if line.lstrip().startswith(_COMMENT_PREFIXES):
+                continue
             if _RAW_SQL_CONCAT_RE.search(line):
                 findings.append(
                     SecurityFinding(
@@ -725,6 +841,153 @@ def scan_source_security_findings(snapshot: SourceSnapshot) -> list[SecurityFind
     return findings[:60]
 
 
+def _source_example(name: str, schema: dict[str, Any]) -> Any:
+    """Include optional request fields while using the case generator's constrained values."""
+    for key in ("example", "default", "const"):
+        if schema.get(key) is not None:
+            return deepcopy(schema[key])
+    if isinstance(schema.get("enum"), list) and schema["enum"]:
+        return deepcopy(schema["enum"][0])
+    props = schema.get("properties")
+    if isinstance(props, dict):
+        return {
+            field: _source_example(field, prop)
+            for field, prop in props.items()
+            if isinstance(prop, dict)
+        }
+    return _valid_value_for_schema(name, schema)
+
+
+def _source_parameters(candidate: SourceEndpoint, extra: dict[str, Any]) -> list[CatalogParameter]:
+    """Merge by parameter location and name. Header names are case-insensitive."""
+    params: dict[tuple[str, str], CatalogParameter] = {}
+    for raw in [*candidate.parameters, *(extra.get("parameters") or [])]:
+        if not isinstance(raw, dict):
+            continue
+        loc = str(raw.get("location") or "query")
+        if loc not in {"path", "query", "header", "cookie"}:
+            continue
+        name = str(raw.get("name") or "param")
+        key = (loc, name.lower() if loc == "header" else name)
+        prior = params.get(key)
+        schema = dict(prior.schema_definition) if prior else {}
+        supplied = raw.get("schema_definition")
+        if isinstance(supplied, dict):
+            schema.update(supplied)
+        param_type = str(
+            raw.get("param_type")
+            or raw.get("type")
+            or schema.get("type")
+            or (prior.param_type if prior else "string")
+        )
+        required = loc == "path" or bool(raw.get("required", prior.required if prior else False))
+        example = raw.get("example")
+        if example is None and prior and not supplied:
+            example = prior.example
+        if example is None:
+            has_explicit_schema_value = any(
+                schema.get(k) is not None for k in ("example", "default", "const")
+            ) or (isinstance(schema.get("enum"), list) and bool(schema["enum"]))
+            if required or has_explicit_schema_value:
+                example = _source_example(name, {**schema, "type": param_type})
+        params[key] = CatalogParameter(
+            name=prior.name if prior else name,
+            location=loc,  # type: ignore[arg-type]
+            required=required,
+            param_type=param_type,
+            description=str(raw.get("description") or (prior.description if prior else "")),
+            example=example,
+            schema_definition=schema,
+        )
+    return list(params.values())
+
+
+def _source_responses(
+    candidate: SourceEndpoint, extra: dict[str, Any]
+) -> list[CatalogResponseSpec]:
+    responses: dict[tuple[str, str], CatalogResponseSpec] = {}
+    for raw in [*candidate.responses, *(extra.get("responses") or [])]:
+        if not isinstance(raw, dict):
+            continue
+        status = str(raw.get("status") or "200")
+        media = str(raw.get("content_type") or "")
+        if not media:
+            media = next((m for s, m in responses if s == status), "application/json")
+        key = (status, media)
+        prior = responses.get(key)
+        supplied = raw.get("body_schema")
+        if not isinstance(supplied, dict):
+            supplied = {}
+        schema = supplied or (prior.body_schema if prior else {})
+        example = raw.get("example")
+        if example is None and prior and not supplied:
+            example = prior.example
+        if example is None and schema:
+            example = _source_example("response", schema)
+        responses[key] = CatalogResponseSpec(
+            status=status,
+            content_type=media,
+            description=str(raw.get("description") or (prior.description if prior else "")),
+            body_schema=schema,
+            example=example,
+        )
+    return list(responses.values())
+
+
+def _source_contract(candidate: SourceEndpoint, extra: dict[str, Any]) -> dict[str, Any]:
+    params = _source_parameters(candidate, extra)
+    responses = _source_responses(candidate, extra)
+    protocols = {candidate.protocol.lower(), str(extra.get("protocol") or "").lower()}
+    if candidate.method.upper() == "WEBSOCKET" or "websocket" in protocols:
+        protocol = "websocket"
+    elif "sse" in protocols or any(
+        "text/event-stream" in resp.content_type.lower() for resp in responses
+    ):
+        protocol = "sse"
+    else:
+        protocol = "http"
+
+    schema = deepcopy(candidate.request_schema)
+    supplied = extra.get("request_schema")
+    if isinstance(supplied, dict) and supplied:
+        props = schema.get("properties")
+        schema.update(supplied)
+        if isinstance(props, dict) and isinstance(supplied.get("properties"), dict):
+            schema["properties"] = {**props, **supplied["properties"]}
+    example = extra.get("request_example")
+    if example is None:
+        example = candidate.request_example
+    if example is None and schema and protocol != "websocket":
+        example = _source_example("body", schema)
+
+    schemes = list(candidate.auth_schemes)
+    if isinstance(extra.get("auth_schemes"), list):
+        schemes.extend(str(s) for s in extra["auth_schemes"] if s)
+    auth_text = str(extra.get("authentication") or "").strip()
+    if auth_text and auth_text.lower() not in {"none", "无", "公开", "public"}:
+        schemes.append(auth_text[:60])
+    auth_header = any(p.location == "header" and p.name.lower() in AUTH_HEADERS for p in params)
+    auth_required = bool(candidate.auth_required or extra.get("auth_required") or schemes)
+    summary = (
+        extra.get("summary") or candidate.summary or endpoint_key(candidate.method, candidate.path)
+    )
+    return {
+        "summary": str(summary)[:500],
+        "description": str(extra.get("description") or candidate.description)[:4000],
+        "protocol": protocol,
+        "parameters": params,
+        "request_body_required": extra.get(
+            "request_body_required", candidate.request_body_required
+        ),
+        "request_content_type": extra.get("request_content_type") or "application/json",
+        "request_schema": schema,
+        "request_example": example,
+        "responses": responses,
+        "auth_required": auth_required or auth_header,
+        "auth_schemes": list(dict.fromkeys(schemes)),
+    }
+
+
 def parse_source_snapshot_catalog(
     project_name: str,
     snapshot: SourceSnapshot,
@@ -733,24 +996,11 @@ def parse_source_snapshot_catalog(
 ) -> tuple[list[CatalogEndpoint], list[str], list[SecurityFinding]]:
     """把静态源码扫描结果（及可选 Agent 补全文档）收敛为统一 ``CatalogEndpoint`` 列表。"""
     warnings = list(snapshot.warnings)
-    enriched_by_key: dict[str, dict[str, Any]] = {}
-    if enriched_record and isinstance(enriched_record.get("endpoints"), list):
-        for item in enriched_record["endpoints"]:
-            method = str(item.get("method") or "GET").upper()
-            path = normalize_endpoint_path(str(item.get("path") or "/"))
-            enriched_by_key[endpoint_key(method, path)] = item
-        warnings.extend(str(w) for w in enriched_record.get("warnings", []))
-
     # Detect multi-service top-level subdirectories (e.g. services/order-service, user-service)
     candidate_service_dirs: dict[int, tuple[str, str]] = {}
     detected_dirs: set[str] = set()
     for idx, candidate in enumerate(snapshot.endpoints):
-        parts = [p for p in PurePosixPath(candidate.file.replace("\\", "/")).parts if p]
-        service_folder = ""
-        if len(parts) >= 3 and parts[0].lower() in {"services", "apps", "modules", "packages"}:
-            service_folder = parts[1]
-        elif len(parts) >= 2 and parts[0].lower() not in _GENERIC_SOURCE_DIRS:
-            service_folder = parts[0]
+        service_folder = source_service_folder(candidate.file)
         if service_folder:
             detected_dirs.add(service_folder)
             candidate_service_dirs[idx] = (
@@ -767,6 +1017,32 @@ def parse_source_snapshot_catalog(
             n_path = normalize_endpoint_path(candidate.path)
             s_key = candidate_service_dirs.get(idx, ("default", default_svc_name))[0]
             mp_services.setdefault((m_up, n_path), set()).add(s_key)
+
+    enriched_by_key: dict[str, dict[str, Any]] = {}
+    if enriched_record and isinstance(enriched_record.get("endpoints"), list):
+        for item in enriched_record["endpoints"]:
+            if not isinstance(item, dict):
+                continue
+            method = str(item.get("method") or "GET").upper()
+            path = normalize_endpoint_path(str(item.get("path") or "/"))
+            services = mp_services.get((method, path), set())
+            service = None
+            if len(services) > 1:
+                # Shared paths need unambiguous evidence before applying an Agent contract.
+                service = item.get("service_key")
+                if not service:
+                    matches = services.intersection(
+                        _normalize_service_key(source_service_folder(file))
+                        for file in item.get("source_files") or []
+                        if isinstance(file, str)
+                    )
+                    if len(matches) != 1:
+                        continue
+                    service = matches.pop()
+                if service not in services:
+                    continue
+            enriched_by_key[endpoint_key(method, path, service_key=service)] = item
+        warnings.extend(str(w) for w in enriched_record.get("warnings") or [])
 
     merged: dict[str, CatalogEndpoint] = {}
 
@@ -789,57 +1065,17 @@ def parse_source_snapshot_catalog(
             ep_warnings.append("路由包含动态或通配片段，请核对网关前缀与最终路径。")
 
         enriched = enriched_by_key.get(key)
-        params: list[CatalogParameter] = []
-        responses: list[CatalogResponseSpec] = []
-        request_schema: dict[str, Any] = {}
-        request_example: Any = None
-        summary = f"{method} {norm_path}"
-        description = ""
-        auth_required = False
-        auth_schemes: list[str] = []
-
-        if enriched:
-            summary = str(enriched.get("summary") or summary)[:500]
-            description = str(enriched.get("description") or "")[:4000]
-            for raw_p in enriched.get("parameters") or []:
-                loc = str(raw_p.get("location") or "query")
-                if loc not in {"path", "query", "header", "cookie"}:
-                    continue
-                schema_def = raw_p.get("schema_definition") or {}
-                params.append(
-                    CatalogParameter(
-                        name=str(raw_p.get("name") or "param"),
-                        location=loc,  # type: ignore[arg-type]
-                        required=bool(raw_p.get("required", False)) or loc == "path",
-                        param_type=str(raw_p.get("type") or schema_def.get("type") or "string"),
-                        description=str(raw_p.get("description") or ""),
-                        example=sample(schema_def, {}) if schema_def else "example",
-                        schema_definition=schema_def if isinstance(schema_def, dict) else {},
-                    )
+        contract = _source_contract(candidate, enriched or {})
+        params = contract["parameters"]
+        if enriched is None:
+            if params or candidate.request_schema or candidate.responses or candidate.auth_required:
+                ep_warnings.append(
+                    "静态源码扫描提取：已识别路由、参数与鉴权线索，请核对运行时前缀与边界约束。"
                 )
-            if isinstance(enriched.get("request_schema"), dict):
-                request_schema = deepcopy(enriched["request_schema"])
-                request_example = sample(request_schema, {})
-            for raw_r in enriched.get("responses") or []:
-                body_s = (
-                    raw_r.get("body_schema") if isinstance(raw_r.get("body_schema"), dict) else {}
-                )
-                responses.append(
-                    CatalogResponseSpec(
-                        status=str(raw_r.get("status") or "200"),
-                        description=str(raw_r.get("description") or ""),
-                        content_type=str(raw_r.get("content_type") or "application/json"),
-                        body_schema=body_s,
-                        example=sample(body_s, {}) if body_s else None,
-                    )
-                )
-            auth_text = str(enriched.get("authentication") or "").strip()
-            if auth_text and auth_text.lower() not in {"none", "无", "公开", "public"}:
-                auth_required = True
-                auth_schemes = [auth_text[:60]]
-            ep_warnings.extend(str(u) for u in enriched.get("uncertainties") or [])
+            else:
+                ep_warnings.append("静态路由候选：尚未由 Agent 或人工补全参数、请求体与响应契约。")
         else:
-            ep_warnings.append("静态路由候选：尚未由 Agent 或人工补全参数、请求体与响应契约。")
+            ep_warnings.extend(str(u) for u in enriched.get("uncertainties") or [])
 
         existing_param_keys = {(p.location, p.name) for p in params}
         for placeholder in _PATH_PARAM_RE.findall(norm_path):
@@ -867,15 +1103,7 @@ def parse_source_snapshot_catalog(
             service_name=s_name,
             tag=tag,
             tags=[tag],
-            summary=summary,
-            description=description,
-            protocol="websocket" if method == "WEBSOCKET" else "http",
-            parameters=params,
-            request_schema=request_schema,
-            request_example=request_example if method not in {"GET", "HEAD", "OPTIONS"} else None,
-            responses=responses,
-            auth_required=auth_required,
-            auth_schemes=auth_schemes,
+            **contract,
             source_origin="source_scan",
             source_files=[f"{candidate.file}:{candidate.line}"],
             framework=candidate.framework,
@@ -908,9 +1136,12 @@ def parse_source_snapshot_catalog(
             service_name=default_svc_name,
             tag=tag,
             tags=[tag],
-            summary=str(enriched.get("summary") or key)[:500],
-            description=str(enriched.get("description") or "")[:4000],
-            protocol="websocket" if method == "WEBSOCKET" else "http",
+            **_source_contract(
+                SourceEndpoint(
+                    method=method, path=norm_path, file="", line=1, framework="agent-source"
+                ),
+                enriched,
+            ),
             source_origin="source_scan",
             source_files=list(enriched.get("source_files") or []),
             framework="agent-source",

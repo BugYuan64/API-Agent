@@ -34,10 +34,8 @@ from api_agent.infrastructure.live import (
 )
 from api_agent.infrastructure.logging import REDACTED, RedactingJsonFormatter, is_sensitive_field
 from api_agent.knowledge.service import KnowledgeBaseService, KnowledgeError
+from api_agent.projects.catalog_parser import parse_openapi_catalog
 from api_agent.streams.models import StreamEventRecord
-from api_agent.tasks.documents import recognize
-from api_agent.tasks.executor import evaluate
-from api_agent.tasks.schemas import Check
 
 
 async def test_bounded_send_allows_empty_204_with_gzip_header():
@@ -92,23 +90,6 @@ async def test_bounded_send_sse_deadline_clamps_observation_window():
     assert sse is not None
     assert sse["stop_reason"] == "observation_complete"
     assert [evt["data"] for evt in sse["events"]] == ["first", "second"]
-
-
-def test_task_executor_json_equals_distinguishes_bool_and_int():
-    """tasks/executor json_equals 应与 json_equal 一致：拒绝 True==1 且接受 1==1.0。"""
-    evidence = {"response": {"status": 200, "body": json.dumps({"flag": True, "count": 1.0})}}
-
-    bool_vs_int = evaluate(
-        Check(kind="json_equals", pointer="/flag", expected=1),
-        evidence,
-    )
-    assert bool_vs_int["passed"] is False
-
-    int_vs_float = evaluate(
-        Check(kind="json_equals", pointer="/count", expected=1),
-        evidence,
-    )
-    assert int_vs_float["passed"] is True
 
 
 async def test_native_engine_content_type_actual_and_non_finite_json():
@@ -241,11 +222,9 @@ paths:
         '200':
           description: ok
 """
-    catalog = recognize(spec)
-    assert catalog is not None
-    assert catalog.format == "openapi"
-    assert catalog.title == "Date Spec"
-    assert len(catalog.endpoints) == 1
+    title, _server, endpoints, _warnings, _sha = parse_openapi_catalog(spec)
+    assert title == "Date Spec"
+    assert len(endpoints) == 1
 
 
 async def test_live_primitives_notifier_non_cancelling_wait_headers_and_clamps():
@@ -545,19 +524,6 @@ def test_knowledge_service_key_origin_isolation(tmp_path):
         {"base_url": "https://new-llm.example/v1", "api_key": "sk-new-llm-key"},
     )
     assert effective_key == "sk-new-llm-key"
-
-
-def test_task_executor_rejects_nan_json_without_crashing():
-    """目标返回非标准 NaN JSON 时，任务断言评估应拒绝 NaN 且可安全序列化。"""
-    import json
-
-    result = evaluate(
-        Check(kind="json_equals", pointer="/x", expected=1),
-        {"response": {"status": 200, "body": '{"x": NaN}'}},
-    )
-    assert result["passed"] is not True
-    assert result["actual"] is None
-    assert json.dumps(result, allow_nan=False)
 
 
 async def test_model_test_repository_deferred_list_run_exists_and_pre_scrubbed(tmp_path):

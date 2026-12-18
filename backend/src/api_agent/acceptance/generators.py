@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
+from collections.abc import Iterator
 from copy import deepcopy
 from typing import Any
 
@@ -14,6 +16,22 @@ from api_agent.agent.service import AgentError
 from api_agent.execution.schemas import Assertion
 from api_agent.projects.catalog_schemas import CatalogEndpoint
 
+MAX_CASES_PER_ENDPOINT = 12
+
+COMPATIBILITY_HEADERS = (
+    ("Cache-Control", "no-cache"),
+    ("Accept-Language", "zh-CN"),
+    ("X-Request-Trace", "probe-1"),
+    ("Accept-Language", "en-US"),
+    ("Cache-Control", "max-age=0"),
+    ("Pragma", "no-cache"),
+    ("Accept-Encoding", "identity"),
+    ("Accept-Language", "zh-CN,en;q=0.5"),
+    ("Cache-Control", "no-store"),
+    ("Accept-Language", "*"),
+    ("Cache-Control", "no-transform"),
+)
+
 _PATH_PARAM_RE = re.compile(r"\{([^}]+)\}")
 _POSITIVE_INT_PARAM_RE = re.compile(
     r"(?:^|_)(?:id|page|pagenum|pagesize|limit|offset|size|count|num|index|top)$",
@@ -21,6 +39,30 @@ _POSITIVE_INT_PARAM_RE = re.compile(
 )
 _PAGINATION_SIZE_PARAM_RE = re.compile(r"(?:pagesize|per_page|limit|size|max_results)$", re.I)
 _SEARCH_QUERY_PARAM_RE = re.compile(r"(?:keyword|query|search|q|name|question|text)$", re.I)
+
+
+def case_spec_fingerprint(endpoint_key: str, spec: dict[str, Any]) -> str:
+    """计算单条测试用例的规范化请求特征指纹，防止同一接口生成完全重复的用例。"""
+    method = str(spec.get("method") or "GET").upper()
+    path = str(spec.get("path") or "").strip()
+    query = spec.get("query") if isinstance(spec.get("query"), dict) else {}
+    headers = spec.get("headers") if isinstance(spec.get("headers"), dict) else {}
+    body = spec.get("body")
+    messages = spec.get("messages") if isinstance(spec.get("messages"), list) else []
+    assertions = spec.get("assertions") if isinstance(spec.get("assertions"), list) else []
+    canonical = {
+        "ek": endpoint_key,
+        "m": method,
+        "p": path,
+        "q": sorted((str(k), str(v)) for k, v in query.items()),
+        "h": sorted((str(k).lower(), str(v)) for k, v in headers.items()),
+        "b": body,
+        "ws": [str(x) for x in messages],
+        "ws_st": spec.get("expect_handshake_status"),
+        "a": assertions,
+    }
+    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, default=str)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
 
 
 def _is_sse_endpoint(endpoint: CatalogEndpoint) -> bool:
@@ -854,6 +896,21 @@ def select_balanced_drafts(
     _pick(lambda d: d.get("category") == "exception", 1)
     # 5. Auth / security / idempotency if budget remains
     _pick(lambda d: d.get("category") == "auth", 1)
+    if max_total > 6:
+        # Prefer unseen categories and mutations before repeating a field-level variation.
+        def diversity_key(draft: dict[str, Any]) -> tuple[str, str]:
+            tag = next((t for t in draft.get("tags") or [] if t.startswith("mut:")), "")
+            return str(draft.get("category")), tag
+
+        covered = {diversity_key(item) for item in selected}
+        for idx, item in enumerate(drafts):
+            if len(selected) >= max_total:
+                break
+            key = diversity_key(item)
+            if idx not in used_idx and key not in covered:
+                selected.append(item)
+                used_idx.add(idx)
+                covered.add(key)
     _pick(lambda _d: True, max_total - len(selected))
     return selected
 
@@ -877,7 +934,7 @@ def _extract_ws_messages(endpoint: CatalogEndpoint) -> list[str]:
 
 
 def _build_websocket_drafts(
-    endpoint: CatalogEndpoint, categories: list[TestCategory]
+    endpoint: CatalogEndpoint, categories: list[TestCategory], *, target_count: int | None = None
 ) -> list[dict[str, Any]]:
     """为 WebSocket 长连接接口生成握手、收发、空帧/非法帧校验、鉴权拒绝与异常稳定性草稿。"""
     drafts: list[dict[str, Any]] = []
@@ -1042,15 +1099,177 @@ def _build_websocket_drafts(
             }
         )
 
-    return drafts
+    return _complete_drafts(endpoint, categories, drafts, valid, target_count)
+
+
+def _supplemental_specs(
+    endpoint: CatalogEndpoint, valid: dict[str, Any]
+) -> Iterator[tuple[str, TestCategory, CaseRequestSpec]]:
+    """契约样例不足时补充有限、可重复的协议兼容性检查。"""
+    path, query, body = valid["path"], valid["query"], valid["body"]
+    if endpoint.method == "WEBSOCKET" or endpoint.protocol == "websocket":
+        ping = '{"type":"ping"}'
+        frames = [
+            ("带序号的心跳", ['{"type":"ping","seq":2}']),
+            ("空对象", ["{}"]),
+            ("中文消息", ['{"type":"chat","content":"测试消息"}']),
+            ("连续心跳", [ping, ping]),
+            ("长文本", ["a" * 512]),
+            ("Unicode 文本", ["消息 🌏"]),
+            ("心跳与空对象", [ping, "{}"]),
+            ("多行 JSON", ['{\n  "type": "ping"\n}']),
+            ("JSON 数组", ["[]"]),
+            ("心跳与回复", [ping, '{"type":"pong"}']),
+            ("多语言文本", ["hello", "你好"]),
+            ("零序号心跳", ['{"type":"ping","seq":0}']),
+        ]
+        for label, messages in frames:
+            yield (
+                label,
+                "functional",
+                CaseRequestSpec(
+                    method="WEBSOCKET",
+                    protocol="websocket",
+                    path=path,
+                    query=query,
+                    messages=messages,
+                    expect_handshake_status=101,
+                    check_no_stacktrace=True,
+                ),
+            )
+        return
+
+    sse = _is_sse_endpoint(endpoint)
+    status = _success_assertions(endpoint)[0]
+    baseline = CaseRequestSpec(
+        method=endpoint.method,
+        path=path,
+        query=query,
+        body=body,
+        assertions=[status],
+        check_no_stacktrace=True,
+    )
+    sla_ms = 15000 if sse else 3000
+    yield (
+        f"响应时间不超过 {sla_ms} ms",
+        "functional",
+        baseline.model_copy(
+            update={
+                "headers": {} if sse else {"Accept": "application/json"},
+                "assertions": [status, Assertion(kind="response_time", expected=sla_ms)],
+            }
+        ),
+    )
+    error_checks = [] if sse else [Assertion(kind="content_type", expected="application/json")]
+    if endpoint.method in {"POST", "PUT", "PATCH"} and isinstance(body, dict):
+        yield (
+            "额外 JSON 字段",
+            "validation",
+            baseline.model_copy(
+                update={
+                    "body": {**body, "_probe": True},
+                    "assertions": error_checks,
+                }
+            ),
+        )
+    field = (
+        next((k for k, v in body.items() if isinstance(v, str)), None)
+        if isinstance(body, dict)
+        else None
+    )
+    query_field = next(
+        (p.name for p in endpoint.parameters if p.location == "query" and p.param_type == "string"),
+        None,
+    )
+    for label, text in [("Unicode 字符", "示例 🌏"), ("长字符串", "a" * 512)]:
+        if field:
+            yield (
+                f"{field} {label}",
+                "validation",
+                baseline.model_copy(
+                    update={
+                        "body": {**body, field: text},
+                        "assertions": error_checks,
+                    }
+                ),
+            )
+        if query_field and (query_field in query or len(query) < 40):
+            yield (
+                f"{query_field} {label}",
+                "validation",
+                baseline.model_copy(
+                    update={
+                        "query": {**query, query_field: text},
+                        "assertions": error_checks,
+                    }
+                ),
+            )
+    if len(query) < 40 and "_probe" not in query:
+        for value in ("1", "empty"):
+            yield (
+                f"附加查询参数 _probe={value}",
+                "validation",
+                baseline.model_copy(update={"query": {**query, "_probe": value}}),
+            )
+    for header, value in COMPATIBILITY_HEADERS:
+        yield (
+            f"{header} {value}",
+            "functional",
+            baseline.model_copy(update={"headers": {header: value}}),
+        )
+
+
+def _complete_drafts(
+    endpoint: CatalogEndpoint,
+    categories: list[TestCategory],
+    drafts: list[dict[str, Any]],
+    valid: dict[str, Any],
+    target_count: int | None,
+) -> list[dict[str, Any]]:
+    """仅在显式指定数量时按入库指纹去重并补齐，不截断原有候选集。"""
+    if target_count is None or not categories:
+        return drafts
+    target = min(target_count, MAX_CASES_PER_ENDPOINT)
+    unique: dict[str, dict[str, Any]] = {}
+    for draft in drafts:
+        fp = case_spec_fingerprint(endpoint.key, draft["request_spec"])
+        unique.setdefault(fp, draft)
+    if len(unique) >= target:
+        return list(unique.values())
+    for label, preferred, spec in _supplemental_specs(endpoint, valid):
+        category = preferred if preferred in categories else categories[0]
+        if category == "auth":
+            spec.auth_mode = "none"
+            if spec.protocol == "websocket":
+                spec.expect_handshake_status = 401
+            else:
+                spec.assertions = [Assertion(kind="status", expected=401)]
+        payload = spec.model_dump(mode="json")
+        fp = case_spec_fingerprint(endpoint.key, payload)
+        if fp in unique:
+            continue
+        unique[fp] = {
+            "endpoint_key": endpoint.key,
+            "name": f"{endpoint.path} · {label}",
+            "description": f"验证 {label} 场景的响应与稳定性。",
+            "category": category,
+            "approval_status": "draft",
+            "basis": "inferred",
+            "rationale": f"根据接口协议补充兼容性检查（{label}）。",
+            "request_spec": payload,
+            "tags": [endpoint.tag, category, f"mut:{label}"],
+        }
+        if len(unique) >= target:
+            break
+    return list(unique.values())
 
 
 def build_deterministic_drafts(
-    endpoint: CatalogEndpoint, categories: list[TestCategory]
+    endpoint: CatalogEndpoint, categories: list[TestCategory], *, target_count: int | None = None
 ) -> list[dict[str, Any]]:
     """按目标接口与所选测试类别生成确定性用例草稿，明确标注契约依据与待确认点。"""
     if endpoint.method == "WEBSOCKET" or endpoint.protocol == "websocket":
-        return _build_websocket_drafts(endpoint, categories)
+        return _build_websocket_drafts(endpoint, categories, target_count=target_count)
     drafts: list[dict[str, Any]] = []
     data = generate_deterministic_data(endpoint)
     valid = data["valid"]
@@ -1088,9 +1307,10 @@ def build_deterministic_drafts(
 
     if "validation" in categories:
         # Interleave negative and boundary mutations for balanced validation coverage
+        limit = max(4, min(target_count or 4, MAX_CASES_PER_ENDPOINT))
         tagged_candidates: list[tuple[str, dict[str, Any]]] = [
-            *[("negative", item) for item in data["negative"][:4]],
-            *[("boundary", item) for item in data["boundary"][:4]],
+            *[("negative", item) for item in data["negative"][:limit]],
+            *[("boundary", item) for item in data["boundary"][:limit]],
         ]
         for kind_tag, item in tagged_candidates:
             field_name = str(item.get("field") or "")
@@ -1122,7 +1342,8 @@ def build_deterministic_drafts(
                         body=b if method not in {"GET", "HEAD", "OPTIONS"} else None,
                         assertions=(
                             []
-                            if _is_sse_endpoint(endpoint) and kind_tag == "boundary"
+                            if _is_sse_endpoint(endpoint)
+                            and (target_count is not None or kind_tag == "boundary")
                             else [Assertion(kind="content_type", expected="application/json")]
                         ),
                         check_no_stacktrace=True,
@@ -1161,7 +1382,7 @@ def build_deterministic_drafts(
                     body=exc_body,
                     assertions=(
                         []
-                        if _is_sse_endpoint(endpoint) and method == "GET"
+                        if _is_sse_endpoint(endpoint)
                         else [Assertion(kind="content_type", expected="application/json")]
                     ),
                     check_no_stacktrace=True,
@@ -1277,7 +1498,11 @@ def build_deterministic_drafts(
                     path=valid["path"],
                     query=valid["query"],
                     body=valid["body"],
-                    assertions=[Assertion(kind="content_type", expected="application/json")],
+                    assertions=(
+                        _success_assertions(endpoint)
+                        if _is_sse_endpoint(endpoint) and target_count is not None
+                        else [Assertion(kind="content_type", expected="application/json")]
+                    ),
                     concurrency=3,
                     repeat_count=2,
                     check_no_stacktrace=True,
@@ -1286,7 +1511,7 @@ def build_deterministic_drafts(
             }
         )
 
-    return drafts
+    return _complete_drafts(endpoint, categories, drafts, valid, target_count)
 
 
 class _AgentDraftItem(BaseModel):

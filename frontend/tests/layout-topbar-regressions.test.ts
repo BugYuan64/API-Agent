@@ -77,14 +77,6 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: vi.fn(async () => {}), replace: vi.fn(async () => {}) }),
 }))
 
-vi.mock('@/api/tasks', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/api/tasks')>()
-  return {
-    ...actual,
-    listTasks: taskApiMocks.listTasks,
-  }
-})
-
 import AppTopbar from '@/components/AppTopbar.vue'
 import ResizableSplit from '@/components/ResizableSplit.vue'
 import TestWorkspace from '@/components/TestWorkspace.vue'
@@ -93,7 +85,6 @@ import { useStreamWorkbenchStore } from '@/stores/streamWorkbench'
 import LongConnection from '@/views/LongConnection.vue'
 import ModelTestingView from '@/views/ModelTestingView.vue'
 import RequestConsole from '@/views/RequestConsole.vue'
-import TestCasesView from '@/views/TestCasesView.vue'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const mounted: VueWrapper[] = []
@@ -267,7 +258,6 @@ describe('layout and topbar regressions', () => {
     const views = [
       { name: 'RequestConsole', component: RequestConsole },
       { name: 'LongConnection', component: LongConnection },
-      { name: 'TestCasesView', component: TestCasesView },
       { name: 'ModelTestingView', component: ModelTestingView },
     ]
 

@@ -7,13 +7,12 @@ from typing import Any, Literal
 
 from pydantic import ConfigDict, Field, field_validator
 
+from api_agent.assistant.chat_helpers import MAX_CURRENT_TEST_BYTES, ReviewMessage
 from api_agent.assistant.models import PageScope
 from api_agent.infrastructure.api import ApiInput, ApiModel
-from api_agent.tasks.chat import MAX_CURRENT_TEST_BYTES, ReviewMessage
 
 MAX_ASSISTANT_MESSAGES = 24
 MAX_ASSISTANT_SETTINGS_BYTES = 65_536
-MAX_ASSISTANT_BASE_CATALOG_BYTES = 524_288
 MAX_MIGRATE_MESSAGE_BLOCKS = 50
 MAX_MIGRATE_MESSAGE_BLOCKS_BYTES = 131_072
 
@@ -26,15 +25,13 @@ class AssistantRunStartRequest(ApiInput):
 
     scope: PageScope
     history_id: str | None = Field(default=None, max_length=100)
-    task_id: str | None = Field(default=None, max_length=100)
     messages: list[ReviewMessage] = Field(min_length=1, max_length=MAX_ASSISTANT_MESSAGES)
     current_test: dict[str, Any] | None = Field(default=None)
     settings: dict[str, Any] | None = Field(default=None)
     model: str | None = Field(default=None, min_length=1, max_length=120)
-    base_catalog: dict[str, Any] | None = Field(default=None)
     ephemeral_api_key: str | None = Field(default=None, max_length=512)
 
-    @field_validator("history_id", "task_id", "ephemeral_api_key", mode="before")
+    @field_validator("history_id", "ephemeral_api_key", mode="before")
     @classmethod
     def _empty_to_none(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
@@ -67,17 +64,6 @@ class AssistantRunStartRequest(ApiInput):
         encoded = json.dumps(value, ensure_ascii=False)
         if len(encoded.encode("utf-8")) > MAX_ASSISTANT_SETTINGS_BYTES:
             raise ValueError("settings payload exceeds 64 KiB limit")
-        return value
-
-    @field_validator("base_catalog")
-    @classmethod
-    def _bounded_base_catalog(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
-        """限制前端随请求提交的临时目录快照大小（上限 512 KiB）。"""
-        if value is None:
-            return None
-        encoded = json.dumps(value, ensure_ascii=False)
-        if len(encoded.encode("utf-8")) > MAX_ASSISTANT_BASE_CATALOG_BYTES:
-            raise ValueError("base_catalog payload exceeds 512 KiB limit")
         return value
 
 

@@ -1,7 +1,7 @@
 """项目管理与运行环境配置 HTTP 路由层。
 
 职责：暴露项目 CRUD、项目级配置与测试账号 CRUD、工作台单独测试本机鉴权解析，以及版本化环境配置接口。
-主要依赖：ProjectService、tasks.project_document.require_local_browser、database.session_for。
+主要依赖：ProjectService、projects.local_browser.require_local_browser、database.session_for。
 边界：仅负责参数解析、本机安全门禁与委托服务层，不直接操作 ORM 或 SQL。
 """
 
@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from api_agent.infrastructure.api import Page, PageInfo
 from api_agent.infrastructure.database import session_for
+from api_agent.projects.local_browser import require_local_browser
 from api_agent.projects.schemas import (
     EnvironmentCreate,
     EnvironmentHistoryResponse,
@@ -29,7 +30,6 @@ from api_agent.projects.schemas import (
     SoloTestAuthResponse,
 )
 from api_agent.projects.service import ProjectService
-from api_agent.tasks.project_document import require_local_browser
 
 router = APIRouter(prefix="/api", tags=["projects"])
 Session = Annotated[AsyncSession, Depends(session_for)]

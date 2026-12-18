@@ -122,13 +122,6 @@ async def test_strict_page_scope_tool_isolation_and_cross_scope_refusal(app, mon
             "save_user_memory",
             "delete_user_memory",
         },
-        "tasks": {
-            "read_current_test_result",
-            "run_tasks_ai_suite",
-            "read_task_sub_case",
-            "save_user_memory",
-            "delete_user_memory",
-        },
         "model_testing": {
             "read_current_test_result",
             "discover_model_testing_models",
@@ -160,7 +153,6 @@ async def test_strict_page_scope_tool_isolation_and_cross_scope_refusal(app, mon
     assert SUITE_STARTING_TOOLS == {
         "run_console_ai_suite",
         "run_websocket_ai_suite",
-        "run_tasks_ai_suite",
         "run_model_testing_ai_suite",
         "run_workbench_collaborative_test",
         "retry_failed_workbench_endpoints",
@@ -181,7 +173,6 @@ async def test_strict_page_scope_tool_isolation_and_cross_scope_refusal(app, mon
 
     monkeypatch.setattr(app.state.console_runs, "start_ai_suite", _forbidden)
     monkeypatch.setattr(app.state.stream_suites, "start_ai_suite", _forbidden)
-    monkeypatch.setattr(app.state.tasks, "start", _forbidden)
     monkeypatch.setattr(app.state.model_tests, "start_ai_multi_round_run", _forbidden)
     monkeypatch.setattr(app.state.acceptance_runs, "start", _forbidden)
 

@@ -1,6 +1,6 @@
 # AI 编排与智能测试使用说明
 
-2026-12-06：全站测试工作台已演进为「**项目中心首页（`/` → `/projects`）+ 多 URL 项目工作台（`/workbench`、`/projects/:projectId`）+ 单点接口测试（`/request`）+ 实时测试（`/long-connection`）+ 大模型测试（`/model-testing`）+ 执行结果汇总（`/history`）**」。所有测试页均接入页面级隔离的 **Agent 智能助手**（`/api/assistant/*`，支持 `console` / `websocket` / `tasks` / `model_testing` / `workbench` 5 个规范作用域，输入框默认固定在底部）、**全局唯一用户偏好记忆**（`/api/memories*`，全测试页共享，用户在对话中表达「我想要你…」「我喜欢…」时由 Agent 自动调用 `save_user_memory` 记录并可在「系统设置 → 模型与知识」查看修改）与后台持久化运行器；全站 5 页统一支持刷新页面不丢待回用户消息、**5 轮对话自动截断**（发送新消息后达到 5 轮即清空旧缓存并仅保留前一轮对话，右下角提示「已压缩当前对话记录」）、发送消息与刷新页面自动滚到底部、每条 AI 回复底部迷你复制按钮、三点上下跳动加载动效、跨页统一的精炼不重复总结与实时快照同步、冷却间隔（`cooldown_ms`，默认 `500 ms`）、单条带 `AI 测试` 标注的历史聚合、可点击 `CaseLinkBlock` 子用例只读回放、切页后台保活与自动重连、原子对话分叉以及向量知识库检索（`/api/knowledge/*`）。项目工作台采用 **主 Agent + 子 Agent 协同测试闭环**：由单个可编辑快捷按钮「测试选中接口」填入输入框，支持主 Agent 通过 `update_workbench_selection` 同步更新前端勾选 UI、两标签页「测试账号 + 基础环境」配置与本机同源「单独测试」自动鉴权（`POST /api/projects/{id}/solo-test-auth`）、逐接口实时流式用例生成与执行推送（`endpoint_progress` / `workbench_case_result`），以及点击「清空」或重新开始测试时同步清空对应接口用例与底部统计图表。既有 `/api/agent/runs` 多轮补测闭环继续兼容保留。大模型服务默认开启（`LLM_MODE=openai`、`enabled=true`），支持按用途分别配置「Agent 对话模型」与可选「接口文档与 test 生成模型」。
+2026-12-17：全站测试工作台已收敛为「**项目中心首页（`/` → `/projects`）+ 多 URL 项目工作台（`/workbench`、`/projects/:projectId`）+ 单点接口测试（`/request`）+ 实时测试（`/long-connection`）+ 大模型测试（`/model-testing`）+ 执行结果汇总（`/history`）**」（已移除旧版「智能群测」`/testcases` 页面与 `tasks/` 后端模块，有用工具已迁入 `projects/local_browser.py`、`projects/openapi_utils.py` 与 `assistant/chat_helpers.py`）。所有测试页均接入基于 **LangGraph `StateGraph`**（`assistant/graph.py`）编排的页面级隔离 **Agent 智能助手**（`/api/assistant/*`，支持 `console` / `websocket` / `model_testing` / `workbench` 4 个规范作用域，输入框默认固定在底部）、**全局唯一用户偏好记忆**（`/api/memories*`，全测试页共享，用户在对话中表达「我想要你…」「我喜欢…」时由 Agent 自动调用 `save_user_memory` 记录并可在「系统设置 → 模型与知识」查看修改）与后台持久化运行器；全站 4 页统一支持刷新页面不丢待回用户消息、**5 轮对话自动截断**（发送新消息后达到 5 轮即清空旧缓存并仅保留前一轮对话，右下角提示「已压缩当前对话记录」）、发送消息与刷新页面自动滚到底部、每条 AI 回复底部迷你复制按钮、三点上下跳动加载动效、跨页统一的精炼不重复总结与实时快照同步、冷却间隔（`cooldown_ms`，默认 `500 ms`）、单条带 `AI 测试` 标注的历史聚合、可点击 `CaseLinkBlock` 子用例只读回放、切页后台保活与自动重连、原子对话分叉以及向量知识库检索（`/api/knowledge/*`）。项目工作台采用 **主 Agent + 子 Agent 协同测试闭环**：由单个可编辑快捷按钮「测试选中接口」填入输入框，支持主 Agent 通过 `update_workbench_selection` 同步更新前端勾选 UI、两标签页「测试账号 + 基础环境」配置与本机同源「单独测试」自动鉴权（`POST /api/projects/{id}/solo-test-auth`）、逐接口实时流式用例生成与执行推送（`endpoint_progress` / `workbench_case_result`）、**失败子集复测原地合并回主运行**（`merge_retry_run_into_parent` + `run_updated`，保留未复测接口状态与真实缺陷裁定、不分裂线程），以及点击「清空」或重新开始测试时同步清空对应接口用例与底部统计图表。既有基于 LangGraph 的 `/api/agent/runs` 多轮补测闭环继续兼容保留。大模型服务默认开启（`LLM_MODE=openai`、`enabled=true`），支持按用途分别配置「Agent 对话模型」与可选「接口文档与 test 生成模型」。
 
 ## 五条常用路径怎么选
 
@@ -16,7 +16,7 @@
 
 工作台与各测试页的 `Agent` 助手统一接入 `AssistantRunManager` 与 `AssistantToolRegistry`，具备以下安全与交互约束：
 
-1. **严格页面作用域隔离 + 全局记忆统一接入**：分别绑定 `scope = "console" | "websocket" | "tasks" | "model_testing" | "workbench"`，每个作用域仅能调用自身白名单内的测试工具、只读知识库查询及全站统一的 `save_user_memory` / `delete_user_memory` 全局记忆工具，禁止跨页调用其他工作台工具。
+1. **严格页面作用域隔离 + LangGraph 编排 + 全局记忆统一接入**：分别绑定 `scope = "console" | "websocket" | "model_testing" | "workbench"`，通过 `assistant/graph.py` 中的 LangGraph `StateGraph` 驱动 `llm_turn -> execute_tools -> summarize_after_limit` 多跳调度，每个作用域仅能调用自身白名单内的测试工具、只读知识库查询及全站统一的 `save_user_memory` / `delete_user_memory` 全局记忆工具，禁止跨页调用其他工作台工具。
 2. **后台多跳运行、刷新不丢消息与无损重连**：`POST /api/assistant/runs` 返回 `202` 与 `Location`，并记录 `pending_user_message` 及首帧 `user_message`；前端通过 `GET /api/assistant/runs/{run_id}/live` 订阅 NDJSON 帧（含 `endpoint_progress`、`form_patch`、`context_compressed`）。切换页面或刷新时客户端断流**绝不取消**后台测试，返回后立即恢复正在处理的提问并自动续播，仅显式点击停止才调用 `POST /api/assistant/runs/{run_id}/cancel`。
 3. **5 轮对话自动截断（全站统一）**：按「用户发出 + AI 回复 = 1 轮」计数，发送新消息后上下文达到 **5 轮**（`COMPRESS_TRIGGER_ROUNDS = 5`）即立即清空旧对话缓存，仅保留发送前 **1 轮（2 条消息）**（`COMPRESS_KEEP_PRIOR_ROUNDS = 1`），并推送 `context_compressed` 帧在页面右下角弹出提示。
 4. **主/子 Agent 协同测试闭环（`workbench` 作用域）**：工作台提供 `inspect_workbench_test_plan`、`update_workbench_selection`（同步前端目标 URL / 接口勾选 UI）、`set_project_allow_writes`、`save_project_test_account`、`acquire_project_auth_token`、`run_workbench_collaborative_test` 与 `retry_failed_workbench_endpoints`。主 Agent 先全局分析鉴权与写接口依赖：需要 JWT 时通过前置鉴权子 Agent 登录或注册取 Token，运行期 JWT 仅存内存并通过受控 `AuthReference` 注入执行引擎（不落明文到数据库与日志）；更改项目级「允许写入」必须获得用户明确同意（防常见词误触发）；子 Agent 逐接口实时推送 `endpoint_progress` 与 `workbench_case_result` 帧；单轮失败后主 Agent 先分析根因（区分真实后端安全/异常泄露缺陷 vs 鉴权/断言问题）并指导子 Agent 避重重生成重试，失败子集签名未变时停止循环并输出精炼不重复总结（可附 1 个合法 Mermaid 图表）。
@@ -29,7 +29,7 @@
    - **双模型分工**：「Agent 对话模型」（`model`）用于 AI 对话、工具调度与 AI 总结，并可在 Agent 输入框右侧经 `PATCH /api/settings/llm/model` 快捷切换；「接口文档与 test 生成模型」（`generation_model`）默认跟随 Agent，开启「自定义模型」后可独立指定。
 2. 如需限制可测目标范围，可将目标 origin 加入 `TARGET_ALLOWED_ORIGINS`（留空 `[]` 表示允许任意合法目标地址，可按需配置显式白名单）；模型服务的远端 Base URL 与被测 origin 是两个不同概念。
 3. 推荐直接在项目工作台（`/workbench` / `/projects/:projectId`）导入 OpenAPI / Swagger 文档（`.json` / `.yaml` / `.yml` / 文本，上限 512 KiB）或使用「生成接口文档」通过本机目录选择器临时扫描源码。目标 URL 与勾选范围、项目级「允许写入」权限及测试账号均按项目持久化（写请求默认关闭，需手动勾选或在对话中明确同意由 Agent 调用 `set_project_allow_writes` 开启）。
-4. 三个单点/长连接/大模型测试页底部及项目工作台右侧均提供 **Agent** 助手（输入框默认固定在底部，持久化线程 `/api/assistant/threads/{scope}/{history_id}`，兼容保留 `POST /api/tasks/chat`），支持 `Enter` 直接发送、`Shift + Enter` 换行（输入法组合态不误触）；发送前若输出区停留在最后一行（或尚无输出），后续流式输出自动跟进到底部，若用户主动向上翻看则停止拉回。
+4. 三个单点/长连接/大模型测试页底部及项目工作台右侧均提供 **Agent** 助手（输入框默认固定在底部，持久化线程 `/api/assistant/threads/{scope}/{history_id}`），支持 `Enter` 直接发送、`Shift + Enter` 换行（输入法组合态不误触）；发送前若输出区停留在最后一行（或尚无输出），后续流式输出自动跟进到底部，若用户主动向上翻看则停止拉回。
 
 有效模型配置可通过 `/api/llm/status` 核验，数据库配置优先于环境配置。文档识别的输出预算为 16,000 token，其他结构化调用从 6,000 token 开始。模型以 `length` 结束时，下次修复调用将输出预算翻倍，最高 32,000 token，仍计入原有调用次数和时间限制。推理模型的思考 token 也可能占用该预算。
 
@@ -87,18 +87,13 @@ Invoke-WebRequest -Uri "http://127.0.0.1:8010/api/agent/runs/$($run.id)/report" 
 ## 验证入口与当前边界
 
 ```powershell
-# 不使用外部供应商的回归测试
+# 不使用外部供应商的回归测试（含 LangGraph 状态图与工作台复测原地合并）
 Set-Location backend
-& .venv/Scripts/python.exe -m pytest tests/agent -q
-
-# 从项目根目录明确选择真实模型联调（使用现有设置，最多 8 次调用）
-& backend/.venv/Scripts/python.exe 辅助脚本/verify-ai-agent.py --live
+& .venv/Scripts/python.exe -m pytest tests/agent tests/acceptance/test_langgraph_retry_merge.py -q
 ```
-
-辅助脚本创建自有无状态注册校验接口，刻意让 12 位手机号返回 500；不会创建用户、接触 CRM 或修改目标授权配置。2026-11-02 实测 `deepseek-v4.1-flash`：生成/诊断/补测/诊断/报告五次调用均接受，两轮共 7 个请求，初轮状态 `[200,500,400,400,400]`，补测 `[400,400]`；按两轮上限停止。token 用量与实际模型名称保存在本地证据，未配置可靠价格，费用未知。供应商嵌套 token details 已兼容，归一化保留整数计数。
 
 紧凑侧边栏（`58px`，图标气泡仅在鼠标悬浮时显示）提供顶部 Logo（首页 `/projects`）、「工作台」（`/workbench` / `/projects/:projectId`）、「接口测试」（`/request`）、「实时测试」（`/long-connection`）、「大模型测试」（`/model-testing`）、「执行结果」（`/history`，汇总 HTTP 请求、长连接会话、项目列表与大模型测试四类页签）和「系统设置」（`/settings`，分「模型与知识」「测试与引擎」「外观与交互」「系统与会话」四标签页）；实时测试仅负责 WebSocket 调试，SSE 由接口测试或项目工作台执行。
 
-`/testcases` 文档任务、项目验收工作台（`/api/projects/*` + `/api/acceptance-runs/*`）与 `/api/agent/runs` 多轮 AI 闭环各自保持清晰边界：上传 API 文档后，标准 OpenAPI/Swagger JSON/YAML 由本地识别，非标准 UTF-8 文本交由已配置模型结构化识别；内置生成器支持路径/查询/请求体参数边界与受控多步骤变量依赖链（`variables` / `extract` / `depends_on` / `always_run`），按序复用 HTTP/SSE 与 WebSocket 执行能力，并支持只读 SQLite 校验（需显式配置 `ACCEPTANCE_ALLOWED_SQLITE_DIRS` 白名单目录）。当前不集成 Schemathesis/RESTler。前端图标统一使用本地打包的 `lucide-vue-next`（已移除 `@iconify/*` 依赖），不依赖运行时远端服务。
+项目验收工作台（`/api/projects/*` + `/api/acceptance-runs/*`）与 `/api/agent/runs` 多轮 AI 闭环各自保持清晰边界：上传 API 文档后，标准 OpenAPI/Swagger JSON/YAML 由本地识别，非标准 UTF-8 文本交由已配置模型结构化识别；内置生成器支持路径/查询/请求体参数边界与受控多步骤变量依赖链（`variables` / `extract` / `depends_on` / `always_run`），按序复用 HTTP/SSE 与 WebSocket 执行能力，并支持只读 SQLite 校验（需显式配置 `ACCEPTANCE_ALLOWED_SQLITE_DIRS` 白名单目录）。当前不集成 Schemathesis/RESTler。前端图标统一使用本地打包的 `lucide-vue-next`（已移除 `@iconify/*` 依赖），不依赖运行时远端服务。
 
 模型客户端的 HTTP 传输和响应解析分别由 `llm/client.py`、`llm/response.py` 负责。畸形结构、非法 Unicode 或工具参数中的非有限数字会转为 `LLMResponseError`，`/api/llm/chat` 返回 502；错误文本不包含供应方原始响应。填写完整 `/chat/completions` 地址也可正确查询同一服务的 `/models`。

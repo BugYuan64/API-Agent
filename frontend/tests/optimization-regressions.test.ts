@@ -42,13 +42,12 @@ describe('optimization regressions', () => {
     )
   })
 
-  it('endpoints.ts URL-encodes interpolated path parameters including agent report via request()', async () => {
+  it('endpoints.ts URL-encodes interpolated path parameters via request()', async () => {
     const urls: string[] = []
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string) => {
         urls.push(url)
-        if (url.endsWith('/report')) return new Response('# Report\nOK', { status: 200 })
         return new Response(JSON.stringify({ ok: true }), {
           status: 200,
           headers: { 'Content-Type': 'application/json' },
@@ -60,16 +59,11 @@ describe('optimization regressions', () => {
     await endpoints.deleteConsoleHistory('rec/1?x=1')
     await endpoints.readStream('ws/1#frag', 0, 500)
     await endpoints.deleteExecution('exec/1?k=v')
-    await endpoints.getAgentRun('run/1#top')
-    const report = await endpoints.getAgentReport('run/1#top')
 
-    expect(report).toBe('# Report\nOK')
     expect(urls).toContain('/api/projects/proj%2Fa%3Fb%23c/environments?limit=50&offset=0')
     expect(urls).toContain('/api/console/history/rec%2F1%3Fx%3D1')
     expect(urls).toContain('/api/streams/ws%2F1%23frag?after=0&wait_ms=500')
     expect(urls).toContain('/api/executions/exec%2F1%3Fk%3Dv')
-    expect(urls).toContain('/api/agent/runs/run%2F1%23top')
-    expect(urls).toContain('/api/agent/runs/run%2F1%23top/report')
   })
 
   it('HistoryList avoids Vue 3 double-fire when onDelete or onClear prop callback is supplied', async () => {

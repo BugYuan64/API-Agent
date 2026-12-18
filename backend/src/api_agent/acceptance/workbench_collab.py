@@ -21,7 +21,14 @@ import httpx
 from sqlalchemy import select
 
 from api_agent.acceptance.evaluators import is_mutating_method
-from api_agent.acceptance.generators import _valid_body, _valid_value_for_schema
+from api_agent.acceptance.generators import (
+    MAX_CASES_PER_ENDPOINT,
+    _valid_body,
+    _valid_value_for_schema,
+)
+from api_agent.acceptance.generators import (
+    case_spec_fingerprint as case_spec_fingerprint,
+)
 from api_agent.acceptance.models import ProjectCase
 from api_agent.infrastructure.http import bounded_send
 from api_agent.infrastructure.live import invoke_callback
@@ -42,7 +49,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CASES_PER_ENDPOINT = 3
 MIN_CASES_PER_ENDPOINT = 1
-MAX_CASES_PER_ENDPOINT = 12
 
 _CASES_PER_EP_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"每(?:个)?接口[^\d]{0,12}(\d{1,2})\s*(?:条|个)?(?:测试)?用例"),
@@ -52,7 +58,7 @@ _CASES_PER_EP_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _AUTH_HEADER_NAMES: frozenset[str] = frozenset(
-    {"authorization", "token", "x-token", "x-auth-token", "access-token", "jwt"}
+    {"authorization", "token", "x-token", "x-auth-token", "access-token", "x-api-key", "jwt"}
 )
 
 _LOGIN_PATH_RE = re.compile(r"/(?:login|signin|sign-in|auth/login|token|authenticate)(?:/|$)", re.I)
@@ -152,6 +158,147 @@ def clamp_cases_per_endpoint(raw: Any, default: int = DEFAULT_CASES_PER_ENDPOINT
     return max(MIN_CASES_PER_ENDPOINT, min(MAX_CASES_PER_ENDPOINT, val))
 
 
+def _has_explicit_no_regen_prohibition(text: str) -> bool:
+    """识别明确的否定生成指令（如「不用生成」「不要重新生成」「don't regenerate」）。"""
+    compact = re.sub(r"\s+", "", text or "")
+    return bool(
+        re.search(
+            r"(?:无需|不必|不用|不要|别|禁止|不需要|不再|不)(?:再|去|重新|重复|新)?"
+            r"(?:生成|刷新|重建|重做|覆盖|替换)",
+            compact,
+        )
+        or re.search(
+            r"\b(?:do not|don't|never|without)\s+(?:re)?generat",
+            text or "",
+            re.I,
+        )
+    )
+
+
+def _has_explicit_regeneration_directive(text: str) -> bool:
+    """识别显式且未被否定的重生成指令（优先于快捷提示尾部附带的默认「复用已有用例」模板句）。"""
+    if not text or _has_explicit_no_regen_prohibition(text):
+        return False
+    return bool(
+        re.search(
+            r"(?<![未已没无])(?:重新|再次)(?:生成|重建|刷新)"
+            r"(?!\s*(?:接口)?文档|\s*openapi|\s*swagger)"
+            r"\s*(?:所有|全部|选中|当前|勾选|这些|该|此|新(?:的)?)?\s*(?:接口)?(?:的)?"
+            r"\s*(?:新(?:的)?)?\s*(?:(?:测试)?用例|(?=$|[，,。.；;、\s]|并))|"
+            r"(?<![未已没无])(?:重建|刷新)"
+            r"\s*(?:所有|全部|选中|当前|勾选|这些|该|此|新(?:的)?)?\s*(?:接口)?(?:的)?"
+            r"\s*(?:新(?:的)?)?\s*(?:测试)?用例|"
+            r"\bregenerate\s+(?:all\s+|new\s+)?(?:endpoint\s+)?(?:test\s+)?cases?\b",
+            text,
+            re.I,
+        )
+    )
+
+
+def has_reuse_only_case_intent(text: str) -> bool:
+    """复用、仅补缺和否定生成的约束优先于同句中的用例数；显式「重新生成」优先于模板复用句。"""
+    if _has_explicit_no_regen_prohibition(text):
+        return True
+    if _has_explicit_regeneration_directive(text):
+        return False
+    compact = re.sub(r"\s+", "", text or "")
+    return bool(
+        re.search(
+            r"(?:复用|沿用|保留|使用已有|使用现有).{0,10}用例|仅补缺|只补缺|"
+            r"(?:仅|只).{0,8}(?:未生成|没有|缺少|无|缺失).{0,6}用例",
+            compact,
+        )
+        or re.search(
+            r"\breuse\b.*\bcases?\b",
+            text or "",
+            re.I,
+        )
+    )
+
+
+def extract_explicit_cases_per_endpoint_from_text(text: str) -> int | None:
+    """仅识别按接口指定的数量，避免把目标 URL 总数或用例总数当成重建依据。"""
+    match = re.search(
+        r"(?:每(?:个)?|各)\s*接口\s*(?:各|需|要|先|首次|重新|新|再)*"
+        r"(?:生成|准备|创建|设计|设置为|分配|测|跑)?\s*[:：=]?\s*(\d{1,4})\s*"
+        r"(?:条|个|(?:测试)?用例)|"
+        r"(?:每(?:个)?|各)\s*接口(?:的)?(?:测试)?用例(?:数(?:量)?)?"
+        r"\s*(?:设置为|设为|改为|调整为|定为|为|是|[:：=])\s*(\d{1,4})\s*(?:条|个)?|"
+        r"cases_per_endpoint\s*[:=]\s*(\d{1,4})\b|"
+        r"(\d{1,4})\s+(?:test\s+)?cases?\s+per\s+endpoint\b",
+        text or "",
+        re.I,
+    )
+    if not match:
+        return None
+    return clamp_cases_per_endpoint(next(value for value in match.groups() if value))
+
+
+def has_explicit_case_generation_intent(text: str) -> bool:
+    """只将用户明确提出的生成要求或每接口数量视为重建授权。"""
+    if not text or has_reuse_only_case_intent(text):
+        return False
+    if _has_explicit_regeneration_directive(text):
+        return True
+    return extract_explicit_cases_per_endpoint_from_text(text) is not None or bool(
+        re.search(
+            r"(?<![未已没无])(?:重新|再次|先|全部|统一)?(?:生成|重建|刷新)"
+            r"(?!\s*(?:接口)?文档|\s*openapi|\s*swagger)"
+            r"\s*(?:所有|全部|选中|当前|勾选|这些|该|此|新(?:的)?)?\s*(?:接口)?(?:的)?"
+            r"\s*(?:新(?:的)?)?\s*(?:测试)?用例|"
+            r"\b(?:re)?generate\s+(?:all\s+|new\s+)?(?:endpoint\s+)?(?:test\s+)?cases?\b",
+            text,
+            re.I,
+        )
+    )
+
+
+def is_bare_confirmation_or_credential_reply(text: str) -> bool:
+    """仅允许单纯的确认、继续或凭据回复承接上轮意图。"""
+    text = (text or "").strip()
+    if not text or has_reuse_only_case_intent(text) or has_explicit_case_generation_intent(text):
+        return False
+    if any(token in text for token in _DENY_CONSENT_TOKENS):
+        return False
+    if not re.search(r"[a-zA-Z0-9\u4e00-\u9fff]", text):
+        return False
+    if re.search(
+        r"(?:再测|重测|复测|重新测|测试(?!账号|账户)|测一下|跑一遍|执行接口|\b(?:re)?test\b)",
+        text.replace("继续测试", "继续"),
+        re.I,
+    ):
+        return False
+    if re.search(
+        r"(?:账号|用户名|密码|口令|\b(?:username|password|token|jwt|pwd)\b)\s*[:：=是为]",
+        text,
+        re.I,
+    ):
+        return True
+    if extract_ephemeral_workbench_credentials(text):
+        return True
+    return bool(
+        re.fullmatch(
+            r"(?:[\s,，。.!！、]|请|并|后|好[的吧]?|行|可以|是的?|没问题|确认|同意|允许|授权|"
+            r"批准|开启|打开|写入?|权限|操作|自动|注册|登录|创建|测试账号|账号|继续|执行|"
+            r"yes|ok(?:ay)?|confirm|continue|proceed|agree|allow)+",
+            text.replace("继续测试", "继续"),
+            re.I,
+        )
+    )
+
+
+def resolve_effective_user_intent_message(
+    latest_user_message: str | None, recent_user_messages: list[str] | None = None
+) -> str:
+    """沿连续确认回溯到最近一条独立指令，不跨过新的任务。"""
+    latest = (latest_user_message or "").strip()
+    if is_bare_confirmation_or_credential_reply(latest):
+        for message in reversed(recent_user_messages or []):
+            if message.strip() and not is_bare_confirmation_or_credential_reply(message):
+                return message.strip()
+    return latest
+
+
 def parse_cases_per_endpoint(
     args: dict[str, Any],
     settings_context: dict[str, Any] | None = None,
@@ -178,30 +325,6 @@ def parse_cases_per_endpoint(
     return DEFAULT_CASES_PER_ENDPOINT, False
 
 
-def case_spec_fingerprint(endpoint_key: str, spec: dict[str, Any]) -> str:
-    """计算单条测试用例的规范化请求特征指纹，防止同一接口生成完全重复的用例。"""
-    method = str(spec.get("method") or "GET").upper()
-    path = str(spec.get("path") or "").strip()
-    query = spec.get("query") if isinstance(spec.get("query"), dict) else {}
-    headers = spec.get("headers") if isinstance(spec.get("headers"), dict) else {}
-    body = spec.get("body")
-    messages = spec.get("messages") if isinstance(spec.get("messages"), list) else []
-    assertions = spec.get("assertions") if isinstance(spec.get("assertions"), list) else []
-    canonical = {
-        "ek": endpoint_key,
-        "m": method,
-        "p": path,
-        "q": sorted((str(k), str(v)) for k, v in query.items()),
-        "h": sorted((str(k).lower(), str(v)) for k, v in headers.items()),
-        "b": body,
-        "ws": [str(x) for x in messages],
-        "ws_st": spec.get("expect_handshake_status"),
-        "a": assertions,
-    }
-    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True, default=str)
-    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:32]
-
-
 def _endpoint_requires_auth(ep: CatalogEndpoint) -> tuple[bool, str | None, str]:
     """检测接口是否需要鉴权，并推断认证请求头名称与前缀。"""
     for param in ep.parameters:
@@ -209,6 +332,10 @@ def _endpoint_requires_auth(ep: CatalogEndpoint) -> tuple[bool, str | None, str]
             if param.name.lower() == "authorization":
                 return True, "Authorization", "Bearer "
             return True, param.name, ""
+    for scheme in ep.auth_schemes:
+        header = scheme.strip()
+        if header.lower() in _AUTH_HEADER_NAMES and header.lower() != "authorization":
+            return True, header, ""
     if ep.auth_required:
         return True, "Authorization", "Bearer "
     return False, None, ""
@@ -1759,17 +1886,27 @@ def diagnose_execution_failures(url_summaries: list[dict[str, Any]]) -> dict[str
             for c in cases_list:
                 c_status = str(c.get("status") or "")
                 c_category = str(c.get("category") or "")
-                err_k = str(c.get("error_kind") or "")
                 h_st = c.get("http_status")
                 if isinstance(h_st, int):
                     http_statuses.append(h_st)
-                if err_k == "write_not_allowed":
-                    has_write_block = True
-                if err_k in {"request_failed", "timeout", "target_rejected", "invalid_url"}:
-                    has_transport_fail = True
-                if c_status == "failed" and h_st in {401, 403} and c_category != "auth":
-                    has_auth_fail = True
-                for rd in c.get("rounds") or []:
+                for rd in [c, *(c.get("rounds") or [])]:
+                    err_k = str(rd.get("error_kind") or "").lower()
+                    if err_k == "write_not_allowed":
+                        has_write_block = True
+                    if (
+                        err_k
+                        in {
+                            "request_failed",
+                            "timeout",
+                            "request_timeout",
+                            "target_rejected",
+                            "invalid_url",
+                            "connection_error",
+                            "plan_rejected",
+                        }
+                        or "timeout" in err_k
+                    ):
+                        has_transport_fail = True
                     rd_failed = c_status == "failed" or str(rd.get("status") or "") == "failed"
                     if rd_failed and c_category != "auth" and rd.get("http_status") in {401, 403}:
                         has_auth_fail = True
@@ -1779,7 +1916,9 @@ def diagnose_execution_failures(url_summaries: list[dict[str, Any]]) -> dict[str
                             msg = str(a.get("message") or "")
                             actual_txt = str(a.get("actual") or "")
                             combined = f"{msg} {actual_txt}".lower()
-                            if a_kind == "no_stacktrace_leak":
+                            if a_kind == "transport":
+                                has_transport_fail = True
+                            elif a_kind == "no_stacktrace_leak":
                                 has_leak_defect = True
                             elif any(
                                 kw in combined

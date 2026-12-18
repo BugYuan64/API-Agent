@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import os
@@ -33,6 +34,8 @@ from api_agent.acceptance.evaluators import (
     run_readonly_sqlite_validator,
 )
 from api_agent.acceptance.generators import (
+    COMPATIBILITY_HEADERS,
+    _is_sse_endpoint,
     build_deterministic_drafts,
     select_balanced_drafts,
 )
@@ -2287,7 +2290,6 @@ class AcceptanceRunManager:
                 and str(case.get("category") or "") == "functional"
                 and ep_obj is not None
                 and ek == str(saved_test_account.get("login_endpoint_key") or "")
-                and isinstance(spec.get("body"), dict)
             ):
                 from api_agent.acceptance.workbench_collab import _build_login_body
 
@@ -2313,16 +2315,14 @@ class AcceptanceRunManager:
                 should_inject = same_service
                 if should_inject and ep_obj is not None:
                     from api_agent.acceptance.workbench_collab import (
-                        _endpoint_requires_auth,
                         _is_login_endpoint,
                         _is_register_endpoint,
                     )
 
-                    if _is_login_endpoint(ep_obj) or _is_register_endpoint(ep_obj):
-                        should_inject = False
-                    else:
-                        ep_req_auth, _ep_h, _ep_p = _endpoint_requires_auth(ep_obj)
-                        should_inject = ep_req_auth or ep_obj.method == "WEBSOCKET"
+                    # Source scans may miss authentication enforced by service-wide filters.
+                    should_inject = not (
+                        _is_login_endpoint(ep_obj) or _is_register_endpoint(ep_obj)
+                    )
 
                 r_token = str(runtime_auth.get("token") or "").strip()
                 r_header = str(runtime_auth.get("header_name") or "Authorization").strip()
@@ -2393,6 +2393,17 @@ class AcceptanceRunManager:
                     category=str(case.get("category") or "functional"),
                 )
             else:
+                # Empty assertions compile to a JSON check, which cannot validate an SSE stream.
+                if ep_obj and _is_sse_endpoint(ep_obj) and not spec_with_prefix.get("assertions"):
+                    spec_with_prefix["assertions"] = [{"kind": "response_time", "expected": 15000}]
+                # Bind only the generator's fixed, non-sensitive compatibility values. The
+                # execution schema requires runtime placeholders for custom request headers.
+                header_vars: dict[str, str] = {}
+                for name, value in spec_headers.items():
+                    if (name, value) in COMPATIBILITY_HEADERS:
+                        variable = f"compat_header_{len(header_vars)}"
+                        header_vars[variable] = value
+                        spec_headers[name] = "{{" + variable + "}}"
                 req_case = compile_case_to_request(f"c-{case['id'][:10]}", spec_with_prefix)
                 res = await execute_case_batch(
                     execution_service=execution_service,
@@ -2400,7 +2411,7 @@ class AcceptanceRunManager:
                     allowed_methods=[method],
                     path_templates=template_paths,
                     auth_ref=effective_auth,
-                    variables={},
+                    variables=header_vars,
                     requests=[req_case],
                     engine=engine,
                     timeout_ms=20_000,
@@ -3093,8 +3104,7 @@ class AcceptanceRunManager:
                 now = utc_now()
                 row.status = "cancelled"
                 row.stop_reason = row.stop_reason or "user_cancelled"
-                row.finished_at = row.finished_at or now
-                row.updated_at = now
+                row.ended_at = row.ended_at or now
                 await session.commit()
                 self._emit(
                     run_id,
@@ -3110,6 +3120,340 @@ class AcceptanceRunManager:
                     done=True,
                 )
         return await self.get_run(run_id)
+
+    async def merge_retry_run_into_parent(
+        self,
+        parent_run_id: str,
+        retry_run_id: str,
+        *,
+        retried_endpoint_keys: list[str] | None = None,
+        guidance: str = "",
+    ) -> AcceptanceRunDetail | None:
+        """将定向复测子运行的结果原地合并回主验收运行并删除临时子运行，避免覆盖未复测接口。"""
+        clean_parent_id = str(parent_run_id or "").strip()
+        clean_retry_id = str(retry_run_id or "").strip()
+        if not clean_parent_id or not clean_retry_id or clean_parent_id == clean_retry_id:
+            return None
+
+        async with self.database.session() as session:
+            parent_run = await session.get(AcceptanceRun, clean_parent_id)
+            retry_run = await session.get(AcceptanceRun, clean_retry_id)
+            if (
+                parent_run is None
+                or retry_run is None
+                or parent_run.project_id != retry_run.project_id
+            ):
+                return None
+
+            parent_summaries: list[dict[str, Any]] = copy.deepcopy(
+                list(parent_run.url_summaries or [])
+            )
+            retry_summaries: list[dict[str, Any]] = copy.deepcopy(
+                list(retry_run.url_summaries or [])
+            )
+
+            retried_pairs: set[tuple[str, str]] = set()
+            all_retried_keys: set[str] = {
+                str(k).strip() for k in (retried_endpoint_keys or []) if str(k).strip()
+            }
+
+            parent_by_tid: dict[str, dict[str, Any]] = {
+                str(u.get("target_url_id") or ""): u for u in parent_summaries
+            }
+
+            for retry_u in retry_summaries:
+                tid = str(retry_u.get("target_url_id") or "")
+                retry_eps_by_key: dict[str, dict[str, Any]] = {}
+                for ep in retry_u.get("endpoints") or []:
+                    ek = str(ep.get("endpoint_key") or "").strip()
+                    if not ek:
+                        continue
+                    ep_copy = copy.deepcopy(ep)
+                    ep_copy["retried"] = True
+                    retry_eps_by_key[ek] = ep_copy
+                    retried_pairs.add((tid, ek))
+                    all_retried_keys.add(ek)
+
+                parent_u = parent_by_tid.get(tid)
+                if parent_u is None:
+                    merged_u = copy.deepcopy(retry_u)
+                    merged_u["endpoints"] = list(retry_eps_by_key.values())
+                    parent_summaries.append(merged_u)
+                    parent_by_tid[tid] = merged_u
+                    parent_u = merged_u
+                else:
+                    merged_eps: list[dict[str, Any]] = []
+                    seen_keys: set[str] = set()
+                    for existing_ep in parent_u.get("endpoints") or []:
+                        ek = str(existing_ep.get("endpoint_key") or "").strip()
+                        if ek in retry_eps_by_key:
+                            merged_eps.append(retry_eps_by_key[ek])
+                        else:
+                            merged_eps.append(existing_ep)
+                        if ek:
+                            seen_keys.add(ek)
+                    for ek, retry_ep in retry_eps_by_key.items():
+                        if ek not in seen_keys:
+                            merged_eps.append(retry_ep)
+                    parent_u["endpoints"] = merged_eps
+
+                eps_out = list(parent_u.get("endpoints") or [])
+                p_cnt = sum(int(ep.get("passed") or 0) for ep in eps_out)
+                f_cnt = sum(int(ep.get("failed") or 0) for ep in eps_out)
+                s_cnt = sum(int(ep.get("skipped") or 0) for ep in eps_out)
+                i_cnt = sum(int(ep.get("insufficient_evidence") or 0) for ep in eps_out)
+                if f_cnt > 0:
+                    u_verdict = "failed"
+                elif p_cnt > 0 and i_cnt == 0:
+                    u_verdict = "passed"
+                else:
+                    u_verdict = "insufficient_evidence"
+                parent_u["status"] = "completed"
+                parent_u["verdict"] = u_verdict
+                parent_u["passed"] = p_cnt
+                parent_u["failed"] = f_cnt
+                parent_u["skipped"] = s_cnt
+                parent_u["insufficient_evidence"] = i_cnt
+                parent_u["total_cases"] = p_cnt + f_cnt + s_cnt + i_cnt
+                parent_u["endpoint_count"] = len(eps_out)
+
+            # Re-parent retry rounds onto parent_run with sequential round_index.
+            parent_rounds = list(
+                (
+                    await session.scalars(
+                        select(AcceptanceRound)
+                        .where(AcceptanceRound.run_id == clean_parent_id)
+                        .order_by(AcceptanceRound.round_index.asc())
+                    )
+                ).all()
+            )
+            next_round_idx = max((r.round_index for r in parent_rounds), default=-1) + 1
+            child_rounds = list(
+                (
+                    await session.scalars(
+                        select(AcceptanceRound)
+                        .where(AcceptanceRound.run_id == clean_retry_id)
+                        .order_by(AcceptanceRound.round_index.asc())
+                    )
+                ).all()
+            )
+            ep_preview = ", ".join(sorted(all_retried_keys)[:6]) or "指定失败接口"
+            guidance_suffix = f"：{guidance.strip()[:200]}" if guidance.strip() else ""
+            round_idx_map: dict[int, int] = {}
+            for child_round in child_rounds:
+                old_idx = child_round.round_index
+                round_idx_map[old_idx] = next_round_idx
+                child_round.run_id = clean_parent_id
+                child_round.round_index = next_round_idx
+                child_round.kind = "agent_retry"
+                child_round.trigger_reason = f"主 Agent 定向复测（{ep_preview}）{guidance_suffix}"
+                next_round_idx += 1
+
+            # Replace stale parent evidence for retried (target_url_id, target_key) pairs,
+            # then migrate child evidence before deleting retry_run so CASCADE cannot remove them.
+            parent_ev_rows = list(
+                (
+                    await session.scalars(
+                        select(AcceptanceEvidence).where(
+                            AcceptanceEvidence.run_id == clean_parent_id
+                        )
+                    )
+                ).all()
+            )
+            for ev in parent_ev_rows:
+                pair = (str(ev.target_url_id or ""), str(ev.target_key or ""))
+                if pair in retried_pairs or (
+                    ev.target_url_id is None and str(ev.target_key or "") in all_retried_keys
+                ):
+                    await session.delete(ev)
+
+            child_ev_rows = list(
+                (
+                    await session.scalars(
+                        select(AcceptanceEvidence).where(
+                            AcceptanceEvidence.run_id == clean_retry_id
+                        )
+                    )
+                ).all()
+            )
+            fallback_round_idx = max(0, next_round_idx - 1)
+            for ev in child_ev_rows:
+                mapped_round = round_idx_map.get(ev.round_index, fallback_round_idx)
+                ev.run_id = clean_parent_id
+                ev.round_index = mapped_round
+                if not str(ev.evidence_key or "").startswith("retry"):
+                    ev.evidence_key = f"retry{mapped_round}:{ev.evidence_key}"[:160]
+
+            await session.flush()
+
+            merged_missing = [
+                item
+                for item in list(parent_run.missing_evidence or [])
+                if (
+                    str(item.get("target_url_id") or ""),
+                    str(item.get("target_key") or ""),
+                )
+                not in retried_pairs
+                and not (
+                    not item.get("target_url_id")
+                    and str(item.get("target_key") or "") in all_retried_keys
+                )
+            ]
+            merged_missing.extend(list(retry_run.missing_evidence or []))
+
+            all_ev_rows = list(
+                (
+                    await session.scalars(
+                        select(AcceptanceEvidence)
+                        .where(AcceptanceEvidence.run_id == clean_parent_id)
+                        .order_by(AcceptanceEvidence.round_index.asc(), AcceptanceEvidence.id.asc())
+                    )
+                ).all()
+            )
+            all_ev_dicts: list[dict[str, Any]] = [
+                {
+                    "evidence_key": ev.evidence_key,
+                    "target_url_id": ev.target_url_id,
+                    "target_url": ev.target_url,
+                    "service_key": ev.service_key,
+                    "service_name": ev.service_name,
+                    "target_label": ev.target_label,
+                    "target_type": ev.target_type,
+                    "target_key": ev.target_key,
+                    "category": ev.category,
+                    "case_id": ev.case_id,
+                    "case_version": ev.case_version,
+                    "case_name": ev.case_name,
+                    "round_index": ev.round_index,
+                    "kind": ev.kind,
+                    "pointer": ev.pointer,
+                    "expected": ev.expected,
+                    "actual": ev.actual,
+                    "passed": ev.passed,
+                    "http_status": ev.http_status,
+                    "latency_ms": ev.latency_ms,
+                    "error_kind": ev.error_kind,
+                    "message": ev.message,
+                }
+                for ev in all_ev_rows
+            ]
+
+            targets: list[dict[str, str]] = [
+                {
+                    "target_type": str(t.get("target_type") or "endpoint"),
+                    "target_key": str(t.get("target_key") or ""),
+                    "label": str(t.get("label") or t.get("target_key") or ""),
+                }
+                for t in ((parent_run.frozen_config or {}).get("targets") or [])
+                if isinstance(t, dict) and str(t.get("target_key") or "").strip()
+            ]
+            seen_target_keys: set[str] = {t["target_key"] for t in targets}
+            for u in parent_summaries:
+                for ep in u.get("endpoints") or []:
+                    ek = str(ep.get("endpoint_key") or "").strip()
+                    if ek and ek not in seen_target_keys:
+                        seen_target_keys.add(ek)
+                        targets.append(
+                            {
+                                "target_type": "endpoint",
+                                "target_key": ek,
+                                "label": str(ep.get("summary") or ek),
+                            }
+                        )
+
+            selected_categories = list(parent_run.categories or ["functional"])
+            required_categories = list(parent_run.required_categories or ["functional"])
+            pass_criteria = (parent_run.frozen_config or {}).get("pass_criteria") or {}
+            coverage_matrix, verdict, summary_metrics = build_coverage_and_verdict(
+                targets=targets,
+                selected_categories=selected_categories,
+                required_categories=required_categories,
+                evidence_rows=all_ev_dicts,
+                missing_evidence=merged_missing,
+                max_failed_assertions=int(pass_criteria.get("max_failed_assertions") or 0),
+            )
+            summary_metrics["url_count"] = len(parent_summaries)
+            summary_metrics["passed_urls"] = sum(
+                1 for u in parent_summaries if u.get("verdict") == "passed"
+            )
+            summary_metrics["failed_urls"] = sum(
+                1 for u in parent_summaries if u.get("verdict") == "failed"
+            )
+            summary_metrics["skipped_cases"] = sum(
+                int(u.get("skipped") or 0) for u in parent_summaries
+            )
+            existing_subagent = (
+                (parent_run.summary_metrics or {}).get("subagent")
+                if isinstance(parent_run.summary_metrics, dict)
+                else None
+            )
+            if isinstance(existing_subagent, dict):
+                summary_metrics["subagent"] = existing_subagent
+            summary_metrics["result_highlights"] = extract_result_highlights(
+                run_name=parent_run.name,
+                verdict=verdict,
+                url_summaries=parent_summaries,
+                evidence=all_ev_dicts,
+                applied_skills=list(parent_run.applied_skills or []),
+                subagent_report=existing_subagent if isinstance(existing_subagent, dict) else None,
+            )
+
+            parent_budget = dict(parent_run.budget_usage or {})
+            retry_budget = dict(retry_run.budget_usage or {})
+            merged_budget = {
+                "rounds_executed": next_round_idx,
+                "max_rounds": max(
+                    int(parent_budget.get("max_rounds") or 0),
+                    int(retry_budget.get("max_rounds") or 0),
+                    next_round_idx,
+                ),
+                "target_requests_used": int(parent_budget.get("target_requests_used") or 0)
+                + int(retry_budget.get("target_requests_used") or 0),
+                "max_target_requests": max(
+                    int(parent_budget.get("max_target_requests") or 0),
+                    int(retry_budget.get("max_target_requests") or 0),
+                ),
+                "model_calls_used": int(parent_budget.get("model_calls_used") or 0)
+                + int(retry_budget.get("model_calls_used") or 0),
+                "max_model_calls": max(
+                    int(parent_budget.get("max_model_calls") or 0),
+                    int(retry_budget.get("max_model_calls") or 0),
+                ),
+            }
+
+            now = utc_now()
+            events = list(parent_run.events or [])
+            events.append(
+                {
+                    "seq": len(events) + 1,
+                    "timestamp": now.isoformat(),
+                    "stage": "agent_retry_merged",
+                    "message": (
+                        f"已原地合并定向复测结果（{ep_preview}），"
+                        f"保留其余未复测接口状态，最新权威裁定：{verdict}。"
+                    ),
+                }
+            )
+
+            parent_run.status = "completed"
+            parent_run.verdict = verdict
+            parent_run.url_summaries = parent_summaries
+            parent_run.coverage_matrix = coverage_matrix
+            parent_run.missing_evidence = merged_missing
+            parent_run.summary_metrics = summary_metrics
+            parent_run.budget_usage = merged_budget
+            parent_run.duration_ms = round(
+                float(parent_run.duration_ms or 0.0) + float(retry_run.duration_ms or 0.0), 2
+            )
+            parent_run.ended_at = now
+            parent_run.events = events
+
+            await session.delete(retry_run)
+            await session.commit()
+
+        self.live.pop(clean_retry_id, None)
+        self._terminal_live.pop(clean_retry_id, None)
+        return await self.get_run(clean_parent_id)
 
     async def list_runs(
         self, project_id: str, *, limit: int = 50, offset: int = 0

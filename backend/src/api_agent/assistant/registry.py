@@ -1,8 +1,8 @@
 """严格按页面作用域隔离的 AI 助手工具注册表与统一调度器。
 
-职责：声明并分发全站 5 个作用域（console/websocket/tasks/model_testing/workbench）允许调用的工具，
+职责：声明并分发全站 4 个作用域（console/websocket/model_testing/workbench）允许调用的工具，
 负责参数校验、同源临时密钥边界检查、统一异常捕获脱敏，以及工具执行后最新测试快照与前端表单补丁同步。
-主要依赖：acceptance.multi_agent、acceptance.workbench_collab、console/streams/tasks/llm.tools。
+主要依赖：acceptance.multi_agent、acceptance.workbench_collab、console/streams/llm.tools。
 边界：绝不允许越权调用非本作用域工具；未捕获的 ApiError 统一转为结构化错误对象，
 避免中断整轮助手会话。
 """
@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from pydantic import ValidationError
@@ -30,6 +30,7 @@ from api_agent.acceptance.workbench_collab import (
     update_workbench_selection_tool,
 )
 from api_agent.agent.service import AgentService
+from api_agent.assistant.chat_helpers import READ_CURRENT_TEST_TOOL, build_current_test_tool_payload
 from api_agent.assistant.models import VALID_PAGE_SCOPES, PageScope
 from api_agent.console.runner import ConsoleRunManager
 from api_agent.console.tools import (
@@ -61,14 +62,6 @@ from api_agent.streams.tools import (
     read_websocket_sub_case,
     run_websocket_ai_suite,
 )
-from api_agent.tasks.chat import READ_CURRENT_TEST_TOOL, build_current_test_tool_payload
-from api_agent.tasks.schemas import Catalog
-from api_agent.tasks.service import TaskManager
-from api_agent.tasks.tools import (
-    TASKS_TOOL_DEFINITIONS,
-    read_task_sub_case,
-    run_tasks_ai_suite,
-)
 
 logger = logging.getLogger("api_agent")
 
@@ -76,7 +69,6 @@ SUITE_STARTING_TOOLS: frozenset[str] = frozenset(
     {
         "run_console_ai_suite",
         "run_websocket_ai_suite",
-        "run_tasks_ai_suite",
         "run_model_testing_ai_suite",
         "run_workbench_collaborative_test",
         "retry_failed_workbench_endpoints",
@@ -101,14 +93,6 @@ SCOPE_TOOL_WHITELIST: dict[PageScope, frozenset[str]] = {
             "run_websocket_ai_suite",
             "read_websocket_sub_case",
             "fill_websocket_form",
-            *_GLOBAL_MEMORY_TOOL_NAMES,
-        }
-    ),
-    "tasks": frozenset(
-        {
-            "read_current_test_result",
-            "run_tasks_ai_suite",
-            "read_task_sub_case",
             *_GLOBAL_MEMORY_TOOL_NAMES,
         }
     ),
@@ -144,7 +128,6 @@ _SCOPE_TOOL_DEFINITIONS: dict[PageScope, tuple[ToolDefinition, ...]] = {
         *WEBSOCKET_TOOL_DEFINITIONS,
         *GLOBAL_MEMORY_TOOL_DEFINITIONS,
     ),
-    "tasks": (READ_CURRENT_TEST_TOOL, *TASKS_TOOL_DEFINITIONS, *GLOBAL_MEMORY_TOOL_DEFINITIONS),
     "model_testing": (
         READ_CURRENT_TEST_TOOL,
         *MODEL_TESTING_TOOL_DEFINITIONS,
@@ -177,9 +160,7 @@ class ToolExecutionContext:
     generation_agent: AgentService | None = None
     current_test: dict[str, Any] | None = None
     history_id: str | None = None
-    task_id: str | None = None
     settings_context: dict[str, Any] | None = None
-    base_catalog: dict[str, Any] | None = None
     ephemeral_api_key: str | None = None
     ephemeral_workbench_creds: dict[str, str] | None = None
     project_memory_hints: str = ""
@@ -191,9 +172,11 @@ class ToolExecutionContext:
     on_case_result: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
     on_form_patch: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None
     session_factory: Callable[[], Any] | None = None
+    primary_workbench_run_id: str | None = None
     active_child_run_id: str | None = None
     active_child_scope: PageScope | None = None
     bound_ephemeral_origin: str | None = None
+    recent_user_messages: list[str] = field(default_factory=list, repr=False)
 
     def clear_ephemeral_secrets(self) -> None:
         """立刻清空上下文中暂存的内存态临时凭证。"""
@@ -202,15 +185,6 @@ class ToolExecutionContext:
             self.ephemeral_workbench_creds.clear()
             self.ephemeral_workbench_creds = None
         self.bound_ephemeral_origin = None
-
-
-def _coerce_optional_int(value: Any) -> int | None:
-    if value is None or isinstance(value, bool):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _extract_bound_base_url(mapping: Any) -> str | None:
@@ -281,7 +255,6 @@ class AssistantToolRegistry:
         settings: Settings,
         console_runs: ConsoleRunManager,
         stream_suites: StreamSuiteRunner,
-        tasks: TaskManager,
         model_tests: ModelTestManager,
         acceptance_runs: AcceptanceRunManager | None = None,
     ) -> None:
@@ -289,7 +262,6 @@ class AssistantToolRegistry:
         self.settings = settings
         self.console_runs = console_runs
         self.stream_suites = stream_suites
-        self.tasks = tasks
         self.model_tests = model_tests
         self.acceptance_runs = acceptance_runs
 
@@ -335,8 +307,6 @@ class AssistantToolRegistry:
                 await self.console_runs.cancel(clean_id)
             elif scope == "websocket":
                 await self.stream_suites.cancel(clean_id)
-            elif scope == "tasks":
-                await self.tasks.cancel(clean_id)
             elif scope == "model_testing":
                 await self.model_tests.cancel(clean_id)
             elif scope == "workbench" and self.acceptance_runs is not None:
@@ -348,15 +318,6 @@ class AssistantToolRegistry:
                 clean_id,
                 exc_info=True,
             )
-
-    def _resolve_task_record(self, ctx: ToolExecutionContext) -> dict[str, Any] | None:
-        target_task_id = ctx.task_id or (ctx.history_id if ctx.scope == "tasks" else None)
-        if not target_task_id:
-            return None
-        try:
-            return self.tasks.get_task(target_task_id)
-        except (FileNotFoundError, ValueError):
-            return None
 
     async def dispatch(
         self,
@@ -380,21 +341,22 @@ class AssistantToolRegistry:
             child_id = (
                 bound_payload.get("run_id")
                 or bound_payload.get("history_id")
-                or bound_payload.get("task_id")
                 or bound_payload.get("id")
             )
             if isinstance(child_id, str) and child_id.strip():
-                ctx.active_child_run_id = child_id.strip()
+                clean_child_id = child_id.strip()
+                ctx.active_child_run_id = clean_child_id
                 ctx.active_child_scope = scope
+                if scope == "workbench":
+                    ctx.primary_workbench_run_id = clean_child_id
             await invoke_callback(ctx.on_run_bound, bound_payload)
 
         try:
             if tool_name == "read_current_test_result":
                 include_body = bool(safe_args.get("include_body", True))
-                task_record = self._resolve_task_record(ctx)
                 return build_current_test_tool_payload(
                     ctx.current_test,
-                    task_record,
+                    None,
                     ctx.agent.context,
                     include_body=include_body,
                 )
@@ -446,44 +408,6 @@ class AssistantToolRegistry:
 
             if tool_name == "fill_websocket_form":
                 return await fill_websocket_form(safe_args)
-
-            if tool_name == "run_tasks_ai_suite":
-                validated_catalog = (
-                    Catalog.model_validate(ctx.base_catalog)
-                    if ctx.base_catalog is not None
-                    else None
-                )
-                planning_agent = ctx.generation_agent or ctx.agent
-                result = await run_tasks_ai_suite(
-                    self.tasks,
-                    planning_agent,
-                    ctx.agent,
-                    safe_args,
-                    settings_context=ctx.settings_context,
-                    base_catalog=validated_catalog,
-                    on_run_bound=_handle_run_bound,
-                    on_case_done=ctx.on_case_done,
-                )
-                self._sync_suite_result_to_context(ctx, result)
-                return result
-
-            if tool_name == "read_task_sub_case":
-                task_id = str(
-                    safe_args.get("task_id")
-                    or safe_args.get("history_id")
-                    or ctx.task_id
-                    or ctx.history_id
-                    or ""
-                ).strip()
-                raw_case_id = safe_args.get("case_id")
-                case_id = str(raw_case_id).strip() if raw_case_id is not None else None
-                return await read_task_sub_case(
-                    self.tasks,
-                    task_id,
-                    case_id=case_id or None,
-                    case_index=_coerce_optional_int(safe_args.get("case_index")),
-                    round=_coerce_optional_int(safe_args.get("round")),
-                )
 
             if tool_name == "discover_model_testing_models":
                 return await self._dispatch_model_testing_discover(safe_args, ctx)
@@ -573,6 +497,8 @@ class AssistantToolRegistry:
                     self.acceptance_runs,
                     self.database,
                     safe_args,
+                    latest_user_message=ctx.latest_user_message,
+                    recent_user_messages=ctx.recent_user_messages,
                     current_test=ctx.current_test,
                     settings_context=ctx.settings_context,
                     generation_agent=ctx.generation_agent,
@@ -585,6 +511,8 @@ class AssistantToolRegistry:
                     on_form_patch=ctx.on_form_patch,
                 )
                 self._sync_workbench_result_to_context(ctx, result)
+                if isinstance(result, dict) and result.get("run_id"):
+                    ctx.primary_workbench_run_id = str(result["run_id"]).strip() or None
                 return result
 
             if tool_name == "retry_failed_workbench_endpoints":
@@ -594,22 +522,42 @@ class AssistantToolRegistry:
                         "error": "acceptance_manager_unavailable",
                         "message": "工作台多 URL 测试执行器当前不可用",
                     }
+                merge_into_run_id = ctx.primary_workbench_run_id or (
+                    str(ctx.current_test.get("run_id")).strip()
+                    if isinstance(ctx.current_test, dict) and ctx.current_test.get("run_id")
+                    else None
+                )
+
+                async def _track_retry_child(child_run_id: str) -> None:
+                    clean_id = str(child_run_id or "").strip()
+                    if clean_id:
+                        ctx.active_child_run_id = clean_id
+                        ctx.active_child_scope = scope
+
                 result = await retry_failed_workbench_endpoints(
                     self.acceptance_runs,
                     self.database,
                     safe_args,
+                    merge_into_run_id=merge_into_run_id,
                     current_test=ctx.current_test,
                     settings_context=ctx.settings_context,
                     generation_agent=ctx.generation_agent,
                     primary_agent=ctx.agent,
                     project_memory_hints=ctx.project_memory_hints,
                     on_run_bound=_handle_run_bound,
+                    on_child_started=_track_retry_child,
                     on_status=ctx.on_status,
                     on_endpoint_progress=ctx.on_endpoint_progress,
                     on_case_result=ctx.on_case_result,
                     on_form_patch=ctx.on_form_patch,
                 )
                 self._sync_workbench_result_to_context(ctx, result)
+                if (
+                    not ctx.primary_workbench_run_id
+                    and isinstance(result, dict)
+                    and result.get("run_id")
+                ):
+                    ctx.primary_workbench_run_id = str(result["run_id"]).strip() or None
                 return result
 
             return {
@@ -692,8 +640,6 @@ class AssistantToolRegistry:
             return
         clean_id = latest_id.strip()
         ctx.history_id = clean_id
-        if ctx.scope == "tasks":
-            ctx.task_id = clean_id
         base_ct = dict(ctx.current_test) if isinstance(ctx.current_test, dict) else {}
         base_ct["has_result"] = True
         base_ct["latest_run_id"] = clean_id

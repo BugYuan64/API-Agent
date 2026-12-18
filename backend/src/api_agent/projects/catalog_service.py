@@ -234,7 +234,7 @@ class ProjectCatalogService:
             diff.impacted_case_count = c_cnt
             diff.impacted_scenario_count = s_cnt
 
-        discovered_services = discover_source_services(suggested_name, endpoints)
+        discovered_services = discover_source_services(suggested_name, endpoints, snapshot=snapshot)
         return CatalogImportPreview(
             project_id=payload.project_id,
             suggested_project_name=suggested_name,

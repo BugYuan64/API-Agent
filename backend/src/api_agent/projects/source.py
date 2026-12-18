@@ -7,11 +7,14 @@ but runtime registrations, generated code and dynamic prefixes still require rev
 import ast
 import hashlib
 import json
+import math
 import os
 import re
 import stat
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Any
 
 from pydantic import BaseModel, Field
 
@@ -284,6 +287,16 @@ class SourceEndpoint(BaseModel):
     line: int
     framework: str
     warnings: list[str] = Field(default_factory=list)
+    summary: str = ""
+    description: str = ""
+    protocol: str = "http"
+    parameters: list[dict[str, object]] = Field(default_factory=list)
+    request_body_required: bool = False
+    request_schema: dict[str, object] = Field(default_factory=dict)
+    request_example: object = None
+    responses: list[dict[str, object]] = Field(default_factory=list)
+    auth_required: bool = False
+    auth_schemes: list[str] = Field(default_factory=list)
 
 
 class SourceIssue(BaseModel):
@@ -403,8 +416,23 @@ def _finish(snapshot: SourceSnapshot) -> SourceSnapshot:
             scan_literals=False,
         )
         source.sha256 = hashlib.sha256(source.content.encode("utf-8")).hexdigest()
+
+    def redact_metadata(value: Any) -> Any:
+        if isinstance(value, str):
+            return REDACTED if value in literals else sanitize_source(value)
+        if isinstance(value, list):
+            return [redact_metadata(item) for item in value]
+        if isinstance(value, dict):
+            return {key: redact_metadata(item) for key, item in value.items()}
+        return value
+
     for endpoint in snapshot.endpoints:
         endpoint.path = sanitize_source(endpoint.path)
+        endpoint.summary = redact_metadata(endpoint.summary)
+        endpoint.description = redact_metadata(endpoint.description)
+        endpoint.parameters = redact_metadata(endpoint.parameters)
+        endpoint.request_schema = redact_metadata(endpoint.request_schema)
+        endpoint.responses = redact_metadata(endpoint.responses)
     snapshot.scanned_files = len(snapshot.files)
     snapshot.sha256 = hashlib.sha256(
         json.dumps(
@@ -563,8 +591,370 @@ def _join_path(prefix: str, path: str) -> str:
     return (prefix.rstrip("/") + "/" + path.lstrip("/")) if prefix else (path or "/")
 
 
+_GENERIC_SOURCE_DIRS = frozenset(
+    {
+        "src",
+        "app",
+        "backend",
+        "api",
+        "routes",
+        "routers",
+        "controllers",
+        "server",
+        "pkg",
+        "internal",
+        "cmd",
+        "lib",
+        "main",
+    }
+)
+AUTH_HEADERS = frozenset({"token", "authorization", "x-token", "x-auth-token", "x-api-key"})
+type _Schema = dict[str, Any]
+
+
+def source_service_folder(path: str) -> str:
+    """Use the same service boundary for symbol resolution, auth rules and catalog grouping."""
+    parts = PurePosixPath(path.replace("\\", "/")).parts
+    if len(parts) >= 3 and parts[0].lower() in {"services", "apps", "modules", "packages"}:
+        return parts[1]
+    if len(parts) >= 2 and parts[0].lower() not in _GENERIC_SOURCE_DIRS:
+        return parts[0]
+    return ""
+
+
+def _parameter(
+    name: str, location: str, required: bool, schema: _Schema, description: str = ""
+) -> _Schema:
+    result = {
+        "name": name,
+        "location": location,
+        "required": required,
+        "param_type": schema.get("type", "string"),
+        "schema_definition": schema,
+        "description": description or schema.get("description", ""),
+    }
+    if "example" in schema or "default" in schema:
+        result["example"] = schema.get("example", schema.get("default"))
+    return result
+
+
+def _auth(endpoint: SourceEndpoint, header: str = "Authorization", *, bearer: bool = False) -> None:
+    endpoint.auth_required = True
+    if header.lower() not in {name.lower() for name in endpoint.auth_schemes}:
+        endpoint.auth_schemes.append(header)
+    if any(
+        p["location"] == "header" and str(p["name"]).lower() == header.lower()
+        for p in endpoint.parameters
+    ):
+        return
+    description = (
+        "鉴权请求头（静态扫描拦截器识别）"
+        if endpoint.framework == "spring"
+        else "鉴权请求头（静态扫描识别）"
+    )
+    param = _parameter(header, "header", True, {"type": "string"}, description)
+    if bearer:
+        param["example"] = "Bearer <token>"
+    endpoint.parameters.append(param)
+
+
+def _response(endpoint: SourceEndpoint, schema: _Schema | None = None) -> None:
+    if endpoint.protocol == "websocket":
+        status, description, media = "101", "WebSocket 握手升级成功", "text/plain"
+    elif endpoint.protocol == "sse":
+        status, description, media = "200", "SSE 流式响应", "text/event-stream"
+    else:
+        status, description, media = "200", "成功", "application/json"
+    endpoint.responses = [
+        {
+            "status": status,
+            "description": description,
+            "content_type": media,
+            "body_schema": schema or {},
+        }
+    ]
+
+
+def _default(schema: _Schema, name: str, value: object) -> None:
+    if value is None or value is Ellipsis or is_sensitive_key(name):
+        return
+    try:
+        json.dumps(value, allow_nan=False)
+    except (TypeError, ValueError, RecursionError):
+        return
+    schema.update(default=value, example=value)
+
+
+type _Function = ast.FunctionDef | ast.AsyncFunctionDef
+_PY_AUTH = re.compile(r"auth|token|jwt|current_user|verify|login|bearer|api_?key", re.I)
+
+
+def _py_name(node: ast.AST | None) -> str:
+    if isinstance(node, ast.Call):
+        return _py_name(node.func)
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return ""
+
+
+def _py_field(annotation: ast.expr | None, default: ast.expr | None):
+    """Unwrap Annotated metadata and distinguish required markers from literal defaults."""
+    marker = default if isinstance(default, ast.Call) else None
+    if isinstance(annotation, ast.Subscript) and _py_name(annotation.value) == "Annotated":
+        if isinstance(annotation.slice, ast.Tuple) and annotation.slice.elts:
+            annotation, *extras = annotation.slice.elts
+            marker = next((v for v in extras if isinstance(v, ast.Call)), marker)
+    if marker is not None and marker is default:
+        default = next(
+            (kw.value for kw in marker.keywords if kw.arg == "default"),
+            marker.args[0] if marker.args else None,
+        )
+    required = default is None or _literal(default) is Ellipsis
+    if marker:
+        if any(k.arg == "default_factory" for k in marker.keywords):
+            required = False
+        if isinstance(flag := _keyword(marker, "required"), bool):
+            required = flag
+    return annotation, marker, required, _literal(default)
+
+
+def _py_constraints(schema: _Schema, marker: ast.Call | None) -> None:
+    if not marker:
+        return
+    unit = "Items" if schema.get("type") == "array" else "Length"
+    mapping = {
+        "min_length": "min" + unit,
+        "max_length": "max" + unit,
+        "ge": "minimum",
+        "le": "maximum",
+        "gt": "exclusiveMinimum",
+        "lt": "exclusiveMaximum",
+        "pattern": "pattern",
+        "regex": "pattern",
+        "description": "description",
+        "example": "example",
+    }
+    for kw in marker.keywords:
+        value = _literal(kw.value)
+        if isinstance(value, float) and not math.isfinite(value):
+            continue
+        if kw.arg in mapping and isinstance(value, (str, int, float)):
+            schema[mapping[kw.arg]] = value
+
+
+def _py_args(node: _Function):
+    positional = node.args.posonlyargs + node.args.args
+    defaults = [None] * (len(positional) - len(node.args.defaults)) + list(node.args.defaults)
+    for arg, default in zip(
+        positional + node.args.kwonlyargs, defaults + node.args.kw_defaults, strict=True
+    ):
+        yield arg.arg, *_py_field(arg.annotation, default)
+
+
+@dataclass
+class _PythonIndex:
+    models: dict[str, ast.ClassDef] = field(default_factory=dict)
+    functions: dict[str, _Function] = field(default_factory=dict)
+    providers: dict[str, ast.Call] = field(default_factory=dict)
+
+    def add(self, tree: ast.Module) -> None:
+        for node in tree.body:
+            if isinstance(node, ast.ClassDef) and any(
+                _py_name(b) == "BaseModel" for b in node.bases
+            ):
+                self.models[node.name] = node
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.functions[node.name] = node
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
+                if _py_name(node.value) in {"APIKeyHeader", "OAuth2PasswordBearer", "HTTPBearer"}:
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    for target in targets:
+                        if isinstance(target, ast.Name):
+                            self.providers[target.id] = node.value
+
+    def schema(self, node: ast.expr | None, seen: tuple[str, ...] = ()) -> _Schema:
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return self.schema(
+                node.right
+                if _py_name(node.left) == ""
+                and isinstance(node.left, ast.Constant)
+                and node.left.value is None
+                else node.left,
+                seen,
+            )
+        if isinstance(node, ast.Subscript):
+            name = _py_name(node.value)
+            args = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+            if name in {"list", "List", "set", "Set", "Sequence"} and args:
+                return {"type": "array", "items": self.schema(args[0], seen)}
+            if name in {"Optional", "Union", "Annotated"} and args:
+                return self.schema(args[0], seen)
+            return {"type": "object"}
+        name = _py_name(node)
+        if name in self.models:
+            if name in seen or len(seen) >= 4:
+                return {"type": "object"}
+            properties = {}
+            required = []
+            for item in self.models[name].body:
+                if not isinstance(item, ast.AnnAssign) or not isinstance(item.target, ast.Name):
+                    continue
+                key = item.target.id
+                annotation, marker, needed, default = _py_field(item.annotation, item.value)
+                prop = self.schema(annotation, (*seen, name))
+                _default(prop, key, default)
+                _py_constraints(prop, marker)
+                properties[key] = prop
+                if needed:
+                    required.append(key)
+            return {"type": "object", "properties": properties, "required": required}
+        formats = {"EmailStr": "email", "date": "date", "datetime": "date-time", "UUID": "uuid"}
+        if name in formats:
+            return {"type": "string", "format": formats[name]}
+        types = {
+            "int": "integer",
+            "float": "number",
+            "bool": "boolean",
+            "dict": "object",
+            "list": "array",
+        }
+        return {"type": types.get(name, "string")}
+
+    def dependency(self, marker: ast.Call, seen: tuple[str, ...] = ()) -> set[str]:
+        target = (
+            marker.args[0]
+            if marker.args
+            else next((kw.value for kw in marker.keywords if kw.arg == "dependency"), None)
+        )
+        name = _py_name(target)
+        if not name or name in seen or len(seen) > 8:
+            return set()
+        provider = self.providers.get(name, target)
+        if isinstance(provider, ast.Call):
+            if _py_name(provider) == "APIKeyHeader":
+                return {str(_keyword(provider, "name") or "X-API-Key")}
+            if _py_name(provider) in {"HTTPBearer", "OAuth2PasswordBearer"}:
+                return {"Authorization"}
+        headers: set[str] = set()
+        auth = bool(_PY_AUTH.search(name))
+        if func := self.functions.get(name):
+            auth |= any(
+                _PY_AUTH.search(_py_name(n)) is not None
+                for n in ast.walk(func)
+                if isinstance(n, (ast.Name, ast.Attribute, ast.Constant))
+            )
+            for arg, _, dep, _, _ in _py_args(func):
+                if _py_name(dep) in {"Depends", "Security"}:
+                    headers.update(self.dependency(dep, (*seen, name)))
+                elif _py_name(dep) == "Header":
+                    header = str(_keyword(dep, "alias") or arg.replace("_", "-"))
+                    if auth or _PY_AUTH.search(arg) or _PY_AUTH.search(header):
+                        headers.add(header)
+        return headers or ({"Authorization"} if auth else set())
+
+    def dependencies(self, call: ast.Call) -> set[str]:
+        headers: set[str] = set()
+        for kw in call.keywords:
+            if kw.arg == "dependencies":
+                for dep in ast.walk(kw.value):
+                    if isinstance(dep, ast.Call) and _py_name(dep) in {"Depends", "Security"}:
+                        headers.update(self.dependency(dep))
+        return headers
+
+    def handler(
+        self, endpoint: SourceEndpoint, node: _Function, decorator: ast.Call, inherited: set[str]
+    ) -> None:
+        doc = (ast.get_docstring(node) or "").strip().splitlines()
+        if doc:
+            endpoint.summary = doc[0]
+            endpoint.description = "\n".join(doc[1:]).strip()
+        headers = inherited | self.dependencies(decorator)
+        if any(
+            _py_name(d) in {"login_required", "jwt_required", "auth_required", "token_required"}
+            for d in node.decorator_list
+        ):
+            headers.add("Authorization")
+        for name, annotation, marker, required, default in _py_args(node):
+            if name in {"self", "cls"} or _py_name(annotation) in {
+                "Request",
+                "Response",
+                "BackgroundTasks",
+                "WebSocket",
+            }:
+                continue
+            kind = _py_name(marker)
+            if kind in {"Depends", "Security"}:
+                headers.update(self.dependency(marker))
+                continue
+            schema = self.schema(annotation)
+            _default(schema, name, default)
+            _py_constraints(schema, marker)
+            if "{" + name + "}" in endpoint.path:
+                location, required = "path", True
+            elif kind == "Header":
+                location = "header"
+                name = str(_keyword(marker, "alias") or name.replace("_", "-"))
+                if name.lower() in AUTH_HEADERS:
+                    headers.add(name)
+            elif (kind == "Body" or "properties" in schema) and endpoint.method in {
+                "POST",
+                "PUT",
+                "PATCH",
+                "DELETE",
+            }:
+                endpoint.request_schema = schema
+                endpoint.request_body_required = True
+                continue
+            else:
+                location = "query"
+                if marker:
+                    name = str(_keyword(marker, "alias") or name)
+            endpoint.parameters.append(_parameter(name, location, required, schema))
+        for header in sorted(headers):
+            _auth(endpoint, header)
+        if endpoint.method == "WEBSOCKET":
+            endpoint.protocol = "websocket"
+            _response(endpoint)
+            return
+        model = next(
+            (kw.value for kw in decorator.keywords if kw.arg == "response_model"), node.returns
+        )
+        response = self.schema(model) if model else {}
+        for child in ast.walk(node):
+            if isinstance(child, ast.Call) and (
+                _py_name(child) == "EventSourceResponse"
+                or (
+                    _py_name(child) == "StreamingResponse"
+                    and _keyword(child, "media_type") == "text/event-stream"
+                )
+            ):
+                endpoint.protocol = "sse"
+                _response(endpoint)
+                return
+            if isinstance(child, ast.Return) and isinstance(child.value, ast.Dict) and not response:
+                properties = {}
+                for key, value in zip(child.value.keys, child.value.values, strict=True):
+                    if isinstance(k := _literal(key), str):
+                        kind = {
+                            int: "integer",
+                            float: "number",
+                            bool: "boolean",
+                            list: "array",
+                            dict: "object",
+                        }.get(type(_literal(value)), "string")
+                        properties[k] = {"type": kind}
+                response = {"type": "object", "properties": properties}
+        if response:
+            _response(endpoint, response)
+
+
 def _python_endpoints(files: list[SourceFile], warnings: list[str]) -> list[SourceEndpoint]:
     """Resolve Python router declarations, literal mounts and cross-file imports through AST."""
+    index = _PythonIndex()
     trees = {}
     routers = {}
     imports = {}
@@ -578,6 +968,7 @@ def _python_endpoints(files: list[SourceFile], warnings: list[str]) -> list[Sour
         except (SyntaxError, RecursionError):
             warnings.append(f"{source.path} 无法完成 Python 静态语法分析，保留全文供 AI 核验。")
             continue
+        index.add(tree)
         trees[source.path] = tree
         imports[source.path] = {}
         for node in ast.walk(tree):
@@ -609,6 +1000,7 @@ def _python_endpoints(files: list[SourceFile], warnings: list[str]) -> list[Sour
                         prefix if isinstance(prefix, str) else "",
                         name,
                         notes,
+                        call,
                     )
 
     def resolve(file: str, name: str):
@@ -667,6 +1059,7 @@ def _python_endpoints(files: list[SourceFile], warnings: list[str]) -> list[Sour
                                 owner,
                                 prefix if isinstance(prefix, str) else "",
                                 call.func.attr == "register_blueprint" and prefix is not None,
+                                index.dependencies(call),
                             )
                         )
                     else:
@@ -710,42 +1103,45 @@ def _python_endpoints(files: list[SourceFile], warnings: list[str]) -> list[Sour
                 methods = methods if isinstance(methods, (list, tuple)) else ["GET"]
                 if owner and routers[owner][1] in {"Flask", "Blueprint"}:
                     path = re.sub(r"<(?:[\w]+:)?([\w]+)>", r"{\1}", path)
-                declarations.append((file, decorator.lineno, owner, path, methods))
+                declarations.append((file, decorator, owner, path, methods, node))
 
     def prefixes(owner, visited=frozenset()):
         """Expand every static mount path and terminate cyclic registrations explicitly."""
         if owner is None:
-            return [("", ["路由对象或挂载前缀无法静态确认"])]
+            return [("", ["路由对象或挂载前缀无法静态确认"], set())]
         if owner in visited:
-            return [(routers[owner][0], ["路由挂载存在循环，前缀待核验"])]
+            return [(routers[owner][0], ["路由挂载存在循环，前缀待核验"], set())]
         own = routers[owner][0]
         own_notes = routers[owner][2]
+        auth = index.dependencies(routers[owner][3])
         if owner not in mounts:
-            return [(own, own_notes)]
+            return [(own, own_notes, auth)]
         output = []
-        for parent, mount_prefix, override in mounts[owner]:
-            for base, notes in prefixes(parent, visited | {owner}):
+        for parent, mount_prefix, override, dependencies in mounts[owner]:
+            for base, notes, inherited in prefixes(parent, visited | {owner}):
                 path = _join_path(base, mount_prefix)
                 if not override:
                     path = _join_path(path, own)
-                output.append((path.rstrip("/"), notes + own_notes))
+                output.append(
+                    (path.rstrip("/"), notes + own_notes, auth | inherited | dependencies)
+                )
         return output
 
     output = []
-    for file, line, owner, path, methods in declarations:
-        for prefix, notes in prefixes(owner):
+    for file, decorator, owner, path, methods, node in declarations:
+        for prefix, notes, inherited in prefixes(owner):
             for method in methods:
                 if isinstance(method, str):
-                    output.append(
-                        SourceEndpoint(
-                            method=method.upper(),
-                            path=_join_path(prefix, path),
-                            file=file,
-                            line=line,
-                            framework="python",
-                            warnings=notes,
-                        )
+                    endpoint = SourceEndpoint(
+                        method=method.upper(),
+                        path=_join_path(prefix, path),
+                        file=file,
+                        line=decorator.lineno,
+                        framework="python",
+                        warnings=notes,
                     )
+                    index.handler(endpoint, node, decorator, inherited)
+                    output.append(endpoint)
     return output
 
 
@@ -793,25 +1189,404 @@ def _spring_paths(arguments: str) -> list[str]:
     return values or [""]
 
 
-def _spring_endpoints(source: SourceFile, warnings: list[str]) -> list[SourceEndpoint]:
-    """Extract Spring mappings with class prefixes, arrays and multiline annotations."""
+def _split_arguments(text: str) -> list[str]:
+    """Split top-level arguments while retaining nested annotations and generic types."""
+    result = []
+    start = depth = 0
+    for token in re.finditer(STRING_LITERAL + r"|[<>(){},\[\]]", text):
+        if token[0] in "(<{[":
+            depth += 1
+        elif token[0] in ")>}]":
+            depth = max(0, depth - 1)
+        elif token[0] == "," and not depth:
+            result.append(text[start : token.start()].strip())
+            start = token.end()
+    if text[start:].strip():
+        result.append(text[start:].strip())
+    return result
+
+
+def _java_text(source: SourceFile) -> str:
     # Replace comments with equal-length whitespace to preserve declaration line evidence.
-    text = re.sub(
+    return re.sub(
         r'"(?:\\.|[^"\\])*"|/\*.*?\*/|//[^\n]*',
         lambda match: match[0] if match[0].startswith('"') else re.sub(r"[^\n]", " ", match[0]),
         source.content,
         flags=re.S,
     )
+
+
+def _java_annotations(text: str):
+    end = 0
+    for annotation in re.finditer(r"@([\w.]+)\b", text):
+        if annotation.start() < end:
+            continue
+        args, end = _annotation_arguments(text, annotation.end())
+        yield annotation[1].split(".")[-1], args, annotation.start(), end
+
+
+def _without_annotations(text: str) -> str:
+    # Annotation array braces are not Java block boundaries around class declarations.
+    result = list(text)
+    for _, _, start, end in _java_annotations(text):
+        result[start:end] = " " * (end - start)
+    return "".join(result)
+
+
+def _javadoc(fragment: str) -> list[str]:
+    comments = re.findall(r"/\*\*(.*?)\*/", fragment, re.S)
+    if not comments:
+        return []
+    lines = (line.strip().lstrip("*").strip() for line in comments[-1].splitlines())
+    return [
+        line
+        for line in lines
+        if line
+        and not line.startswith("@")
+        and not re.match(r"(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+/", line)
+    ]
+
+
+def _java_literal(raw: str) -> Any:
+    try:
+        return json.loads(re.sub(r"(?<=\d)[lLfFdD]$", "", raw.strip()))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _java_constraints(schema: _Schema, annotations: dict[str, str]) -> None:
+    if "Email" in annotations:
+        schema["format"] = "email"
+    size = annotations.get("Size") or annotations.get("Length", "")
+    for key, number in re.findall(r"\b(min|max)\s*=\s*(\d{1,9})\b", size):
+        schema[key + ("Items" if schema.get("type") == "array" else "Length")] = int(number)
+    if pattern := re.search(r'\bregexp\s*=\s*("(?:\\.|[^"\\])*")', annotations.get("Pattern", "")):
+        if isinstance(value := _java_literal(pattern[1]), str):
+            schema["pattern"] = value
+    for key in ("Min", "Max", "DecimalMin", "DecimalMax"):
+        if match := re.match(
+            r'\s*(?:value\s*=\s*)?"?(-?\d{1,50}(?:\.\d{1,50})?)', annotations.get(key, "")
+        ):
+            schema["minimum" if key.endswith("Min") else "maximum"] = _java_literal(match[1])
+
+
+@dataclass
+class _JavaField:
+    name: str
+    type_name: str
+    annotations: dict[str, str]
+    description: str
+    default: object
+
+
+@dataclass
+class _JavaClass:
+    body: str
+    generics: list[str]
+    fields: list[_JavaField] = field(default_factory=list)
+
+
+_JAVA_TYPE = r"[\w.]+(?:\s*<[^;(){}=]+>)?(?:\s*\[\])?\??"
+_JAVA_FIELD = re.compile(rf"\bprivate\s+(?:final\s+)?({_JAVA_TYPE})\s+(\w+)\s*(?:=\s*([^;]*))?;")
+_JAVA_TYPES = {
+    "String": "string",
+    "CharSequence": "string",
+    "char": "string",
+    **dict.fromkeys(
+        "Long Integer Short Byte int long short byte BigInteger Int".split(), "integer"
+    ),
+    **dict.fromkeys("Double Float BigDecimal double float".split(), "number"),
+    "Boolean": "boolean",
+    "boolean": "boolean",
+}
+
+
+def _java_classes(source: SourceFile, text: str, clean: str) -> dict[str, _JavaClass]:
+    classes = {}
+    braces = {}
+    stack = []
+    for token in re.finditer(STRING_LITERAL + r"|[{}]", clean):
+        if token[0] == "{":
+            stack.append(token.start())
+        elif token[0] == "}" and stack:
+            braces[stack.pop()] = token.start()
+    for match in re.finditer(r"\bclass\s+(\w+)\s*(?:<([^>{;]+)>)?[^;{]*\{", clean):
+        start = match.end()
+        end = braces.get(start - 1, len(text))
+        generics = [part.split()[0] for part in _split_arguments(match[2] or "") if part]
+        cls = _JavaClass(text[start:end], generics)
+        classes[match[1]] = cls
+        for member in _JAVA_FIELD.finditer(clean, start, end):
+            before = max(
+                start,
+                clean.rfind(";", start, member.start()) + 1,
+                clean.rfind("}", start, member.start()) + 1,
+            )
+            annotations = {
+                name: args for name, args, _, _ in _java_annotations(text[before : member.start()])
+            }
+            description = " ".join(_javadoc(source.content[before : member.start()]))
+            cls.fields.append(
+                _JavaField(
+                    member[2], member[1], annotations, description, _java_literal(member[3] or "")
+                )
+            )
+    return classes
+
+
+@dataclass
+class _SpringIndex:
+    classes: dict[str, _JavaClass] = field(default_factory=dict)
+    rules: list[tuple[list[str], list[str], str, bool]] = field(default_factory=list)
+
+    def schema(self, raw: str, seen: tuple[str, ...] = (), depth: int = 0) -> _Schema:
+        raw = re.sub(r"\s+", "", raw).removesuffix("?")
+        if depth > 12:
+            return {}
+        if raw.endswith("[]"):
+            return {"type": "array", "items": self.schema(raw[:-2], seen, depth + 1)}
+        base, _, arguments = raw.partition("<")
+        name = base.split(".")[-1]
+        args = _split_arguments(arguments.removesuffix(">"))
+        if name in _JAVA_TYPES:
+            return {"type": _JAVA_TYPES[name]}
+        if name in {
+            "LocalDate",
+            "LocalDateTime",
+            "OffsetDateTime",
+            "ZonedDateTime",
+            "Instant",
+            "Date",
+        }:
+            return {"type": "string", "format": "date" if name == "LocalDate" else "date-time"}
+        if name in {"List", "Set", "Collection"}:
+            return {"type": "array", "items": self.schema(args[0], seen, depth + 1) if args else {}}
+        if name in {"ResponseEntity", "Optional", "Mono"} and args:
+            return self.schema(args[0], seen, depth + 1)
+        if name in {"", "void", "Void", "Unit"}:
+            return {}
+        if name in seen or len(seen) > 3 or name not in self.classes:
+            return {"type": "object"}
+        cls = self.classes[name]
+        substitutions = dict(zip(cls.generics, args, strict=False))
+        properties = {}
+        required = []
+        for member in cls.fields:
+            resolved = re.sub(r"\b\w+\b", lambda m: substitutions.get(m[0], m[0]), member.type_name)
+            prop = self.schema(resolved, (*seen, name), depth + 1)
+            if {"NotBlank", "NotEmpty", "NotNull"} & member.annotations.keys():
+                required.append(member.name)
+            _java_constraints(prop, member.annotations)
+            _default(prop, member.name, member.default)
+            if member.description:
+                prop["description"] = member.description
+                enum = re.search(
+                    r"(?<![A-Za-z0-9_/])[a-z][a-z0-9_]*(?:/[a-z][a-z0-9_]*)+"
+                    r"(?![A-Za-z0-9_/])",
+                    member.description,
+                )
+                if enum and prop.get("type") == "string":
+                    prop["enum"] = enum[0].split("/")
+            properties[member.name] = prop
+        return {"type": "object", "properties": properties, "required": required}
+
+    def resolve(self, text: str, expression: str) -> str:
+        match = re.match(r"(?:new\s+|this\.)?(\w+)", expression.strip())
+        if not match:
+            return ""
+        bean = match[1]
+        declaration = re.search(rf"\b(\w+)\s+{re.escape(bean)}\b", text)
+        candidates = [bean, bean[:1].upper() + bean[1:]]
+        if declaration:
+            candidates.insert(0, declaration[1])
+        return next((self.classes[key].body for key in candidates if key in self.classes), "")
+
+
+def _ant_match(pattern: str, path: str) -> bool:
+    parts = []
+    for segment in pattern.strip("/").split("/"):
+        if segment == "**":
+            parts.append(r"(?:/[^/]+)*")
+        else:
+            parts.append("/" + re.escape(segment).replace(r"\*", "[^/]*"))
+    return re.fullmatch("".join(parts), path.rstrip("/")) is not None or pattern == path
+
+
+def _chain(text: str, start: int) -> dict[str, list[str]]:
+    calls: dict[str, list[str]] = {}
+    while call := re.compile(r"\s*\.\s*(\w+)\s*(?=\()").match(text, start):
+        args, start = _annotation_arguments(text, call.end())
+        calls.setdefault(call[1], []).extend(_split_arguments(args))
+    return calls
+
+
+def _spring_rules(index: _SpringIndex, text: str) -> None:
+    def add_rule(body: str, calls: dict[str, list[str]]) -> None:
+        if not re.search(
+            r"401|UNAUTHORIZED|jwt|token|Authorization|未登录|api[-_]?key", body, re.I
+        ):
+            return
+        names = re.findall(r'\bgetHeader\s*\(\s*"([^"]+)"', body)
+        header = next(
+            (name for name in names if name.lower() in AUTH_HEADERS),
+            names[0] if names else "Authorization",
+        )
+        bearer = bool(re.search(r'"Bearer\s', body, re.I))
+
+        def patterns(key: str) -> list[str]:
+            return re.findall(r'"(/[^"\n]*)"', ",".join(calls.get(key, [])))
+
+        include = patterns("addPathPatterns") if "addPathPatterns" in calls else ["/**"]
+        index.rules.append((include, patterns("excludePathPatterns"), header, bearer))
+
+    for registration in re.finditer(r"\.\s*addInterceptor\b", text):
+        bean, end = _annotation_arguments(text, registration.end())
+        add_rule(index.resolve(text, bean), _chain(text, end))
+    for cls in re.finditer(r"\bclass\s+(\w+)[^{;]*\b(?:OncePerRequestFilter|Filter)\b", text):
+        if cls[1] in index.classes:
+            add_rule(index.classes[cls[1]].body, {})
+
+
+def _spring_parameter(endpoint: SourceEndpoint, raw: str, index: _SpringIndex) -> None:
+    annotations = {name: args for name, args, _, _ in _java_annotations(raw)}
+    declaration = _without_annotations(raw).strip()
+    param = re.search(rf"({_JAVA_TYPE})\s+(\w+)$", declaration)
+    if param:
+        type_name, name = param.groups()
+    elif kotlin := re.match(rf"(\w+)\s*:\s*({_JAVA_TYPE})", declaration):
+        name, type_name = kotlin.groups()
+    else:
+        return
+    if type_name.split(".")[-1] in {
+        "HttpServletRequest",
+        "HttpServletResponse",
+        "BindingResult",
+        "Model",
+        "Principal",
+        "Authentication",
+    }:
+        return
+    locations = {
+        "PathVariable": "path",
+        "RequestParam": "query",
+        "RequestHeader": "header",
+        "CookieValue": "cookie",
+        "RequestBody": "body",
+    }
+    kind = next((key for key in locations if key in annotations), None)
+    schema = index.schema(type_name)
+    if not kind:
+        if endpoint.method == "GET" and "properties" in schema:
+            for key, prop in schema["properties"].items():
+                endpoint.parameters.append(_parameter(key, "query", False, prop))
+        return
+    location = locations[kind]
+    args = annotations[kind]
+    required = not re.search(r"\brequired\s*=\s*false\b", args)
+    if location == "body":
+        endpoint.request_schema = schema
+        endpoint.request_body_required = required
+        return
+    if alias := re.search(r'(?:^\s*|\b(?:name|value)\s*=\s*)"([^"]+)"', args):
+        name = alias[1]
+    if re.search(r"\bdefaultValue\s*=", args):
+        required = False
+        if match := re.search(r'\bdefaultValue\s*=\s*"([^"]*)"', args):
+            value = match[1] if schema.get("type") == "string" else _java_literal(match[1])
+            _default(schema, name, value)
+    if location == "path":
+        required = True
+        if schema.get("type") == "integer" and (name == "id" or name.endswith(("Id", "_id"))):
+            schema["minimum"] = 1
+    _java_constraints(schema, annotations)
+    param_info = _parameter(name, location, required, schema)
+    if location == "path" and schema.get("type") == "integer":
+        param_info["example"] = max(1, schema.get("minimum", 1))
+    endpoint.parameters.append(param_info)
+    if location == "header" and name.lower() in AUTH_HEADERS:
+        _auth(endpoint, name)
+
+
+def _handshake(endpoint: SourceEndpoint, body: str) -> None:
+    """Only a missing-token rejection makes credentials mandatory on a handshake."""
+    # Exclude request.getHeaders().getFirst(...) so header lookups are not
+    # misclassified as query params.
+    query_body = re.sub(r"\bgetHeaders\s*\(\s*\)\s*\.\s*getFirst\s*\([^)]*\)", "", body)
+    names = re.findall(r'\b(?:getFirst|getParameter)\s*\(\s*"([^"]+)"', query_body)
+    missing = re.compile(
+        r"\b(?:\w*token\s*==\s*null|null\s*==\s*\w*token|"
+        r"\w*token\.is(?:Blank|Empty)\(\)|is(?:Blank|Empty)\(\w*token\))",
+        re.I,
+    )
+    for branch in re.finditer(r"\bif\s*(?=\()", body):
+        condition, end = _annotation_arguments(body, branch.end())
+        if not missing.search(condition) or re.search(r"!=\s*null|!\s*\w*token\.", condition, re.I):
+            continue
+        rejection = body[end:].split("}", 1)[0]
+        if re.search(r"401|UNAUTHORIZED", rejection) and re.search(r"return\s+false", rejection):
+            endpoint.auth_required = True
+            if "token" not in endpoint.auth_schemes:
+                endpoint.auth_schemes.append("token")
+    existing = {p["name"] for p in endpoint.parameters}
+    for name in dict.fromkeys(names):
+        if name not in existing:
+            required = endpoint.auth_required and name.lower() == "token"
+            endpoint.parameters.append(_parameter(name, "query", required, {"type": "string"}))
+
+
+def _spring_sockets(source: SourceFile, text: str, index: _SpringIndex) -> list[SourceEndpoint]:
+    output = []
+    for match in re.finditer(r"@(?:[\w.]+\.)?ServerEndpoint\b|\.\s*addHandler\b", text):
+        args, end = _annotation_arguments(text, match.end())
+        handler = ""
+        interceptors = []
+        if match[0].startswith("@"):
+            paths = _spring_paths(args)
+        else:
+            fragments = _split_arguments(args)
+            if len(fragments) < 2:
+                continue
+            handler = index.resolve(text, fragments[0])
+            paths = [
+                value for part in fragments[1:] if isinstance(value := _java_literal(part), str)
+            ]
+            interceptors = _chain(text, end).get("addInterceptors", [])
+        for path in paths:
+            if not path.startswith("/"):
+                continue
+            endpoint = SourceEndpoint(
+                method="WEBSOCKET",
+                path=path,
+                protocol="websocket",
+                framework="spring",
+                file=source.path,
+                line=text.count("\n", 0, match.start()) + 1,
+            )
+            _response(endpoint)
+            for bean in interceptors:
+                _handshake(endpoint, index.resolve(text, bean))
+            if '"ping"' in handler:
+                messages = ['{"type":"ping"}']
+                if '"peers"' in handler:
+                    messages.append('{"type":"peers"}')
+                endpoint.request_example = messages
+            output.append(endpoint)
+    return output
+
+
+def _spring_endpoints(
+    source: SourceFile, warnings: list[str], index: _SpringIndex | None = None
+) -> list[SourceEndpoint]:
+    """Extract Spring mappings with class prefixes, arrays and multiline annotations."""
+    text = _java_text(source)
+    declaration_text = _without_annotations(text)
+    if index is None:
+        index = _SpringIndex(_java_classes(source, text, declaration_text))
+        _spring_rules(index, text)
     mappings = []
     for match in re.finditer(r"@(Get|Post|Put|Patch|Delete|Request)Mapping\b", text):
         arguments, end = _annotation_arguments(text, match.end())
         mappings.append((match, arguments, end))
-    # Annotation array braces are not Java block boundaries around class declarations.
-    declaration_text = list(text)
-    for annotation in re.finditer(r"@[\w.]+\b", text):
-        _, end = _annotation_arguments(text, annotation.end())
-        declaration_text[annotation.start() : end] = " " * (end - annotation.start())
-    declaration_text = "".join(declaration_text)
     classes = []
     class_mappings = set()
     for declaration in re.finditer(r"\bclass\s+\w+", text):
@@ -833,8 +1608,9 @@ def _spring_endpoints(source: SourceFile, warnings: list[str]) -> list[SourceEnd
             class_mappings.add(match.start())
             if not paths:
                 warnings.append(f"{source.path} 类级路由前缀含动态表达式，需核验。")
-        classes.append((declaration.start(), paths))
-    output = []
+        secured = bool(re.search(r"@(?:PreAuthorize|Secured)\b", text[start : declaration.start()]))
+        classes.append((declaration.start(), paths, secured))
+    output = _spring_sockets(source, text, index)
     for match, arguments, _end in mappings:
         if match.start() in class_mappings:
             continue
@@ -849,18 +1625,53 @@ def _spring_endpoints(source: SourceFile, warnings: list[str]) -> list[SourceEnd
         paths = _spring_paths(arguments)
         if not paths:
             warnings.append(f"{source.path} 方法路由含动态表达式，需核验。")
+        start = 1 + max(declaration_text.rfind(c, 0, match.start()) for c in ";{}")
+        docs = _javadoc(source.content[start : match.start()])
+        signature = re.compile(
+            rf"\s*(?:(?:public|final|private|protected|static|abstract|suspend|open)"
+            rf"\s+)*({_JAVA_TYPE})\s+\w+\s*(?=\()"
+        )
+        method_match = signature.match(declaration_text, _end)
+        params, result_type = "", ""
+        if method_match:
+            params, end = _annotation_arguments(text, method_match.end())
+            result_type = method_match[1]
+            if result_type == "fun":
+                result = re.compile(rf"\s*:\s*({_JAVA_TYPE})").match(text, end)
+                result_type = result[1] if result else ""
+        secured = (ancestors and ancestors[-1][2]) or re.search(
+            r"@(?:PreAuthorize|Secured)\b",
+            text[start : method_match.end() if method_match else _end],
+        )
+        sse = re.search(r"\bproduces\s*=[\s\S]*(?:TEXT_EVENT_STREAM|text/event-stream)", arguments)
+        sse = sse or re.search(r"\b(?:Flux\s*<|SseEmitter\b)", result_type)
         for base in bases:
             for path in paths:
                 for method in methods:
-                    output.append(
-                        SourceEndpoint(
-                            method=method,
-                            path=_join_path(base, path),
-                            file=source.path,
-                            line=text.count("\n", 0, match.start()) + 1,
-                            framework="spring",
-                        )
+                    endpoint = SourceEndpoint(
+                        method=method,
+                        path=_join_path(base, path),
+                        file=source.path,
+                        line=text.count("\n", 0, match.start()) + 1,
+                        framework="spring",
+                        summary=docs[0] if docs else "",
+                        description="\n".join(docs[1:]),
+                        protocol="sse" if sse else "http",
                     )
+                    for raw in _split_arguments(params):
+                        _spring_parameter(endpoint, raw, index)
+                    if secured:
+                        endpoint.auth_required = True
+                    _response(endpoint, {} if sse else index.schema(result_type))
+                    output.append(endpoint)
+    for endpoint in output:
+        for include, exclude, header, bearer in index.rules:
+            if any(_ant_match(p, endpoint.path) for p in include) and not any(
+                _ant_match(p, endpoint.path) for p in exclude
+            ):
+                _auth(endpoint, header, bearer=bearer)
+        if endpoint.auth_required and not endpoint.auth_schemes:
+            _auth(endpoint)
     return output
 
 
@@ -881,21 +1692,51 @@ def _express_endpoints(source: SourceFile) -> list[SourceEndpoint]:
             text,
         )
     )
-    for match in re.finditer(r"\b(\w+)\.use\(\s*(['\"])(.*?)\2\s*,\s*(\w+)\s*\)", text, re.S):
-        if match[1] in owners:
-            mounts.setdefault(match[4], []).append((match[1], match[3]))
+    auth_pattern = re.compile(
+        r"(?:^|,)\s*\[?\s*(?:\w+\.)?(?:auth|authenticate|verifyToken|"
+        r"requireAuth|jwt|protect)(?:Middleware)?\b",
+        re.I,
+    )
+    middleware: dict[str, list[tuple[str, int]]] = {}
+    for match in re.finditer(r"\b(\w+)\.use\s*(?=\()", text):
+        if match[1] not in owners:
+            continue
+        args, _ = _annotation_arguments(text, match.end())
+        prefix = re.match(r"\s*(['\"])(.*?)\1\s*,", args)
+        path = prefix[2] if prefix else ""
+        handlers = args[prefix.end() :] if prefix else args
+        if auth_pattern.search(handlers):
+            middleware.setdefault(match[1], []).append((path, match.start()))
+        child = handlers.split(",")[-1].strip()
+        if child in owners:
+            mounts.setdefault(child, []).append((match[1], path, match.start()))
 
-    def prefixes(owner: str, visited=frozenset()):
+    def guarded(owner: str, path: str, position: int) -> bool:
+        return any(
+            pos <= position
+            and (
+                not prefix
+                or prefix == "/"
+                or path == prefix
+                or path.startswith(prefix.rstrip("/") + "/")
+            )
+            for prefix, pos in middleware.get(owner, [])
+        )
+
+    def prefixes(owner: str, path: str, position: int, visited=frozenset()):
         """Expand literal same-file Express mounts and qualify unknown exported roots."""
+        auth = guarded(owner, path, position)
         if owner in visited:
-            return [("", ["路由挂载存在循环，前缀待核验"])]
+            return [(path, ["路由挂载存在循环，前缀待核验"], auth)]
         if owner not in mounts:
             notes = [] if owner == "app" else ["导出路由的跨文件挂载前缀需核验"]
-            return [("", notes)]
+            return [(path, notes, auth)]
         output = []
-        for parent, prefix in mounts[owner]:
-            for base, notes in prefixes(parent, visited | {owner}):
-                output.append((_join_path(base, prefix), notes))
+        for parent, prefix, pos in mounts[owner]:
+            for full, notes, inherited in prefixes(
+                parent, _join_path(prefix, path), pos, visited | {owner}
+            ):
+                output.append((full, notes, auth or inherited))
         return output
 
     output = []
@@ -904,34 +1745,29 @@ def _express_endpoints(source: SourceFile) -> list[SourceEndpoint]:
         owner, kind, _, path = match.groups()
         if owner not in owners or not path.startswith("/"):
             continue
-        methods = [kind.upper()]
+        args, end = _annotation_arguments(text, text.index("(", match.start()))
+        methods = [(kind.upper(), args)]
         if kind == "all":
-            methods = list(HTTP_METHODS)
+            methods = [(method, args) for method in HTTP_METHODS]
         if kind == "route":
-            tail = text[
-                match.end() : text.find(";", match.end())
-                if ";" in text[match.end() :]
-                else len(text)
-            ]
             methods = [
-                method.upper()
-                for method in re.findall(
-                    r"\.\s*(get|post|put|patch|delete|head|options)\s*\(", tail
-                )
+                (method.upper(), ",".join(handlers))
+                for method, handlers in _chain(text, end).items()
+                if method.upper() in HTTP_METHODS
             ]
-        for prefix, notes in prefixes(owner):
-            for method in methods:
-                normalized = re.sub(r":([A-Za-z_]\w*)", r"{\1}", _join_path(prefix, path))
-                output.append(
-                    SourceEndpoint(
-                        method=method,
-                        path=normalized,
-                        file=source.path,
-                        line=text.count("\n", 0, match.start()) + 1,
-                        framework="express",
-                        warnings=notes,
-                    )
+        for full, notes, inherited in prefixes(owner, path, match.start()):
+            for method, handlers in methods:
+                endpoint = SourceEndpoint(
+                    method=method,
+                    path=re.sub(r":([A-Za-z_]\w*)", r"{\1}", full),
+                    file=source.path,
+                    line=text.count("\n", 0, match.start()) + 1,
+                    framework="express",
+                    warnings=notes,
                 )
+                if inherited or auth_pattern.search(handlers):
+                    _auth(endpoint)
+                output.append(endpoint)
     return output
 
 
@@ -940,13 +1776,27 @@ def discover_endpoints(
 ) -> list[SourceEndpoint]:
     """Merge deterministic declarations across supported frameworks without inventing routes."""
     warnings = warnings if warnings is not None else []
-    endpoints = _python_endpoints(files, warnings)
+    endpoints: list[SourceEndpoint] = []
+    groups: dict[str, list[SourceFile]] = {}
     for source in files:
-        suffix = PurePosixPath(source.path).suffix.lower()
-        if suffix in {".java", ".kt"}:
-            endpoints.extend(_spring_endpoints(source, warnings))
-        elif suffix in {".js", ".mjs", ".cjs", ".ts"}:
-            endpoints.extend(_express_endpoints(source))
+        groups.setdefault(source_service_folder(source.path), []).append(source)
+    for group in groups.values():
+        endpoints.extend(_python_endpoints(group, warnings))
+        index = _SpringIndex()
+        spring = []
+        for source in group:
+            suffix = PurePosixPath(source.path).suffix.lower()
+            if suffix in {".java", ".kt"}:
+                text = _java_text(source)
+                index.classes.update(_java_classes(source, text, _without_annotations(text)))
+                spring.append((source, text))
+            elif suffix in {".js", ".mjs", ".cjs", ".ts"}:
+                endpoints.extend(_express_endpoints(source))
+        for _, text in spring:
+            _spring_rules(index, text)
+        for source, text in spring:
+            if "Mapping" in text or "addHandler" in text or "ServerEndpoint" in text:
+                endpoints.extend(_spring_endpoints(source, warnings, index))
     unique = {(item.file, item.line, item.method, item.path): item for item in endpoints}
     for item in unique.values():
         path = PurePosixPath(item.file.lower())

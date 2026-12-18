@@ -40,15 +40,7 @@ export const router = createRouter({
       component: () => import('@/views/RequestConsole.vue'),
       meta: { title: COPY.navigation.request, scope: 'console' },
     },
-    {
-      path: '/testcases',
-      name: 'testcases',
-      component: () => import('@/views/TestCasesView.vue'),
-      meta: { title: COPY.navigation.intelligentTests, scope: 'tasks' },
-    },
     // 旧入口统一进入文档驱动任务测试。
-    { path: '/plan', redirect: '/testcases' },
-    { path: '/agent', redirect: '/testcases' },
     {
       path: '/long-connection',
       name: 'long-connection',
@@ -60,16 +52,6 @@ export const router = createRouter({
       name: 'model-testing',
       component: () => import('@/views/ModelTestingView.vue'),
       meta: { title: COPY.navigation.modelTesting, scope: 'model_testing' },
-    },
-    {
-      path: '/runs',
-      name: 'runs',
-      redirect: '/projects',
-    },
-    {
-      path: '/runs/:runId',
-      name: 'run-detail',
-      redirect: '/projects',
     },
     {
       path: '/history',

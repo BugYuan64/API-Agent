@@ -1,4 +1,4 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 /** Independent assistant transcript and bottom composer with server-backed threads, background reconnect, atomic fork, and clickable case links. */
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, useId, watch } from 'vue'
 import { ArrowUp, BookmarkPlus, Check, ChevronDown, Copy, ExternalLink, RefreshCw, Square } from 'lucide-vue-next'
@@ -33,18 +33,14 @@ import {
   selectLLMModel,
   startAssistantRun,
 } from '@/api/endpoints'
-import {
-  chatWithAssistant,
-  type AssistantCurrentTestContext,
-  type AssistantStatusPhase,
-  type Catalog,
-  type TaskChatMessage,
-} from '@/api/tasks'
 import type {
+  AssistantCurrentTestContext,
   AssistantRunBoundPayload,
+  AssistantStatusPhase,
   CaseLinkBlock,
   MemoryRefBlock,
   PageScope,
+  TaskChatMessage,
   WorkbenchEndpointProgressPayload,
 } from '@/api/types'
 import { useToastStore } from '@/stores/toasts'
@@ -54,7 +50,6 @@ import { useOptionalAppResourcesStore } from '@/stores/appResources'
 const VALID_PAGE_SCOPES: readonly PageScope[] = [
   'console',
   'websocket',
-  'tasks',
   'model_testing',
   'workbench',
 ]
@@ -74,7 +69,6 @@ export interface ChatQuickPrompt {
 }
 
 const props = defineProps<{
-  taskId?: string
   scope: PageScope | string
   executionId?: string | null
   draftVersion?: number
@@ -84,7 +78,6 @@ const props = defineProps<{
     | (() => AnyAssistantTestContext | AssistantCurrentTestContext | null)
     | null
   settings?: Record<string, unknown> | null
-  baseCatalog?: Catalog | null
   ephemeralApiKey?: string | null
   activeCaseId?: string | null
   quickPrompts?: ChatQuickPrompt[]
@@ -211,7 +204,6 @@ let modelRevision = 0
 let lastScrollTop = 0
 let dotTimer: number | undefined
 let observerAbort: AbortController | null = null
-let legacyAbort: AbortController | null = null
 let threadLoadAbort: AbortController | null = null
 let threadLoadGeneration = 0
 let sessionGeneration = 0
@@ -437,23 +429,11 @@ function restoreConversation(executionId: string | null) {
   }
 }
 
-function isApiStatus(failure: unknown, statuses: number[]): boolean {
-  if (!failure || typeof failure !== 'object') return false
-  if (failure instanceof ApiError) return statuses.includes(failure.status)
-  const candidate = failure as { name?: unknown; status?: unknown }
-  return candidate.name === 'ApiError' && typeof candidate.status === 'number' && statuses.includes(candidate.status)
-}
-
-/** 仅中止当前本地流观察器并复位本组件流状态，绝不取消后台任务或清除跨页运行句柄。 */
 function detachLocalObserver() {
   sessionGeneration++
   if (observerAbort) {
     observerAbort.abort()
     observerAbort = null
-  }
-  if (legacyAbort) {
-    legacyAbort.abort()
-    legacyAbort = null
   }
   currentRunId.value = null
   cancelling.value = false
@@ -610,10 +590,6 @@ onBeforeUnmount(() => {
   if (observerAbort) {
     observerAbort.abort()
     observerAbort = null
-  }
-  if (legacyAbort) {
-    legacyAbort.abort()
-    legacyAbort = null
   }
 })
 
@@ -904,7 +880,8 @@ async function observeAssistantRun(
     workbenchRuns?.setActiveAssistantRun(options.scope, null)
     if (
       options.isReconnect &&
-      isApiStatus(failure, [404]) &&
+      failure instanceof ApiError &&
+      failure.status === 404 &&
       boundHistoryId &&
       typeof getAssistantThread === 'function'
     ) {
@@ -966,69 +943,6 @@ async function cancelRun() {
   }
 }
 
-/** 兼容旧版 /api/tasks/chat 的流式回退路径（旧后端返回 404/405 或测试环境仅桩旧接口时启用）。 */
-async function runLegacyChat(params: {
-  executionId: string | null
-  taskId: string | undefined
-  previous: TaskChatMessage[]
-  message: TaskChatMessage
-  context: TaskChatMessage[]
-  generation: number
-}) {
-  const key = params.executionId ? chatTranscriptKey(props.scope, params.executionId) : undefined
-  const updated = [...params.previous.slice(-39), params.message]
-  persistConversation(key, updated)
-  legacyAbort?.abort()
-  const controller = typeof AbortController === 'function' ? new AbortController() : null
-  legacyAbort = controller
-  try {
-    const response = await chatWithAssistant(
-      params.taskId,
-      params.context,
-      text => {
-        if (unmounted || controller?.signal.aborted || params.generation !== sessionGeneration) return
-        if (text) stopDotAnimation()
-        partial.value = text
-      },
-      {
-        currentTest: resolveCurrentTest(),
-        signal: controller?.signal,
-        onStatus: status => {
-          if (unmounted || controller?.signal.aborted || params.generation !== sessionGeneration) return
-          statusPhase.value = status.phase
-          if (!partial.value && dotTimer === undefined) startDotAnimation()
-        },
-      },
-    )
-    const completed: TaskChatMessage[] = [
-      ...params.previous.slice(-38),
-      params.message,
-      { role: 'assistant', content: response },
-    ]
-    persistConversation(key, completed, true)
-    if (unmounted || controller?.signal.aborted || params.generation !== sessionGeneration) return
-    turns.value = completed
-  } catch (failure) {
-    if (!unmounted && !controller?.signal.aborted && params.generation === sessionGeneration) {
-      error.value = describeError(failure)
-    }
-  } finally {
-    if (legacyAbort === controller) {
-      legacyAbort = null
-      if (params.generation === sessionGeneration) {
-        stopDotAnimation()
-        statusPhase.value = null
-        partial.value = ''
-        liveBlocks.value = []
-        sending.value = false
-        emit('busy', false)
-        if (!unmounted) syncConversation()
-      }
-    }
-  }
-}
-
-/** Prevent duplicate sends without blocking testing or the summary stream. */
 async function send() {
   const question = input.value.trim()
   if (!question || sending.value) return
@@ -1037,7 +951,6 @@ async function send() {
   pinnedToBottom.value = true
   lastScrollTop = output.value?.scrollTop ?? 0
   const executionId = activeExecutionId
-  const taskId = props.taskId === executionId ? props.taskId : undefined
   const previous = turns.value.slice()
   const message: TaskChatMessage = { role: 'user', content: question }
   // 按对话轮数判断：发送新消息后上下文对话 >= 5 轮即立刻清空旧缓存，仅保留发送新消息的前 1 轮对话
@@ -1092,29 +1005,15 @@ async function send() {
   }
   if (unmounted || generation !== sessionGeneration) return
 
-  if (!hasServerAssistantApi) {
-    await runLegacyChat({
-      executionId,
-      taskId,
-      previous: effectiveBaseTurns,
-      message,
-      context,
-      generation,
-    })
-    return
-  }
-
   const scope = normalizedScope.value
   try {
     const started = await startAssistantRun({
       scope,
       history_id: executionId,
-      task_id: taskId ?? null,
       messages: context.map(item => ({ role: item.role, content: item.content })),
       current_test: (resolveCurrentTest() as Record<string, unknown> | null) ?? null,
       settings: props.settings ?? null,
       model: model.value || null,
-      base_catalog: props.baseCatalog ?? null,
       ephemeral_api_key: props.ephemeralApiKey ?? null,
     })
     if (unmounted) {
@@ -1136,17 +1035,6 @@ async function send() {
     })
   } catch (failure) {
     if (unmounted || generation !== sessionGeneration) return
-    if (isApiStatus(failure, [404, 405])) {
-      await runLegacyChat({
-        executionId,
-        taskId,
-        previous: effectiveBaseTurns,
-        message,
-        context,
-        generation,
-      })
-      return
-    }
     error.value = describeError(failure)
     stopDotAnimation()
     statusPhase.value = null

@@ -4,12 +4,11 @@ import { reactive, ref } from 'vue'
 import type { SoloTestHandoffPayload, SoloTestTargetScope } from '@/lib/soloTestHandoff'
 
 /** 五个工作台页面的规范作用域标识（含项目多 URL 工作台）。 */
-export type PageScope = 'console' | 'websocket' | 'tasks' | 'model_testing' | 'workbench'
+export type PageScope = 'console' | 'websocket' | 'model_testing' | 'workbench'
 
 export const PAGE_SCOPES: readonly PageScope[] = [
   'console',
   'websocket',
-  'tasks',
   'model_testing',
   'workbench',
 ] as const
@@ -26,7 +25,6 @@ function createScopeMap<T>(initial: T): Record<PageScope, T> {
   return {
     console: initial,
     websocket: initial,
-    tasks: initial,
     model_testing: initial,
     workbench: initial,
   }

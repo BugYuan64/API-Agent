@@ -531,7 +531,7 @@ async def test_assistant_thread_repository_crud_cascade_and_scrubbing(settings):
         removed = await repo.clear_scope("model_testing")
         assert removed == 2
         assert await repo.get_thread("model_testing", "shared-id") is None
-        assert await repo.get_thread("tasks", "shared-id") is not None
+        assert await repo.get_thread("workbench", "shared-id") is not None
         assert await repo.get_thread("websocket", "shared-id") is not None
 
 
@@ -630,7 +630,9 @@ async def test_sanitize_history_idempotent_across_all_tables(settings):
                 summary_text="摘要包含 13900139000 与 sk-summarysecret123456",
             )
 
-            thread = AssistantThreadRecord(scope="tasks", history_id="task-99", title="任务助手")
+            thread = AssistantThreadRecord(
+                scope="workbench", history_id="run-99", title="工作台助手"
+            )
             session.add_all([sub_case, stream, model_run, thread])
             await session.flush()
 

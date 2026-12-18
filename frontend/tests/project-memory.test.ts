@@ -52,11 +52,6 @@ const wbMocks = vi.hoisted(() => ({
   getAcceptanceRun: vi.fn(),
   listProjectTargets: vi.fn(),
   getProjectSkills: vi.fn(),
-  listProjectMemories: vi.fn(),
-  savePreferenceMemory: vi.fn(),
-  saveFindingMemory: vi.fn(),
-  updateProjectMemory: vi.fn(),
-  deleteProjectMemory: vi.fn(),
   followAcceptanceRun: vi.fn(),
 }))
 
@@ -89,7 +84,6 @@ vi.mock('@/api/endpoints', async () => {
 })
 
 import MultiUrlResultsFeed from '@/components/workbench/MultiUrlResultsFeed.vue'
-import ProjectMemoryModal from '@/components/workbench/ProjectMemoryModal.vue'
 import TaskChat from '@/components/TaskChat.vue'
 import ProjectWorkbenchView from '@/views/ProjectWorkbenchView.vue'
 
@@ -481,20 +475,6 @@ describe('Project-level long-term memory frontend workflows', () => {
       bound_skill_ids: [],
       active_skills: [],
     })
-    wbMocks.listProjectMemories.mockResolvedValue({
-      project_id: 'proj-orders-1',
-      total: SAMPLE_MEMORIES.length,
-      active_count: SAMPLE_MEMORIES.length,
-      items: SAMPLE_MEMORIES,
-      preference_presets: [],
-    })
-    wbMocks.savePreferenceMemory.mockResolvedValue(SAMPLE_MEMORIES[0])
-    wbMocks.saveFindingMemory.mockResolvedValue(SAMPLE_MEMORIES[1])
-    wbMocks.updateProjectMemory.mockResolvedValue({
-      ...SAMPLE_MEMORIES[0],
-      content: '编辑后的偏好内容',
-    })
-    wbMocks.deleteProjectMemory.mockResolvedValue(null)
   })
 
   afterEach(() => {
@@ -566,68 +546,6 @@ describe('Project-level long-term memory frontend workflows', () => {
     await completedFeed.find('[data-testid="endpoint-case-row"]').trigger('click')
     await flushPromises()
     expect(completedFeed.find('[data-testid="btn-modal-save-memory"]').exists()).toBe(false)
-  })
-
-  it('ProjectMemoryModal creates, edits, deletes memories and opens original evidence', async () => {
-    const wrapper = track(
-      mount(ProjectMemoryModal, {
-        props: {
-          open: true,
-          projectId: 'proj-orders-1',
-          memories: SAMPLE_MEMORIES,
-          currentCatalogVersion: 2,
-          currentEnvironmentName: '测试环境',
-          initialDraft: {
-            mode: 'preference',
-            content: '验收总结先列失败用例，再列通过项',
-            memoryKey: 'report.failed_first',
-            taskType: 'report',
-          },
-        },
-        global: { stubs: { Teleport: true } },
-      }),
-    )
-    await flushPromises()
-
-    // Historical badge shown on v1 finding when current catalog is v2
-    expect(wrapper.find('[data-testid="memory-historical-badge"]').exists()).toBe(true)
-
-    // Confirm prefilled preference save
-    await wrapper.find('[data-testid="btn-confirm-save-memory"]').trigger('click')
-    await flushPromises()
-    expect(wbMocks.savePreferenceMemory).toHaveBeenCalledWith(
-      'proj-orders-1',
-      expect.objectContaining({
-        memory_key: 'report.failed_first',
-        content: '验收总结先列失败用例，再列通过项',
-        task_type: 'report',
-      }),
-    )
-
-    // Inline edit existing memory
-    const editButtons = wrapper.findAll('[data-testid="btn-memory-edit"]')
-    await editButtons[0].trigger('click')
-    await wrapper.find('[data-testid="textarea-edit-memory-content"]').setValue('编辑后的偏好内容')
-    await wrapper.find('[data-testid="btn-save-edit-memory"]').trigger('click')
-    await flushPromises()
-    expect(wbMocks.updateProjectMemory).toHaveBeenCalledWith(
-      'proj-orders-1',
-      'mem-pref-1',
-      expect.objectContaining({ content: '编辑后的偏好内容' }),
-    )
-
-    // Delete memory
-    const deleteButtons = wrapper.findAll('[data-testid="btn-memory-delete"]')
-    await deleteButtons[0].trigger('click')
-    await flushPromises()
-    expect(wbMocks.deleteProjectMemory).toHaveBeenCalledWith('proj-orders-1', 'mem-pref-1')
-
-    // Click view original run evidence on finding card
-    await wrapper.find('[data-testid="btn-memory-open-evidence"]').trigger('click')
-    expect(wrapper.emitted('open-evidence')?.[0]?.[0]).toMatchObject({
-      id: 'mem-find-1',
-      source_run_id: 'run-orders-1',
-    })
   })
 
   it('ProjectWorkbenchView omits topbar memory button while keeping chat memory_ref evidence modal', async () => {

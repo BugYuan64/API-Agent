@@ -11,7 +11,6 @@ from __future__ import annotations
 import os
 import time
 from typing import Any
-from urllib.parse import urlsplit
 
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -52,8 +51,6 @@ from api_agent.acceptance.schemas import (
     TryRunRequest,
     TryRunResponse,
 )
-from api_agent.console.models import ConsoleRequestRecord
-from api_agent.execution.models import ExecutionRecord
 from api_agent.execution.schemas import local_origin
 from api_agent.execution.service import ExecutionService
 from api_agent.infrastructure.api import ApiError, conflict, not_found
@@ -677,53 +674,3 @@ class AcceptanceWorkbenchService:
             raise conflict("profile_conflict", "扩展验收配置保存冲突，请重试") from None
         await self.session.refresh(row)
         return ProjectTestProfileResponse.model_validate(row)
-
-    # ---------- Legacy History Linking ----------
-
-    async def migrate_legacy_records(self, project_id: str) -> dict[str, int]:
-        """将可按环境 origin 归属的旧控制台/计划执行记录关联到本项目，不改写原始证据。"""
-        await self._require_project(project_id)
-        envs, _total = await ProjectService(self.session).list_environments(project_id, 50, 0)
-        origins = {env.config.origin.rstrip("/").lower() for env in envs}
-        if not origins:
-            return {"linked_console_requests": 0, "linked_executions": 0}
-
-        console_rows = (
-            await self.session.scalars(
-                select(ConsoleRequestRecord).where(ConsoleRequestRecord.project_id.is_(None))
-            )
-        ).all()
-        linked_console = 0
-        for rec in console_rows:
-            parsed = urlsplit(rec.url or "")
-            rec_origin = (
-                f"{parsed.scheme}://{parsed.netloc}".lower()
-                if parsed.scheme and parsed.netloc
-                else ""
-            )
-            if rec_origin and rec_origin in origins:
-                rec.project_id = project_id
-                linked_console += 1
-
-        exec_rows = (
-            await self.session.scalars(
-                select(ExecutionRecord).where(ExecutionRecord.project_id.is_(None))
-            )
-        ).all()
-        linked_exec = 0
-        for rec in exec_rows:
-            plan_origin = (
-                str((rec.plan or {}).get("origin") or "").rstrip("/").lower()
-                if isinstance(rec.plan, dict)
-                else ""
-            )
-            if plan_origin and plan_origin in origins:
-                rec.project_id = project_id
-                linked_exec += 1
-
-        if linked_console or linked_exec:
-            await self.session.commit()
-        return {
-            "linked_console_requests": linked_console,
-            "linked_executions": linked_exec,
-        }

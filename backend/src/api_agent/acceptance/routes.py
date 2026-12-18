@@ -225,7 +225,7 @@ async def project_try_run(
     )
 
 
-# ---------- Extended Test Profiles & Legacy Record Linking ----------
+# ---------- Extended Test Profiles ----------
 
 
 @router.get("/projects/{project_id}/profiles", response_model=ProjectTestProfileResponse)
@@ -242,12 +242,6 @@ async def upsert_project_test_profile(
 ):
     """保存或更新项目在指定环境下的扩展测试配置。"""
     return await AcceptanceWorkbenchService(session).upsert_profile(project_id, data)
-
-
-@router.post("/projects/{project_id}/migrate-legacy-records")
-async def migrate_legacy_project_records(project_id: str, session: Session):
-    """按运行环境 origin 将历史控制台/计划执行记录归属到当前项目。"""
-    return await AcceptanceWorkbenchService(session).migrate_legacy_records(project_id)
 
 
 # ---------- Acceptance Runs & Reports ----------

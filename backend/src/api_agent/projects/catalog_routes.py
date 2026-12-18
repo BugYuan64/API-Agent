@@ -29,7 +29,7 @@ from api_agent.projects.catalog_schemas import (
     SourceImportPreviewRequest,
 )
 from api_agent.projects.catalog_service import ProjectCatalogService
-from api_agent.tasks.project_document import pick_local_project_dir, require_local_browser
+from api_agent.projects.local_browser import pick_local_project_dir, require_local_browser
 
 router = APIRouter(prefix="/api/projects", tags=["project catalogs"])
 Session = Annotated[AsyncSession, Depends(session_for)]

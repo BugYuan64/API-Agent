@@ -36,15 +36,12 @@ from api_agent.llm.testing_manager import ModelTestManager
 from api_agent.memory.routes import router as memory_router
 from api_agent.memory.service import ProjectMemoryManager
 from api_agent.projects.catalog_routes import router as catalog_router
-from api_agent.projects.document_routes import router as documents_router
 from api_agent.projects.document_store import DocumentStore
 from api_agent.projects.documents import DocumentManager
 from api_agent.projects.routes import router as projects_router
 from api_agent.streams.routes import router as streams_router
 from api_agent.streams.runner import StreamSuiteRunner
 from api_agent.streams.service import StreamManager
-from api_agent.tasks.routes import router as tasks_router
-from api_agent.tasks.service import TaskManager
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -132,10 +129,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             app.state.agents = agents
             resources.push_async_callback(agents.shutdown)
             await asyncio.to_thread(agents.store.recover)
-            tasks = TaskManager(settings.artifact_dir / "tasks", settings, streams)
-            app.state.tasks = tasks
-            resources.push_async_callback(tasks.shutdown)
-            await asyncio.to_thread(tasks.recover)
             documents = DocumentManager(DocumentStore(settings.artifact_dir / "projects"))
             app.state.documents = documents
             resources.push_async_callback(documents.shutdown)
@@ -173,7 +166,6 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 threads=assistant_threads,
                 console_runs=console_runs,
                 stream_suites=stream_suites,
-                tasks=tasks,
                 model_tests=model_tests,
                 acceptance_runs=acceptance_runs,
                 knowledge=knowledge,
@@ -188,14 +180,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(projects_router)
     app.include_router(acceptance_router)
     app.include_router(memory_router)
-    app.include_router(documents_router)
     app.include_router(console_router)
     app.include_router(streams_router)
     app.include_router(executions_router)
     app.include_router(llm_router)
     app.include_router(knowledge_router)
     app.include_router(agent_router)
-    app.include_router(tasks_router)
     app.include_router(assistant_router)
 
     @app.get("/health", response_model=HealthResponse, tags=["health"])

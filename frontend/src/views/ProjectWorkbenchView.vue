@@ -404,8 +404,8 @@ const xiaoyQuickPrompts = computed<ChatQuickPrompt[]>(() => {
 
   const testPrompt =
     urlCount > 0 && epKeys.length > 0
-      ? `请测试当前勾选的 ${urlCount} 个目标 URL 下的接口（${epPreview}${epTail}），每个接口生成 ${defaultCasesPerEp} 条不重复测试用例并完成执行与总结。`
-      : `请测试当前勾选的目标 URL 与接口，每个接口生成 ${defaultCasesPerEp} 条不重复测试用例并完成执行与总结。`
+      ? `请测试当前勾选的 ${urlCount} 个目标 URL 下的接口（${epPreview}${epTail}），复用已有用例，仅对未生成用例的接口首次生成每接口 ${defaultCasesPerEp} 条不重复测试用例并完成执行与总结。`
+      : `请测试当前勾选的目标 URL 与接口，复用已有用例，仅对未生成用例的接口首次生成每接口 ${defaultCasesPerEp} 条不重复测试用例并完成执行与总结。`
 
   const comparePrompt =
     '请结合当前勾选的多个目标 URL 节点，执行或对比相同接口在不同节点上的状态码、耗时与断言差异，并给出异常节点定位建议。'
@@ -423,7 +423,7 @@ const xiaoyQuickPrompts = computed<ChatQuickPrompt[]>(() => {
       disabled: selectionDisabled || workbenchLocked.value,
       title: selectionDisabled
         ? disabledHint
-        : `点击填入测试指令（当前默认每接口 ${defaultCasesPerEp} 条用例，可在发送前直接修改本轮数量）`,
+        : `点击填入测试指令（默认复用已有用例，仅对未生成用例接口首次按每接口 ${defaultCasesPerEp} 条生成；如需重生成可改为「重新生成接口测试用例」）`,
     },
     {
       id: 'compare-nodes',
@@ -1427,6 +1427,27 @@ async function handleXiaoyFormPatch(patch: Record<string, unknown>): Promise<voi
     }
     return
   }
+  if (patch.action === 'run_updated') {
+    if (!patch.project_id || String(patch.project_id) === pid) {
+      const targetRunId = String(patch.run_id || activeRun.value?.id || '').trim()
+      try {
+        const [nextCases, nextRuns] = await Promise.all([
+          listProjectCases(pid).catch(() => cases.value),
+          listAcceptanceRuns(pid).catch(() => projectRuns.value),
+        ])
+        if (unmounted || projectId.value !== pid) return
+        cases.value = nextCases
+        projectRuns.value = nextRuns
+        if (targetRunId) {
+          clearedRunId.value = null
+          await refreshRunDetail(targetRunId)
+        }
+      } catch {
+        // 后台同步失败时不阻断 Agent 对话输出
+      }
+    }
+    return
+  }
   if (patch.action !== 'cases_generated') return
   try {
     const nextCases = await listProjectCases(pid)
@@ -1513,13 +1534,19 @@ async function handleXiaoyRunCompleted(payload: {
   if (!pid) return
   const targetRunId = payload.historyId || activeRun.value?.id || null
   try {
-    const [nextCases, nextRuns] = await Promise.all([
+    const [nextCases, nextRuns, projCfg] = await Promise.all([
       listProjectCases(pid).catch(() => cases.value),
       listAcceptanceRuns(pid).catch(() => projectRuns.value),
+      typeof getProjectConfig === 'function'
+        ? Promise.resolve(getProjectConfig(pid)).catch(() => null)
+        : Promise.resolve(null),
     ])
     if (unmounted || projectId.value !== pid) return
     cases.value = nextCases
     projectRuns.value = nextRuns
+    if (projCfg) {
+      allowWrites.value = Boolean(projCfg.allow_writes)
+    }
     const isFreshRun = Boolean(payload.historyId && payload.historyId !== clearedRunId.value)
     const shouldHydrate =
       Boolean(targetRunId) &&

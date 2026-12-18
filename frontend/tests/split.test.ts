@@ -70,14 +70,6 @@ vi.mock('@/api/endpoints', () => ({
   buildKnowledgeIndex: vi.fn(),
 }))
 
-vi.mock('@/api/tasks', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('@/api/tasks')>()
-  return {
-    ...actual,
-    listTasks: taskApiMocks.listTasks,
-  }
-})
-
 import AppModal from '@/components/AppModal.vue'
 import HistoryList from '@/components/HistoryList.vue'
 import ModelPicker from '@/components/ModelPicker.vue'
@@ -95,7 +87,6 @@ import { useToastStore } from '@/stores/toasts'
 import LongConnection from '@/views/LongConnection.vue'
 import RequestConsole from '@/views/RequestConsole.vue'
 import SettingsView from '@/views/SettingsView.vue'
-import TestCasesView from '@/views/TestCasesView.vue'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const mounted: VueWrapper[] = []
@@ -674,7 +665,6 @@ describe('split panes, layout bounds, and settings/modal regressions', () => {
     const views = [
       { name: 'RequestConsole', component: RequestConsole },
       { name: 'LongConnection', component: LongConnection },
-      { name: 'TestCasesView', component: TestCasesView },
     ]
 
     for (const { name, component } of views) {

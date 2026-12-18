@@ -12,7 +12,6 @@ import TestWorkspace from '@/components/TestWorkspace.vue'
 import {
   buildConsoleTestContext,
   buildModelTestingContext,
-  buildTaskTestContext,
   buildWebSocketTestContext,
 } from '@/lib/assistantContext'
 import {
@@ -337,33 +336,6 @@ describe('shared AI testing infrastructure', () => {
     expect(wsReq.url).not.toContain('ws-secret')
     expect(wsCtx.settings).toEqual({ send_interval_ms: 300, cooldown_ms: 1000 })
 
-    // Task context with settings (tests_per_url + cooldown_ms) and draftEndpoints
-    const taskCtx = buildTaskTestContext({
-      origin: 'http://127.0.0.1:8088',
-      run: null,
-      resultsCleared: false,
-      draftEndpointCount: 2,
-      draftCaseCount: 6,
-      settings: { testsPerUrl: 5, allowWrites: false, observationMs: 15000, wallTimeSeconds: 600, cooldownMs: 750 },
-      draftEndpoints: [
-        { method: 'GET', path: '/api/items', protocol: 'http', name: '查询列表' },
-        { method: 'POST', path: '/api/items', protocol: 'http' },
-      ],
-    })
-    expect(taskCtx.page).toBe('tasks')
-    expect(taskCtx.has_result).toBe(false)
-    expect(taskCtx.settings).toEqual({
-      tests_per_url: 5,
-      allow_writes: false,
-      observation_ms: 15000,
-      wall_time_seconds: 600,
-      cooldown_ms: 750,
-    })
-    expect(taskCtx.draft_endpoints).toEqual([
-      { method: 'GET', path: '/api/items', protocol: 'http', name: '查询列表' },
-      { method: 'POST', path: '/api/items', protocol: 'http' },
-    ])
-
     // Model testing context: aggregates summary and NEVER leaks raw apiKey
     const sampleModels: ModelProfile[] = [
       {
@@ -437,7 +409,7 @@ describe('shared AI testing infrastructure', () => {
   })
 
   test('workbenchRuns Pinia store isolates per-scope runtime handles and readonly replay across route switches', () => {
-    expect(PAGE_SCOPES).toEqual(['console', 'websocket', 'tasks', 'model_testing', 'workbench'])
+    expect(PAGE_SCOPES).toEqual(['console', 'websocket', 'model_testing', 'workbench'])
     const appPinia = createPinia()
     setActivePinia(appPinia)
     const store = useWorkbenchRunsStore()
@@ -456,7 +428,7 @@ describe('shared AI testing infrastructure', () => {
     store.enterReadonlyReplay('console', { historyId: 'hist-http-1', caseId: 'r1:c0', round: 1, label: '空参边界' })
 
     store.setActiveRun('model_testing', 'probe-run-9')
-    store.setActiveHistory('tasks', 'task-7')
+    store.setActiveHistory('workbench', 'wb-run-7')
 
     expect(store.activeRunId.console).toBe('run-http-1')
     expect(store.activeHistoryId.console).toBe('hist-http-1')
@@ -468,7 +440,7 @@ describe('shared AI testing infrastructure', () => {
       label: '空参边界',
     })
     expect(store.activeRunId.model_testing).toBe('probe-run-9')
-    expect(store.activeHistoryId.tasks).toBe('task-7')
+    expect(store.activeHistoryId.workbench).toBe('wb-run-7')
 
     store.exitReadonlyReplay('console')
     expect(store.readonlyReplay.console).toBeNull()
@@ -480,7 +452,7 @@ describe('shared AI testing infrastructure', () => {
     expect(store.activeHistoryId.console).toBeNull()
     expect(store.activeAssistantRunId.console).toBeNull()
     expect(store.activeRunId.model_testing).toBe('probe-run-9')
-    expect(store.activeHistoryId.tasks).toBe('task-7')
+    expect(store.activeHistoryId.workbench).toBe('wb-run-7')
   })
 
   test('router defines canonical meta.scope for all 4 test pages while preserving route names and redirects', () => {
@@ -495,19 +467,19 @@ describe('shared AI testing infrastructure', () => {
     expect(byPath.get('/long-connection')?.meta.scope).toBe('websocket')
     expect(byPath.get('/long-connection')?.meta.title).toBe('WebSocket 调试')
 
-    expect(byPath.get('/testcases')?.name).toBe('testcases')
-    expect(byPath.get('/testcases')?.meta.scope).toBe('tasks')
-    expect(byPath.get('/testcases')?.meta.title).toBe('智能群测')
+    expect(byPath.get('/workbench')?.name).toBe('workbench')
+    expect(byPath.get('/workbench')?.meta.scope).toBe('workbench')
 
     expect(byPath.get('/model-testing')?.name).toBe('model-testing')
     expect(byPath.get('/model-testing')?.meta.scope).toBe('model_testing')
     expect(byPath.get('/model-testing')?.meta.title).toBe('大模型测试')
 
-    // Homepage routes to project center; project workbench & legacy redirects remain intact
+    // Legacy /testcases /plan /agent routes removed; homepage & project workbench remain intact
+    expect(byPath.get('/testcases')).toBeUndefined()
+    expect(byPath.get('/plan')).toBeUndefined()
+    expect(byPath.get('/agent')).toBeUndefined()
     expect(byPath.get('/')?.redirect).toBe('/projects')
     expect(byPath.get('/projects')?.name).toBe('projects')
     expect(byPath.get('/projects/:projectId')?.name).toBe('project-workbench')
-    expect(byPath.get('/plan')?.redirect).toBe('/testcases')
-    expect(byPath.get('/agent')?.redirect).toBe('/testcases')
   })
 })

@@ -8,9 +8,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 
 from api_agent.infrastructure.orm import Base, CreatedAtMixin, IdMixin, utc_now
 
-PageScope = Literal["console", "websocket", "tasks", "model_testing", "workbench"]
+PageScope = Literal["console", "websocket", "model_testing", "workbench"]
 VALID_PAGE_SCOPES: frozenset[str] = frozenset(
-    {"console", "websocket", "tasks", "model_testing", "workbench"}
+    {"console", "websocket", "model_testing", "workbench"}
 )
 
 

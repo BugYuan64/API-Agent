@@ -26,6 +26,8 @@ def normalize_target_base_url(value: str | None) -> str | None:
         port = parsed.port
     except ValueError:
         raise ValueError("must contain a valid HTTP(S) base URL") from None
+    if parsed.netloc.endswith(":"):
+        raise ValueError("must contain a valid HTTP(S) base URL")
     if (
         parsed.scheme not in {"http", "https"}
         or not hostname

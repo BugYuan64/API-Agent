@@ -28,7 +28,6 @@ from api_agent.infrastructure.config import Settings
 from api_agent.infrastructure.logging import RedactingJsonFormatter
 from api_agent.projects.catalog_parser import diff_catalogs, parse_openapi_catalog
 from api_agent.projects.catalog_schemas import CatalogEndpoint
-from api_agent.tasks.tools import _prepare_spec
 
 
 def _make_sample_sqlite(path: Path) -> Path:
@@ -225,20 +224,6 @@ def test_ephemeral_key_origin_check_supports_camelcase_base_url():
     )
 
 
-def test_tasks_prepare_spec_prevents_ai_write_escalation():
-    spec = _prepare_spec(
-        {"origin": "http://127.0.0.1:8081", "allow_writes": True},
-        settings_context={"allow_writes": False},
-    )
-    assert spec.allow_writes is False
-
-    spec_camel = _prepare_spec(
-        {"origin": "http://127.0.0.1:8081", "allow_writes": True},
-        settings_context={"settings": {"allowWrites": False}},
-    )
-    assert spec_camel.allow_writes is False
-
-
 def test_parse_max_model_calls_preserves_explicit_zero():
     assert _parse_max_model_calls({"max_model_calls": 0}) == 0
     assert _parse_max_model_calls({"max_model_calls": None}) == 6
@@ -316,7 +301,7 @@ def test_assistant_persona_prompts_use_agent_name():
     from api_agent.assistant.runner import _SCOPE_PROMPTS, AssistantRunManager
 
     dummy_mgr = object.__new__(AssistantRunManager)
-    for scope in ("console", "websocket", "tasks", "model_testing", "workbench"):
+    for scope in ("console", "websocket", "model_testing", "workbench"):
         prompt = dummy_mgr._build_system_prompt(scope, "")
         assert "「Agent」" in prompt
         assert "小Y" not in prompt

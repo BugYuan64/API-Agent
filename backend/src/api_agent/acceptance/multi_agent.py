@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import math
+import re
 import time
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
@@ -20,6 +21,8 @@ from pydantic import ValidationError
 from sqlalchemy import select
 
 from api_agent.acceptance.generators import (
+    _concrete_path,
+    _is_sse_endpoint,
     build_deterministic_drafts,
     select_balanced_drafts,
 )
@@ -36,9 +39,13 @@ from api_agent.acceptance.workbench_collab import (
     case_spec_fingerprint,
     clamp_cases_per_endpoint,
     diagnose_execution_failures,
+    extract_explicit_cases_per_endpoint_from_text,
+    has_explicit_case_generation_intent,
     parse_cases_per_endpoint,
+    resolve_effective_user_intent_message,
     sync_workbench_selection_in_db,
 )
+from api_agent.execution.schemas import Assertion
 from api_agent.infrastructure.live import await_task_done, invoke_callback
 from api_agent.infrastructure.orm import new_id, utc_now
 from api_agent.infrastructure.privacy import Context
@@ -72,7 +79,18 @@ CASE_GENERATOR_SUBAGENT_PROMPT = (
     "format/pattern/enum、数组 minItems/maxItems 与空对象 {}）以及不存在资源与零堆栈泄露检查；\n"
     "4. 严格输出 JSON 数组，每个元素包含 endpoint_key、name、category、"
     "rationale、request_spec（含 method、path、query、headers、body、assertions）；\n"
-    "5. 仅引用提供的 endpoint_key，凭据只使用占位符，不伪造真实敏感密钥。"
+    "5. 仅引用提供的 endpoint_key，凭据只使用占位符，不伪造真实敏感密钥。\n"
+    "6. request_spec 只允许 method、protocol（http|websocket，SSE 用 http）、path（以 / 开头）、"
+    "query 和 headers（均为对象，所有值必须是字符串）、body（JSON 对象/数组/基本值/null，"
+    "GET/HEAD/OPTIONS/WEBSOCKET 必须为 null）、assertions（数组）、auth_mode（inherit|none）、"
+    "check_no_stacktrace（布尔值）。仅 WebSocket 可加 messages（字符串数组）和 "
+    "expect_handshake_status（整数）。禁止附加其他字段。\n"
+    "7. assertions 元素只允许下列五种格式，不得添加其他字段：\n"
+    '{"kind":"status","expected":200}（整数，无 pointer）\n'
+    '{"kind":"json_equals","pointer":"/code","expected":"200"}（pointer 以 / 开头）\n'
+    '{"kind":"json_exists","pointer":"/data"}（pointer 以 / 开头，禁止 expected）\n'
+    '{"kind":"content_type","expected":"application/json"}（仅此值，SSE 禁用）\n'
+    '{"kind":"response_time","expected":3000}（正整数毫秒，无 pointer）'
 )
 
 
@@ -218,7 +236,8 @@ WORKBENCH_TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
             description=(
                 "【子 Agent 协同执行测试】一次性顺序完成「同步勾选范围至前端 UI（如显式限定了 "
                 "endpoint_keys 或 target_url_ids）→ 子 Agent 逐接口生成去重测试用例"
-                "（若尚未生成或用户指定了本轮用例数量）→ 逐目标 URL 与接口执行测试 → "
+                "（默认只为未生成的接口生成，已生成未测和已测试接口均复用已有用例）"
+                "→ 逐目标 URL 与接口执行测试 → "
                 "上报结构化失败诊断」全流程。若存在失败接口，返回 failure_diagnostics 与 "
                 "failure_signature 供主 Agent 思考根因，决定是向用户沟通权限/账号"
                 "还是指导子 Agent 重新生成复测。"
@@ -235,11 +254,17 @@ WORKBENCH_TOOL_DEFINITIONS: tuple[ToolDefinition, ...] = (
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 12,
-                        "description": "本轮每个接口生成的测试用例数（仅当轮生效，省略按系统配置）",
+                        "description": (
+                            "仅用户指定本轮每接口新用例数时传入，省略按系统配置。"
+                            "明确要求复用时仅适用于没有用例的接口。"
+                        ),
                     },
                     "regenerate": {
                         "type": "boolean",
-                        "description": "是否强制重新生成选中接口的测试用例",
+                        "description": (
+                            "默认 false，仅补缺。仅用户明确要求「重新生成接口测试用例」"
+                            "「生成接口测试用例」或指定每接口新用例数时设为 true。"
+                        ),
                     },
                     "user_instruction": {"type": "string", "description": "用户本轮补充测试要求"},
                 },
@@ -313,17 +338,113 @@ def _extract_json_array(text: str) -> list[dict[str, Any]]:
     if cleaned.startswith("```"):
         lines = cleaned.splitlines()
         cleaned = "\n".join(line for line in lines if not line.strip().startswith("```")).strip()
-    start = cleaned.find("[")
-    end = cleaned.rfind("]")
-    if start < 0 or end <= start:
+    start = re.search(r"[\[{]", cleaned)
+    if not start:
         return []
     try:
-        parsed = json.loads(cleaned[start : end + 1])
+        parsed, _ = json.JSONDecoder().raw_decode(cleaned, start.start())
     except json.JSONDecodeError:
         return []
+    if isinstance(parsed, dict):
+        for key in ("cases", "drafts", "items", "test_cases", "data"):
+            if isinstance(parsed.get(key), list):
+                parsed = parsed[key]
+                break
     if not isinstance(parsed, list):
         return []
     return [item for item in parsed if isinstance(item, dict)]
+
+
+def _normalize_llm_assertion(raw: dict[str, Any], *, sse: bool) -> dict[str, Any] | None:
+    """修复单条常见断言格式，无法表达的断言不影响同一用例的其他断言。"""
+    kind = str(raw.get("kind") or raw.get("type") or "").strip().lower()
+    expected = raw.get("expected", raw.get("value"))
+    if kind in {"status_code", "http_status"}:
+        kind = "status"
+    pointer = ""
+    if kind in {"status", "response_time"}:
+        if isinstance(expected, str) and re.fullmatch(r"[0-9]{1,5}", expected.strip()):
+            expected = int(expected)
+        if type(expected) is not int:
+            return None
+    elif kind in {"json_exists", "json_equals"}:
+        field = raw.get("pointer") or raw.get("path") or raw.get("field") or raw.get("json_path")
+        if not isinstance(field, str) or not field.strip():
+            return None
+        pointer = field.strip()
+        if not pointer.startswith("/"):
+            pointer = "/" + pointer.removeprefix("$.").replace(".", "/")
+        if kind == "json_exists":
+            expected = None
+        elif "expected" not in raw and "value" not in raw:
+            return None
+    elif kind == "content_type" and not sse and "json" in str(expected).lower():
+        expected = "application/json"
+    else:
+        return None
+    try:
+        return Assertion.model_validate(
+            {"kind": kind, "expected": expected, "pointer": pointer}
+        ).model_dump(mode="json")
+    except ValidationError:
+        return None
+
+
+def _normalize_llm_case_spec(
+    raw_spec: dict[str, Any], ep: CatalogEndpoint, cat: str
+) -> dict[str, Any]:
+    """以接口契约固定请求范围，将模型输出投影到允许生成的字段。"""
+
+    def first(*keys: str) -> Any:
+        return next((raw_spec[key] for key in keys if key in raw_spec), None)
+
+    def string_map(value: Any) -> dict[str, str]:
+        if not isinstance(value, dict):
+            return {}
+        return {str(k): str(v) for k, v in value.items() if v is not None}
+
+    ws = ep.method == "WEBSOCKET" or ep.protocol == "websocket"
+    sse = _is_sse_endpoint(ep)
+    path = str(raw_spec.get("path") or "").strip()
+    template = re.sub(r"\\\{[^{}]+\\\}", "[^/?#{}]+", re.escape(ep.path))
+    if not re.fullmatch(template, path) or any(part in {".", ".."} for part in path.split("/")):
+        path = _concrete_path(ep)
+    body = first("body", "json", "json_body", "payload", "data")
+    assertions: list[dict[str, Any]] = []
+    raw_assertions = first("assertions", "expected_assertions")
+    check = raw_spec.get("check_no_stacktrace") is True
+    if isinstance(raw_assertions, list):
+        for item in raw_assertions[:25]:
+            assertion = _normalize_llm_assertion(item, sse=sse) if isinstance(item, dict) else None
+            if assertion is None:
+                check = True
+            else:
+                assertions.append(assertion)
+    if sse and cat == "functional" and not assertions:
+        assertions.append({"kind": "status", "expected": 200})
+    spec: dict[str, Any] = {
+        "method": ep.method,
+        "protocol": "websocket" if ws else "http",
+        "path": path,
+        "query": string_map(first("query", "params", "query_params")),
+        "headers": string_map(first("headers")),
+        "body": None if ws or ep.method in {"GET", "HEAD", "OPTIONS"} else body,
+        "auth_mode": "none" if raw_spec.get("auth_mode") == "none" else "inherit_env",
+        "check_no_stacktrace": check or not assertions,
+        "assertions": assertions,
+    }
+    if ws:
+        frames = raw_spec.get("messages")
+        if isinstance(frames, list):
+            spec["messages"] = [
+                frame if isinstance(frame, str) else json.dumps(frame, ensure_ascii=False)
+                for frame in frames[:20]
+            ]
+        status = str(raw_spec.get("expect_handshake_status") or "")
+        spec["expect_handshake_status"] = (
+            int(status) if re.fullmatch(r"[1-5][0-9]{2}", status) else 401 if cat == "auth" else 101
+        )
+    return spec
 
 
 async def run_case_generator_subagent(
@@ -477,9 +598,23 @@ async def run_case_generator_subagent(
                             "method": ep.method,
                             "path": ep.path,
                             "summary": ep.summary,
-                            "parameters": [p.model_dump(mode="json") for p in ep.parameters[:10]],
+                            "protocol": "sse" if _is_sse_endpoint(ep) else ep.protocol,
+                            "auth_required": ep.auth_required,
+                            "auth_schemes": ep.auth_schemes,
+                            "request_body_required": ep.request_body_required,
+                            "request_schema": ep.request_schema,
+                            "parameters": [p.model_dump(mode="json") for p in ep.parameters[:15]],
                             "request_example": ep.request_example,
-                            "responses": [r.status for r in ep.responses[:5]],
+                            "responses": [
+                                {
+                                    "status": r.status,
+                                    "content_type": r.content_type,
+                                    "body_schema_keys": list(
+                                        r.body_schema.get("properties") or r.body_schema
+                                    )[:20],
+                                }
+                                for r in ep.responses[:6]
+                            ],
                         }
                     ),
                     ensure_ascii=False,
@@ -505,13 +640,15 @@ async def run_case_generator_subagent(
                                     ),
                                     ChatMessage(role="user", content=user_prompt),
                                 ],
-                                max_tokens=1600,
+                                max_tokens=min(4096, max(1800, needed_for_llm * 450)),
                                 temperature=0.2,
                             )
                         ),
-                        timeout=25.0,
+                        timeout=40.0,
                     )
                     parsed = _extract_json_array(resp.content or "")
+                    if not parsed:
+                        logger.warning("No parseable LLM cases for endpoint %s", ek)
                     for item in parsed[: max(8, needed_for_llm * 2)]:
                         if len(ep_existing) + len(ep_new) >= per_ep_limit:
                             break
@@ -524,23 +661,15 @@ async def run_case_generator_subagent(
                         )
                         raw_spec = item.get("request_spec")
                         if not isinstance(raw_spec, dict):
+                            logger.warning("Missing LLM request_spec for endpoint %s", ek)
                             continue
-                        spec_copy = dict(raw_spec)
-                        spec_copy["method"] = ep.method
-                        if ep.method == "WEBSOCKET" or ep.protocol == "websocket":
-                            spec_copy["protocol"] = "websocket"
-                            if spec_copy.get("expect_handshake_status") is None:
-                                spec_copy["expect_handshake_status"] = 401 if cat == "auth" else 101
-                        raw_path = str(spec_copy.get("path") or "").strip()
-                        if not raw_path.startswith("/") or raw_path.startswith("//"):
-                            spec_copy["path"] = ep.path
-                        else:
-                            expected_prefix = ep.path.split("{", 1)[0].rstrip("/")
-                            if expected_prefix and not raw_path.startswith(expected_prefix):
-                                spec_copy["path"] = ep.path
+                        spec_copy = _normalize_llm_case_spec(raw_spec, ep, cat)
                         try:
                             valid_spec = CaseRequestSpec.model_validate(spec_copy)
-                        except ValidationError:
+                        except ValidationError as exc:
+                            logger.warning(
+                                "Invalid LLM case for %s (%d errors)", ek, exc.error_count()
+                            )
                             continue
                         spec_json = valid_spec.model_dump(mode="json")
                         fp = case_spec_fingerprint(ek, spec_json)
@@ -565,17 +694,17 @@ async def run_case_generator_subagent(
                     if ep_new:
                         used_llm = True
                 except Exception:  # noqa: BLE001 - 单接口模型超时或格式异常时平滑补齐确定性用例
-                    logger.debug(
-                        "Case generator LLM fallback triggered for endpoint %s",
-                        ep.key,
-                        exc_info=True,
-                    )
+                    logger.warning("Case generator LLM fallback for endpoint %s", ep.key)
 
             needed = max(0, per_ep_limit - (len(ep_existing) + len(ep_new)))
             if needed > 0:
                 raw_det = select_balanced_drafts(
-                    build_deterministic_drafts(ep, categories),
-                    max_total=max(needed * 2, per_ep_limit + 4),
+                    build_deterministic_drafts(
+                        ep,
+                        categories,
+                        target_count=min(12, per_ep_limit + len(seen_fps)),
+                    ),
+                    max_total=max(needed * 2, per_ep_limit + len(seen_fps) + 2),
                 )
                 for item in raw_det:
                     if len(ep_existing) + len(ep_new) >= per_ep_limit:
@@ -1124,12 +1253,16 @@ async def run_workbench_collaborative_test(
     database: Database,
     args: dict[str, Any],
     *,
+    latest_user_message: str | None = None,
+    recent_user_messages: list[str] | None = None,
+    internal_retry: bool = False,
     current_test: dict[str, Any] | None = None,
     settings_context: dict[str, Any] | None = None,
     generation_agent: AgentService | None = None,
     primary_agent: AgentService | None = None,
     project_memory_hints: str = "",
     on_run_bound: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+    on_child_started: Callable[[str], Awaitable[None] | None] | None = None,
     on_status: Callable[[str, str], Awaitable[None] | None] | None = None,
     on_endpoint_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_case_result: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
@@ -1144,8 +1277,14 @@ async def run_workbench_collaborative_test(
 
     selected_keys = [ep.key for ep in scope["candidate_eps"]]
     per_ep_limit = int(scope["cases_per_endpoint"])
-    explicit_override = bool(scope["explicit_cases_override"])
-    force_regen = bool(args.get("regenerate", False))
+    # Chat tool arguments are model predictions. Only the user's words authorize replacement.
+    force_regen = internal_retry or bool(args.get("regenerate", False))
+    if latest_user_message is not None and not internal_retry:
+        intent = resolve_effective_user_intent_message(latest_user_message, recent_user_messages)
+        force_regen = has_explicit_case_generation_intent(intent)
+        explicit_count = extract_explicit_cases_per_endpoint_from_text(intent)
+        if explicit_count is not None:
+            per_ep_limit = explicit_count
 
     # 若调用方显式指定了目标 URL 或接口子集（且非内部失败复测），立即持久化并同步前端工作台勾选框 UI
     has_explicit_selection = bool(
@@ -1189,19 +1328,16 @@ async def run_workbench_collaborative_test(
 
     existing_ep_set = {c.endpoint_key for c in existing_cases}
     missing_eps = [ep for ep in scope["candidate_eps"] if ep.key not in existing_ep_set]
-    needs_generation = force_regen or explicit_override or bool(missing_eps)
+    target_for_gen = scope["candidate_eps"] if force_regen else missing_eps
 
     subagent_report: dict[str, Any]
-    if needs_generation:
+    if target_for_gen:
         if on_status is not None:
             await invoke_callback(
                 on_status,
                 "reading_data",
                 f"子 Agent 正在为选定接口生成去重用例（每接口 {per_ep_limit} 条）",
             )
-        target_for_gen = (
-            scope["candidate_eps"] if (force_regen or explicit_override) else missing_eps
-        )
         subagent_report = await run_case_generator_subagent(
             database,
             project_id=scope["project_id"],
@@ -1212,9 +1348,9 @@ async def run_workbench_collaborative_test(
             user_instruction=scope["user_instruction"],
             project_memory_hints=project_memory_hints,
             generation_agent=generation_agent or primary_agent,
-            regenerate=force_regen or explicit_override,
+            regenerate=force_regen,
             cases_per_endpoint=per_ep_limit,
-            replace_existing=force_regen or explicit_override,
+            replace_existing=force_regen,
             on_endpoint_progress=on_endpoint_progress,
         )
     else:
@@ -1223,14 +1359,34 @@ async def run_workbench_collaborative_test(
             "used_llm": False,
             "endpoint_count": len(selected_keys),
             "generated_case_count": 0,
-            "reused_case_count": len(existing_cases),
-            "total_cases_ready": len(existing_cases),
+            "reused_case_count": 0,
             "cases_per_endpoint": per_ep_limit,
-            "case_ids": [c.id for c in existing_cases],
+            "case_ids": [],
             "categories": list(scope["categories"]),
             "duration_ms": 0.0,
-            "summary": f"子 Agent 已复用选定接口下 {len(existing_cases)} 条既有去重用例。",
         }
+
+    # Include endpoints skipped by the generator in the same readiness report.
+    reused = [] if force_regen else existing_cases
+    ready_counts = dict(subagent_report.get("ready_count_by_endpoint") or {})
+    for case in reused:
+        ready_counts[case.endpoint_key] = ready_counts.get(case.endpoint_key, 0) + 1
+    reused_count = len(reused) + subagent_report["reused_case_count"]
+    generated_count = subagent_report["generated_case_count"]
+    subagent_report.update(
+        endpoint_count=len(selected_keys),
+        reused_endpoint_count=0 if force_regen else len(existing_ep_set),
+        generated_endpoint_count=len(target_for_gen),
+        regenerated=force_regen and bool(existing_cases),
+        reused_case_count=reused_count,
+        total_cases_ready=reused_count + generated_count,
+        case_ids=[*(case.id for case in reused), *subagent_report["case_ids"]],
+        ready_count_by_endpoint=ready_counts,
+        summary=(
+            f"子 Agent 已为 {len(selected_keys)} 个接口就绪 {reused_count + generated_count} "
+            f"条去重用例（新生成 {generated_count} 条，复用 {reused_count} 条）。"
+        ),
+    )
 
     # Reload final approved cases for execution
     async with database.session() as session:
@@ -1321,6 +1477,9 @@ async def run_workbench_collaborative_test(
         else None,
     )
 
+    if on_child_started is not None:
+        await invoke_callback(on_child_started, summary.id)
+
     await invoke_callback(
         on_run_bound,
         {
@@ -1376,24 +1535,27 @@ async def retry_failed_workbench_endpoints(
     database: Database,
     args: dict[str, Any],
     *,
+    merge_into_run_id: str | None = None,
     current_test: dict[str, Any] | None = None,
     settings_context: dict[str, Any] | None = None,
     generation_agent: AgentService | None = None,
     primary_agent: AgentService | None = None,
     project_memory_hints: str = "",
     on_run_bound: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+    on_child_started: Callable[[str], Awaitable[None] | None] | None = None,
     on_status: Callable[[str, str], Awaitable[None] | None] | None = None,
     on_endpoint_progress: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_case_result: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
     on_form_patch: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
 ) -> dict[str, Any]:
-    """主 Agent 分析失败后指导子 Agent 对失败接口重新生成用例并复测，自动检测结果是否改善。"""
+    """主 Agent 分析失败后指导子 Agent 重生成用例并复测，自动原地合并回主运行并检测改善。"""
     raw_eps = args.get("endpoint_keys") or []
     failed_keys = [str(k).strip() for k in raw_eps if str(k).strip()]
     if not failed_keys:
         return {"error": "endpoint_required", "message": "请指定至少一个需要复测的失败接口键。"}
     guidance = str(args.get("guidance") or "").strip()[:1500]
     prev_sig = str(args.get("previous_failure_signature") or "").strip()
+    clean_merge_id = str(merge_into_run_id or "").strip() or None
 
     retry_args = {
         **args,
@@ -1408,12 +1570,14 @@ async def retry_failed_workbench_endpoints(
         acceptance_runs,
         database,
         retry_args,
+        internal_retry=True,
         current_test=current_test,
         settings_context=settings_context,
         generation_agent=generation_agent,
         primary_agent=primary_agent,
         project_memory_hints=project_memory_hints,
-        on_run_bound=on_run_bound,
+        on_run_bound=None if clean_merge_id else on_run_bound,
+        on_child_started=on_child_started,
         on_status=on_status,
         on_endpoint_progress=on_endpoint_progress,
         on_case_result=on_case_result,
@@ -1421,16 +1585,59 @@ async def retry_failed_workbench_endpoints(
     )
     if res.get("error"):
         return res
-    new_sig = str(res.get("failure_signature") or "")
-    unchanged = bool(prev_sig and new_sig and new_sig == prev_sig)
+    subset_diagnostics = dict(res.get("failure_diagnostics") or {})
+    subset_sig = str(res.get("failure_signature") or "")
+    unchanged = bool(prev_sig and subset_sig and subset_sig == prev_sig)
+    improved = not unchanged and not subset_diagnostics.get("has_failures_or_skips")
+
+    child_run_id = str(res.get("run_id") or "").strip()
+    if clean_merge_id and child_run_id:
+        merged = await acceptance_runs.merge_retry_run_into_parent(
+            clean_merge_id,
+            child_run_id,
+            retried_endpoint_keys=failed_keys,
+            guidance=guidance,
+        )
+        if merged is not None:
+            merged_url_summaries = list(merged.url_summaries or [])
+            merged_highlights = extract_result_highlights(
+                run_name=merged.name,
+                verdict=merged.verdict,
+                url_summaries=merged_url_summaries,
+                evidence=[ev.model_dump(mode="json") for ev in (merged.evidence or [])],
+                applied_skills=list(merged.applied_skills or []),
+                subagent_report=res.get("subagent"),
+            )
+            merged_diagnostics = diagnose_execution_failures(merged_url_summaries)
+            res["run_id"] = merged.id
+            res["status"] = merged.status
+            res["verdict"] = merged.verdict
+            res["result_highlights"] = merged_highlights
+            res["failure_diagnostics"] = merged_diagnostics
+            res["retry_failure_diagnostics"] = subset_diagnostics
+            res["failure_signature"] = subset_sig
+            res["merged_into_run_id"] = merged.id
+            res["retried_endpoint_keys"] = failed_keys
+            run_updated_patch = {
+                "action": "run_updated",
+                "project_id": merged.project_id,
+                "run_id": merged.id,
+                "retried_endpoint_keys": failed_keys,
+            }
+            if on_form_patch is not None:
+                await invoke_callback(on_form_patch, run_updated_patch)
+            else:
+                res["form_patch"] = run_updated_patch
+
     res["retry_round"] = True
     res["unchanged"] = unchanged
-    res["improved"] = not unchanged and not res.get("failure_diagnostics", {}).get(
-        "has_failures_or_skips"
-    )
+    res["improved"] = improved
     res["next_action_hint"] = (
         "复测结果与上一轮一致，请停止重试并将已验证的问题与原因写入最终总结。"
         if unchanged
-        else "复测已完成，请核对最新结果与失败诊断，若已解决或属于权限/服务端问题则向用户汇报总结。"
+        else (
+            "复测已完成并已原地合并至当前测试运行，请核对最新结果与失败诊断，"
+            "若已解决或属于权限/服务端问题则向用户汇报总结。"
+        )
     )
     return res
